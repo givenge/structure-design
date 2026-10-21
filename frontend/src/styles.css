@@ -1597,6 +1597,41 @@ button.danger {
   height: 28px;
   font-size: 10px;
 }
+.drawing-annotation-note {
+  margin: 0 0 16px;
+  color: #8b7b5d;
+  font-size: 10px;
+  line-height: 1.6;
+}
+.drawing-annotation-list {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+  border-top: 1px solid #e4eaee;
+}
+.drawing-annotation-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid #e4eaee;
+}
+.drawing-annotation-list li span {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.drawing-annotation-list li strong {
+  color: #476175;
+  font-size: 10px;
+  font-weight: 500;
+}
+.drawing-annotation-list li small {
+  color: #8496a3;
+  font-size: 9px;
+  overflow-wrap: anywhere;
+}
 .export-menu p {
   font-size: 8px;
   color: #a2b0bb;

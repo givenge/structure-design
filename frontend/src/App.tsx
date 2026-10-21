@@ -63,6 +63,8 @@ import {
   type PartInstance,
   type Pose,
   type StaticAnalysisRequest,
+  type DrawingAnnotation,
+  type Project,
   fdmPrintSettingsSchema,
 } from "./schema";
 import {
@@ -2537,6 +2539,107 @@ function AccessManager({ onClose }: { onClose: () => void }) {
     </Modal>
   );
 }
+function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onClose: () => void }) {
+  const state = useDesign();
+  const [featureId, setFeatureId] = useState(project.features[0]?.feature_id ?? ""),
+    [parameter, setParameter] = useState(""),
+    [kind, setKind] = useState<DrawingAnnotation["kind"]>("linear"),
+    [symbol, setSymbol] = useState<NonNullable<DrawingAnnotation["symbol"]>>("parallelism"),
+    [value, setValue] = useState("0.1"),
+    [datumId, setDatumId] = useState(""),
+    [sourceKind, setSourceKind] = useState<DrawingAnnotation["source_kind"]>("user_instruction"),
+    [sourceReference, setSourceReference] = useState("");
+  const feature = project.features.find((item) => item.feature_id === featureId),
+    angularParameters = new Set(["draft_angle", "angle_degrees"]),
+    parameters = Object.entries(feature?.parameters ?? {}).filter(([name, current]) =>
+      typeof current === "number" && Number.isFinite(current) && name !== "count"
+      && (kind === "angular" ? angularParameters.has(name) : !angularParameters.has(name))),
+    selectedParameter = parameters.some(([name]) => name === parameter) ? parameter : parameters[0]?.[0] ?? "",
+    definition = project.part_definitions.find((item) => item.definition_id === feature?.target_definition_id),
+    datums = definition?.datums.filter((item) => item.status === "valid") ?? [],
+    requiresDatum = kind === "geometric" && symbol !== "flatness";
+
+  return (
+    <Modal title="图纸公差与 GD&T" onClose={onClose}>
+      <div className="modal-content">
+        <p className="drawing-annotation-note">仅记录你明确提供的值与来源，引用当前特征参数和已定义基准；不自动推断或验算制造要求。</p>
+        <form onSubmit={async (event) => {
+          event.preventDefault();
+          if (!selectedParameter) return;
+          const annotation: DrawingAnnotation = {
+            annotation_id: `drawing-${crypto.randomUUID().replaceAll("-", "")}`,
+            feature_id: featureId, parameter: selectedParameter, kind, value: Number(value),
+            symbol: kind === "geometric" ? symbol : null,
+            datum_ids: requiresDatum && datumId ? [datumId] : [],
+            source_kind: sourceKind, source_reference: sourceReference.trim(),
+          };
+          if (await state.addDrawingAnnotation(annotation)) setSourceReference("");
+        }}>
+          <label className="stacked-label">
+            特征
+            <select value={featureId} onChange={(event) => { setFeatureId(event.target.value); setParameter(""); }}>
+              {project.features.map((item) => <option key={item.feature_id} value={item.feature_id}>{item.name} · {item.feature_id}</option>)}
+            </select>
+          </label>
+          <label className="stacked-label">
+            标注类型
+            <select value={kind} onChange={(event) => setKind(event.target.value as DrawingAnnotation["kind"])}>
+              <option value="linear">线性公差（mm）</option><option value="angular">角度公差（°）</option><option value="geometric">几何公差（mm）</option>
+            </select>
+          </label>
+          <label className="stacked-label">
+            目标参数
+            <select value={selectedParameter} onChange={(event) => setParameter(event.target.value)} disabled={!parameters.length}>
+              {parameters.map(([name]) => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
+          {kind === "geometric" && <>
+            <label className="stacked-label">
+              几何特征
+              <select value={symbol} onChange={(event) => setSymbol(event.target.value as NonNullable<DrawingAnnotation["symbol"]>)}>
+                <option value="flatness">平面度</option><option value="parallelism">平行度</option>
+                <option value="perpendicularity">垂直度</option><option value="position">位置度</option>
+              </select>
+            </label>
+            {requiresDatum && <label className="stacked-label">
+              参考基准
+              <select required value={datumId} onChange={(event) => setDatumId(event.target.value)}>
+                <option value="">选择已定义的有效基准</option>
+                {datums.map((item) => <option key={item.datum_id} value={item.datum_id}>{item.name} · {item.datum_id}</option>)}
+              </select>
+            </label>}
+          </>}
+          <label className="stacked-label">
+            公差值（{kind === "angular" ? "°" : "mm"}）
+            <input required type="number" min="0.000001" max="1000" step="any" value={value} onChange={(event) => setValue(event.target.value)} />
+          </label>
+          <label className="stacked-label">
+            来源类型
+            <select value={sourceKind} onChange={(event) => setSourceKind(event.target.value as DrawingAnnotation["source_kind"])}>
+              <option value="user_instruction">用户明确要求</option><option value="standard">标准</option><option value="document">来源文件</option>
+            </select>
+          </label>
+          <label className="stacked-label">
+            来源与条款
+            <input required maxLength={120} value={sourceReference} onChange={(event) => setSourceReference(event.target.value)} placeholder="例如：用户指定；标准号、版本与条款；文件名与页码" />
+          </label>
+          <button className="primary" disabled={!!state.busy || !selectedParameter || !sourceReference.trim() || (requiresDatum && (!datumId || !datums.length))}>
+            保存到新设计修订
+          </button>
+        </form>
+        {project.drawing_annotations.length > 0 && <ul className="drawing-annotation-list">
+          {project.drawing_annotations.map((item) => <li key={item.annotation_id}>
+            <span><strong>{item.feature_id}.{item.parameter}</strong><small>{item.kind === "geometric" ? `${item.symbol} ${item.value} mm` : `±${item.value}${item.kind === "angular" ? "°" : " mm"}`} · {item.source_reference}</small></span>
+            <button className="text-button" disabled={!!state.busy} onClick={() => void state.deleteDrawingAnnotation(item.annotation_id)}>移除</button>
+          </li>)}
+        </ul>}
+        {state.error && <p className="warning-text" role="alert">{state.error}</p>}
+      </div>
+      <footer><span>图纸标注独立于 CAD 几何，但会产生可回退的设计修订。</span><button className="secondary" onClick={onClose}>完成</button></footer>
+    </Modal>
+  );
+}
+
 export default function App() {
   const state = useDesign();
   const { project, busy, selected, hidden } = state;
@@ -2545,10 +2648,12 @@ export default function App() {
     [dock, setDock] = useState<"assistant" | "logs">("assistant"),
     [transformMode, setTransformMode] = useState<"select" | "translate">("select");
   const [dialog, setDialog] = useState<
-      "new" | "add" | "step" | "history" | "candidates" | "spec" | "brief" | "agent" | "access" | null
+      "new" | "add" | "step" | "history" | "candidates" | "spec" | "brief" | "agent" | "access" | "drawing" | null
     >(null),
     [exportOpen, setExportOpen] = useState(false),
     [drawingTolerance, setDrawingTolerance] = useState(""),
+    [drawingReceipt, setDrawingReceipt] = useState<{ version: number; toleranceMm?: number; sha256: string } | null>(null),
+    [approvedDrawingSha, setApprovedDrawingSha] = useState<string | null>(null),
     [displayOpen, setDisplayOpen] = useState(false),
     [newName, setNewName] = useState("工业控制器外壳"),
     [newTemplate, setNewTemplate] = useState<"blank" | "enclosure">("enclosure"),
@@ -2556,6 +2661,7 @@ export default function App() {
     [message, setMessage] = useState(""),
     [agentMode, setAgentMode] = useState("local");
   useEffect(() => { void state.init(); }, []);
+  useEffect(() => { setDrawingReceipt(null); setApprovedDrawingSha(null); }, [project?.id, project?.current_version]);
   useEffect(() => {
     if (!state.user?.is_admin) return;
     void request("/agent/config")
@@ -2569,6 +2675,8 @@ export default function App() {
   const drawingToleranceMm = drawingTolerance.trim() ? Number(drawingTolerance) : undefined;
   const invalidDrawingTolerance = drawingToleranceMm !== undefined
     && (!Number.isFinite(drawingToleranceMm) || drawingToleranceMm <= 0 || drawingToleranceMm > 100);
+  const drawingReceiptMatches = !!project && drawingReceipt?.version === project.current_version
+    && drawingReceipt.toleranceMm === drawingToleranceMm;
   const feature = selectedInstanceId ? undefined : project?.features.find((f) => f.feature_id === selected);
   const selectedInstance = selectedInstanceId ? project?.instances.find((instance) => instance.instance_id === selectedInstanceId) : undefined;
   const selectedDefinition = selectedInstance && project?.part_definitions.find((part) => part.definition_id === selectedInstance.definition_id);
@@ -2717,6 +2825,9 @@ export default function App() {
                   <input aria-label="PDF 一般公差（mm）" type="number" min="0.001" max="100" step="0.01"
                     value={drawingTolerance} onChange={(event) => setDrawingTolerance(event.target.value)} />
                 </label>
+                <button onClick={() => { setExportOpen(false); setDialog("drawing"); }}>
+                  <FileText size={14} /><span>图纸公差与 GD&T</span>
+                </button>
                 {[
                   ["step", "STEP 精确实体"],
                   ["stl", "STL 三角网格"],
@@ -2730,7 +2841,12 @@ export default function App() {
                     disabled={format === "pdf" && invalidDrawingTolerance}
                     onClick={() => {
                       setExportOpen(false);
-                      void state.export(format, format === "pdf" ? drawingToleranceMm : undefined);
+                      void state.export(format, format === "pdf" ? drawingToleranceMm : undefined).then((sha256) => {
+                        if (format === "pdf" && sha256 && project) {
+                          setDrawingReceipt({ version: project.current_version, toleranceMm: drawingToleranceMm, sha256 });
+                          setApprovedDrawingSha((current) => current === sha256 ? current : null);
+                        }
+                      });
                     }}
                   >
                     {format === "json" ? (
@@ -2741,6 +2857,14 @@ export default function App() {
                     <span>{label}</span>
                   </button>
                 ))}
+                {drawingReceiptMatches && drawingReceipt && <button
+                  disabled={!!busy}
+                  onClick={() => void state.approveDrawing(drawingReceipt.sha256, drawingReceipt.toleranceMm)
+                    .then((saved) => { if (saved) setApprovedDrawingSha(drawingReceipt.sha256); })}
+                >
+                  <ShieldCheck size={14} />
+                  <span>{approvedDrawingSha === drawingReceipt.sha256 ? "已批准；再次导出可查看记录" : "批准此图纸用于设计评审"}</span>
+                </button>}
                 <p>制造零件导出不含器件包络</p>
               </div>
             )}
@@ -3425,6 +3549,7 @@ export default function App() {
         <AgentConfig onClose={() => setDialog(null)} onMode={setAgentMode} />
       )}
       {dialog === "access" && <AccessManager onClose={() => setDialog(null)} />}
+      {dialog === "drawing" && project && <DrawingAnnotationsDialog project={project} onClose={() => setDialog(null)} />}
     </div>
   );
 }

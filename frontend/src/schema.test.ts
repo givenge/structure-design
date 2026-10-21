@@ -4,6 +4,17 @@ import { manufacturingSettingsSchema, sheetMetalBendDataSchema } from "./materia
 import { compareProjects } from "./compare";
 import { projectFixture } from "./schema.fixture";
 describe("versioned CAD response boundary", () => {
+  it("accepts source-tracked drawing tolerances only for current features", () => {
+    const project = projectFixture();
+    project.drawing_annotations = [{
+      annotation_id: "wall-tolerance", feature_id: "shell", parameter: "wall_thickness",
+      kind: "linear", value: 0.1, symbol: null, datum_ids: [],
+      source_kind: "standard", source_reference: "ISO 2768-1:1989, class f, table 1",
+    }];
+    expect(parseProject(project).drawing_annotations[0].source_reference).toContain("ISO 2768");
+    project.drawing_annotations[0].feature_id = "missing";
+    expect(() => parseProject(project)).toThrow("引用不存在的特征");
+  });
   it("parses list-valued loft feature parameters for the generic editor", () => {
     const feature = featureSchema.parse({
       feature_id: "loft", name: "放样", type: "loft",

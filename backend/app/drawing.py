@@ -186,6 +186,32 @@ def _drawing_schedules(project):
     return dimension_rows, datum_rows
 
 
+def _drawing_annotation_rows(project):
+    features = {item["feature_id"]: item for item in project.get("features", [])}
+    definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
+    owners = _feature_part_names(project)
+    source_labels = {"user_instruction": "用户明确要求", "standard": "标准", "document": "来源文件"}
+    symbol_labels = {"flatness": "平面度", "parallelism": "平行度",
+                     "perpendicularity": "垂直度", "position": "位置度"}
+    rows = []
+    for item in project.get("drawing_annotations", []):
+        feature = features[item["feature_id"]]
+        owner_names = owners.get(item["feature_id"], [])
+        owner = owner_names[0] if owner_names else definitions.get(feature.get("target_definition_id"), {}).get("name", "项目特征")
+        if len(owner_names) > 1:
+            owner += f" 等{len(owner_names)}个实例"
+        unit = "°" if item["kind"] == "angular" else "mm"
+        if item["kind"] == "geometric":
+            value = f"{symbol_labels[item['symbol']]} {item['value']:g} mm"
+        else:
+            value = f"±{item['value']:g} {unit}"
+        datums = "、".join(item.get("datum_ids", [])) or "—"
+        source = f"{source_labels[item['source_kind']]}：{item['source_reference']}"
+        rows.append([textwrap.fill(f"{owner} · {feature['feature_id']}.{item['parameter']}", 40), value,
+                     textwrap.fill(datums, 20), textwrap.fill(source, 36)])
+    return rows
+
+
 def _feature_detail_pages(project):
     part_names = _feature_part_names(project)
     definition_names = {item["definition_id"]: item["name"]
@@ -497,7 +523,8 @@ def _same_version_analysis(store, project_id, version, analysis_type):
 
 
 def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, tolerance_mm: float | None,
-                       dynamics_run: dict | None, static_run: dict | None) -> bytes:
+                       dynamics_run: dict | None, static_run: dict | None,
+                       approvals: list[dict] | None = None) -> bytes:
     """Build a same-revision drawing and material schedule from the saved exact STEP."""
     geometry = project.get("geometry") or {}
     bounds = geometry.get("bounding_box")
@@ -517,6 +544,8 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
         ("侧视 / YZ", (1, 0, 0), label("W", dimensions[1]), label("H", dimensions[2])),
     ]
     dimension_rows, datum_rows = _drawing_schedules(project)
+    annotation_rows = _drawing_annotation_rows(project)
+    approvals = approvals or []
     detail_pages = _feature_detail_pages(project)
     parts = geometry.get("parts", [])
     definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
@@ -540,12 +569,22 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
     dimension_pages = max(1, math.ceil(len(dimension_rows) / 36))
     datum_pages = max(1, math.ceil(len(datum_rows) / 36))
     material_pages = math.ceil(max(0, len(rows) - 12) / 32)
-    page_count = 1 + len(detail_pages) + dimension_pages + datum_pages + material_pages
+    annotation_pages = math.ceil(len(annotation_rows) / 6)
+    approval_pages = math.ceil(len(approvals) / 12)
+    page_count = 1 + len(detail_pages) + dimension_pages + datum_pages + material_pages + annotation_pages + approval_pages
     page_number = 1
+    revision_at = (project.get("history") or [{}])[-1].get("at") or project["created_at"]
+    try:
+        creation_date = datetime.fromisoformat(revision_at.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        creation_date = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    if creation_date.tzinfo is None:
+        creation_date = creation_date.replace(tzinfo=timezone.utc)
 
     stream = BytesIO()
     with PdfPages(stream, metadata={"Title": f"{project['name']} 工程图",
-                                    "Subject": f"Project {project['id']} revision {project['current_version']}"}) as pdf:
+                                    "Subject": f"Project {project['id']} revision {project['current_version']}",
+                                    "CreationDate": creation_date}) as pdf:
         fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
         fig.text(0.055, 0.945, project["name"], fontsize=21, fontproperties=font,
                  weight="bold", color="#233c4c")
@@ -553,7 +592,7 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                  fontproperties=font, color="#668093")
         fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
                  fontsize=13, fontproperties=font, color="#233c4c")
-        fig.text(0.945, 0.915, datetime.now(timezone.utc).strftime("签发 %Y-%m-%d %H:%M UTC"),
+        fig.text(0.945, 0.915, f"修订时间 {revision_at}",
                  ha="right", fontsize=8, fontproperties=font, color="#668093")
         fig.add_artist(plt.Line2D([0.055, 0.945], [0.895, 0.895], color="#aec0cc", linewidth=0.8,
                                   transform=fig.transFigure))
@@ -656,8 +695,12 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                 lines.append("静力安全系数未评估：材料没有可用来源许用应力。")
         else:
             lines.append("静力：当前修订没有已完成且未过期的分析结果。")
+        if not annotation_rows:
+            lines.append("图中未定义局部尺寸公差或 GD&T。")
+        else:
+            lines.append(f"含 {len(annotation_rows)} 项用户记录的局部公差/GD&T；来源列出在后页，不代表几何验算通过。")
         if tolerance_mm is None:
-            lines.append("未指定一般公差；图中未定义局部尺寸公差、基准或 GD&T。")
+            lines.append("未指定一般线性尺寸公差。")
         lines.append("工程图供方案审阅；求解器完成或规则通过不代表设计强度/生产放行。")
         right.text(0.025, 0.95, "检查、分析与待确认项", transform=right.transAxes,
                    va="top", fontsize=10, fontproperties=font, color="#42657b", weight="bold")
@@ -722,6 +765,35 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                 plt.close(fig)
                 page_number += 1
 
+        for start in range(0, len(annotation_rows), 6):
+            page_rows = annotation_rows[start:start + 6]
+            fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
+            fig.text(0.055, 0.945, f"{project['name']} · 局部公差与 GD&T 来源索引", fontsize=18,
+                     fontproperties=font, weight="bold", color="#233c4c")
+            fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
+                     fontsize=13, fontproperties=font, color="#233c4c")
+            fig.text(0.055, 0.91, "仅记录用户指定值与来源；目标按当前特征参数 ID 引用，不构成 GD&T 验算或制造放行。",
+                     fontsize=8, fontproperties=font, color="#668093")
+            ax = fig.add_axes([0.055, 0.12, 0.89, 0.75])
+            ax.axis("off")
+            table_height = min(0.75, (len(page_rows) + 1) * 0.11)
+            table = ax.table(cellText=page_rows, colLabels=["目标参数", "标注值", "基准引用", "来源"],
+                             colWidths=[0.34, 0.14, 0.2, 0.32],
+                             bbox=[0, 1 - table_height / 0.75, 1, table_height / 0.75],
+                             cellLoc="left", colLoc="left")
+            table.auto_set_font_size(False)
+            table.set_fontsize(7)
+            for cell in table.get_celld().values():
+                cell.get_text().set_fontproperties(font)
+                cell.set_edgecolor("#d5e0e7")
+                cell.set_linewidth(0.35)
+            fig.text(0.945, 0.045,
+                     f"Project {project['id']} · STEP SHA-256 {step_sha256} · {start + 1}–{start + len(page_rows)} / {len(annotation_rows)} · 第 {page_number}/{page_count} 页",
+                     ha="right", fontsize=6.5, fontproperties=font, color="#71899a")
+            pdf.savefig(fig)
+            plt.close(fig)
+            page_number += 1
+
         for start in range(12, len(rows), 32):
             continuation = plt.figure(figsize=(16.54, 11.69), facecolor="white")
             continuation.text(0.055, 0.945, project["name"], fontsize=18,
@@ -747,6 +819,40 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                               ha="right", fontsize=6.5, fontproperties=font, color="#71899a")
             pdf.savefig(continuation)
             plt.close(continuation)
+            page_number += 1
+
+        for start in range(0, len(approvals), 12):
+            page_rows = [[item["actor"], item["created_at"], f"v{item['design_version']}",
+                          f"±{item['tolerance_mm']:g} mm" if item.get("tolerance_mm") is not None else "未指定",
+                          item["drawing_sha256"][:32] + "\n" + item["drawing_sha256"][32:],
+                          item["step_sha256"][:32] + "\n" + item["step_sha256"][32:]]
+                         for item in approvals[start:start + 12]]
+            fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
+            fig.text(0.055, 0.945, f"{project['name']} · 设计评审批准记录", fontsize=18,
+                     fontproperties=font, weight="bold", color="#233c4c")
+            fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
+                     fontsize=13, fontproperties=font, color="#233c4c")
+            fig.text(0.055, 0.91, "批准范围为该修订工程图的设计评审；这是登录账户操作记录，不是数字签名或制造放行。",
+                     fontsize=8, fontproperties=font, color="#875b43")
+            ax = fig.add_axes([0.055, 0.12, 0.89, 0.72])
+            ax.axis("off")
+            table = ax.table(cellText=page_rows,
+                             colLabels=["批准人", "时间 UTC", "修订", "一般线性公差", "工程图内容 SHA-256", "STEP SHA-256"],
+                             colWidths=[0.12, 0.2, 0.08, 0.13, 0.23, 0.24],
+                             bbox=[0, 1 - min(0.72, (len(page_rows) + 1) * 0.052) / 0.72,
+                                   1, min(0.72, (len(page_rows) + 1) * 0.052) / 0.72],
+                             cellLoc="left", colLoc="left")
+            table.auto_set_font_size(False)
+            table.set_fontsize(6.5)
+            for cell in table.get_celld().values():
+                cell.get_text().set_fontproperties(font)
+                cell.set_edgecolor("#d5e0e7")
+                cell.set_linewidth(0.35)
+            fig.text(0.945, 0.045,
+                     f"Project {project['id']} · 已绑定实际 STEP 与工程图内容摘要 · 第 {page_number}/{page_count} 页",
+                     ha="right", fontsize=6.5, fontproperties=font, color="#71899a")
+            pdf.savefig(fig)
+            plt.close(fig)
             page_number += 1
     if page_number != page_count + 1:
         raise ValueError("工程图页码与实际页数不一致")

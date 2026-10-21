@@ -561,3 +561,12 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 在隔离项目库直接插入同一设计修订的已完成动力/静力记录，检查 `_same_version_analysis` 筛选并通过真实只读 PDF API。分析结果是为路径回归注入的测试数据；本项未重跑 Chrono 或 CalculiX，也不把测试记录当作工程结果。
 - `sh scripts/test-backend.sh -q backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 16.71s**。完整 `make test` → **257 backend passed / 1 Starlette/httpx 弃用提醒 / 153.53s；18 solver checks / 0.036s；137 frontend passed / 5 files / 0.517s**。`make build` → TypeScript/Vite通过 / 1.36s，主 JS 993.55kB / gzip265.99kB，保留 >500kB 提醒。
 - P7.4 保持 `[ ]`。仍需有来源的局部角度公差/GD&T字段及审签记录；复杂草图/扫掠/放样暂不生成局部 B-rep 标注。分析摘要路径的真实求解器输出组合尚未在本回归中重跑。
+
+## 2026-10-21：P7.4 来源化局部公差与设计评审批准（进行中）
+
+- 当前唯一 Project 结构增加 `drawing_annotations`，不改变 `schema_version: "1.0"` 或 `/api/v1`。线性（mm）、角度（°）和有限 GD&T 符号记录绑定当前 feature.parameter；几何公差还需引用其零件定义上的有效 datum ID。每条记录必填 source kind/reference；缺字段、单位与参数不匹配、过期参数/基准、重复目标标注均拒绝。新增/移除通过版本 CAS 保存新 Project 修订，不重建 CAD；仅编辑者可写。
+- A3 PDF 新增局部公差/GD&T来源索引页。标注值以 ± 显示，位置、来源和基准 ID 按源记录输出。响应 `X-Drawing-Content-SHA256` 提供固定修订 PDF 内容摘要。批准端点要求调用者先下载 PDF，再明确确认并提交相同摘要和一般公差；服务端重新生成并校验摘要与同版 STEP 后，将登录用户名、时间、修订、PDF/STEP SHA、公差写入现有不可由 API 修改的 operation 记录。后续同内容导出才附批准页；换修订、公差、分析摘要或其他 PDF 内容不会复用批准。
+- 批准页明确范围是设计评审，签署身份是登录账户和操作记录，不是数字签名或制造放行。来源由用户录入而未自动核对；GD&T 符号/参数/基准仅作来源索引，不识别真实 STEP 曲面、不创建 B-rep 尺寸引线、不验算几何公差。
+- 后端回归覆盖 source/parameter 保存、CAD 不重建但 Project 与几何修订绑定、错误单位/重复目标/过期版本拒绝、来源索引续页、SHA 可重复生成、错误摘要拒绝、同人幂等批准、签署页输出、不同一般公差不匹配旧批准。`sh scripts/test-backend.sh -q backend/tests/test_drawing.py` → **8 passed / 1 Starlette 弃用提醒 / 26.06s**。前端 `cd frontend && npm test` → **139 passed / 5 files / 0.461s**；完整 `make test` → **259 backend passed / 1 Starlette/httpx 弃用提醒 / 171.03s；18 solver checks / 0.036s；139 frontend passed / 5 files / 0.461s**。`make build` → TypeScript/Vite通过 / 1.43s，JS 1002.24kB / gzip268.28kB，保留 >500kB 提醒。
+- 用隔离项目生成13页A3批准样例 `.artifacts/pdf-qa/drawing-source-approval.pdf`；`pdfinfo` 确认纸张1190.88×841.68 pt、13页、221,950 bytes。渲染第12页来源索引和第13页批准记录复核文字、两组完整SHA、页码与布局。样例不进入源代码。
+- P7.4 仍为 `[ ]`：local GD&T 属用户源记录，不形成完整标准特征控制框或几何验算；参数标注还没有唯一映射到 B-rep 子形状，导入 counterbore/复杂草图等真实局部几何详图未验收。保持方案/设计评审用途，不输出制造放行结论。

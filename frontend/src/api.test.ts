@@ -189,13 +189,16 @@ describe("per-part CAD export client", () => {
 
 describe("engineering drawing export", () => {
   it("sends the optional general tolerance with the selected design revision", async () => {
-    const fetcher = vi.fn().mockResolvedValueOnce(new Response(new Blob(["%PDF"]), { status: 200 }));
+    const drawingSha256 = "a".repeat(64);
+    const fetcher = vi.fn().mockResolvedValueOnce(new Response(new Blob(["%PDF"]), {
+      status: 200, headers: { "X-Drawing-Content-SHA256": drawingSha256 },
+    }));
     const anchor = { href: "", download: "", click: vi.fn() };
     vi.stubGlobal("fetch", fetcher);
     vi.stubGlobal("document", { createElement: vi.fn(() => anchor) });
     vi.stubGlobal("URL", { createObjectURL: vi.fn(() => "blob:drawing"), revokeObjectURL: vi.fn() });
     const { download } = await import("./api");
-    await download("project/1", 4, "pdf", undefined, 0.2);
+    await expect(download("project/1", 4, "pdf", undefined, 0.2)).resolves.toBe(drawingSha256);
     expect(fetcher.mock.calls[0][0]).toBe("/api/v1/projects/project%2F1/export/pdf?version=4&tolerance_mm=0.2");
     expect(anchor.download).toBe("design-v4.pdf");
   });

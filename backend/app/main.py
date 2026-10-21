@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -16,7 +17,7 @@ from pydantic import Field, ValidationError
 
 from .agent import ConfigPatch, load_config, public_config, update_config
 from .auth import AuthService
-from .domain import FlatPattern, StrictModel
+from .domain import DrawingAnnotation, FlatPattern, StrictModel
 from .drawing import _same_version_analysis, create_drawing_pdf
 from .dynamics import DynamicsRequest
 from .artifact_files import file_record
@@ -42,6 +43,17 @@ class ToolRequest(StrictModel):
 class RestoreRequest(StrictModel):
     expected_version: int = Field(ge=1)
     version: int = Field(ge=1)
+
+
+class DrawingAnnotationRequest(StrictModel):
+    expected_version: int = Field(ge=1)
+    annotation: DrawingAnnotation
+
+
+class DrawingApprovalRequest(StrictModel):
+    drawing_sha256: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    tolerance_mm: float | None = Field(default=None, gt=0, le=100)
+    confirmed: Literal[True]
 
 
 class AgentRequest(StrictModel):
@@ -203,6 +215,19 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
     @app.get("/api/v1/projects/{project_id}/versions/{version}")
     async def version(project_id: str, version: int, user: dict = Depends(project_reader)):
         return store.load(project_id, version)
+
+    @app.post("/api/v1/projects/{project_id}/drawing-annotations")
+    async def add_drawing_annotation(project_id: str, body: DrawingAnnotationRequest,
+                                     user: dict = Depends(project_editor)):
+        return await service.add_drawing_annotation(project_id, body.expected_version, body.annotation,
+                                                    actor_user_id=user["id"])
+
+    @app.delete("/api/v1/projects/{project_id}/drawing-annotations/{annotation_id}")
+    async def delete_drawing_annotation(project_id: str, annotation_id: str,
+                                        expected_version: int = Query(ge=1),
+                                        user: dict = Depends(project_editor)):
+        return await service.delete_drawing_annotation(project_id, expected_version, annotation_id,
+                                                       actor_user_id=user["id"])
 
     @app.post("/api/v1/projects/{project_id}/imports/step")
     async def import_step(project_id: str, request: Request, expected_version: int = Query(ge=1),
@@ -421,6 +446,25 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
             raise DesignError("invalid_artifact", "钣金零件 DXF 与设计修订记录不一致", 409)
         return FileResponse(path, media_type="application/dxf", filename=f"{instance_id}-v{version}.dxf")
 
+    def drawing_context(project_id, version):
+        project = store.load(project_id, version)
+        if project.geometry is None:
+            raise DesignError("geometry_missing", "当前项目尚未生成可导出的实体", 409)
+        path = store.artifact_dir(project_id, version) / "model.step"
+        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+            raise DesignError("export_missing", "该修订没有可用于工程图的 STEP 实体", 409)
+        try:
+            step_sha256 = file_record(path)["sha256"]
+        except (OSError, ValueError):
+            raise DesignError("export_integrity", "该修订的 STEP 实体无法校验", 409) from None
+        return (project.model_dump(mode="json"), path, step_sha256,
+                _same_version_analysis(store, project_id, version, "dynamics"),
+                _same_version_analysis(store, project_id, version, "static"))
+
+    def render_drawing(context, tolerance_mm, approvals=None):
+        project, path, step_sha256, dynamics, static = context
+        return create_drawing_pdf(project, path, step_sha256, tolerance_mm, dynamics, static, approvals)
+
     @app.get("/api/v1/projects/{project_id}/export/{format}")
     async def export(project_id: str, format: str, version: int,
                      tolerance_mm: float | None = Query(default=None, gt=0, le=100),
@@ -451,22 +495,22 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
         if format == "json":
             return Response(project.model_dump_json(indent=2), media_type="application/json", headers={"Content-Disposition": f'attachment; filename="project-v{version}.json"'})
         if format == "pdf":
-            path = store.artifact_dir(project_id, version) / "model.step"
-            if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
-                raise DesignError("export_missing", "该修订没有可用于工程图的 STEP 实体", 409)
             try:
-                step_record = file_record(path)
-                contents = create_drawing_pdf(
-                    project.model_dump(mode="json"), path, step_record["sha256"], tolerance_mm,
-                    _same_version_analysis(store, project_id, version, "dynamics"),
-                    _same_version_analysis(store, project_id, version, "static"),
-                )
+                context = drawing_context(project_id, version)
+                contents = render_drawing(context, tolerance_mm)
+                drawing_sha256 = hashlib.sha256(contents).hexdigest()
+                approvals = store.drawing_approvals(project_id, version, drawing_sha256)
+                if approvals:
+                    contents = render_drawing(context, tolerance_mm, approvals)
+            except DesignError:
+                raise
             except ValueError as exc:
                 raise DesignError("drawing_unavailable", str(exc)[:500] or "工程图 PDF 生成失败", 409) from None
             except Exception:
                 raise DesignError("drawing_unavailable", "工程图 PDF 生成失败；当前设计文件保持不变", 409) from None
             return Response(contents, media_type="application/pdf",
-                            headers={"Content-Disposition": f'attachment; filename="design-v{version}.pdf"'})
+                            headers={"Content-Disposition": f'attachment; filename="design-v{version}.pdf"',
+                                     "X-Drawing-Content-SHA256": drawing_sha256})
         if format == "bom":
             stream = io.StringIO()
             writer = csv.writer(stream)
@@ -483,6 +527,27 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
                 writer.writerow(["'" + value if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")) else value for value in values])
             return Response("\ufeff" + stream.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="bom-v{version}.csv"'})
         raise DesignError("unsupported_export", "当前支持 STEP、STL、JSON、BOM、来源已核验的钣金 DXF 和工程图 PDF")
+
+    @app.post("/api/v1/projects/{project_id}/drawings/{version}/approval")
+    async def approve_drawing(project_id: str, version: int, body: DrawingApprovalRequest,
+                              user: dict = Depends(project_editor)):
+        store.assert_version(project_id, version)
+        try:
+            context = drawing_context(project_id, version)
+            contents = render_drawing(context, body.tolerance_mm)
+        except DesignError:
+            raise
+        except Exception as exc:
+            message = str(exc)[:500] if isinstance(exc, ValueError) else "工程图 PDF 生成失败"
+            raise DesignError("drawing_unavailable", message, 409) from None
+        drawing_sha256 = hashlib.sha256(contents).hexdigest()
+        if drawing_sha256 != body.drawing_sha256:
+            raise DesignError("drawing_changed", "导出的工程图内容已变化；请重新导出后再批准", 409)
+        return store.add_drawing_approval(project_id, version, user["username"], {
+            "design_version": version, "scope": "design_review",
+            "drawing_sha256": drawing_sha256, "step_sha256": context[2],
+            "tolerance_mm": body.tolerance_mm,
+        })
 
     return app
 

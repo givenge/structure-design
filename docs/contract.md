@@ -230,13 +230,17 @@ Project 另有 `rule_set: {rule_set_id, version, source, process, material, wall
 - GET /projects/{id}/imports/{import_id}?version=N → 指定项目修订的原始 STEP 文件
 - GET /projects/{id} → Project（owner/editor/viewer）
 - POST /projects/{id}/tools `{tool, expected_version, arguments}` → `{project, result}`（owner/editor）
+- POST `/projects/{id}/drawing-annotations` `{expected_version, annotation}` → 新 Project 修订（owner/editor）；DELETE `/projects/{id}/drawing-annotations/{annotation_id}?expected_version=N` → 移除标注并提交新修订。
+- POST `/projects/{id}/drawings/{version}/approval` `{drawing_sha256, tolerance_mm?, confirmed: true}` → 登录账户、时间、修订、STEP 与 PDF 内容摘要的设计评审批准记录；仅可批准当前修订（owner/editor）。
 - GET /projects/{id}/versions → `[{version, created_at, message}]`（任一项目成员）
 - POST /projects/{id}/restore `{expected_version, version}` → Project（创建新版本，owner/editor）
 - GET /projects/{id}/bom?version=N → 当前修订的结构化 BOM
 - GET /projects/{id}/parts/{instance_id}/export/fdm-stl?version=N → 指定修订的零件级定向 FDM STL，按项目权限读取并校验大小/SHA256
 - GET /projects/{id}/parts/{instance_id}/export/cnc-step?version=N → 指定修订的零件级 CNC STEP，按项目权限读取并校验大小/SHA256
 - GET /projects/{id}/export/{format}?version=N → 文件；format=step/stl/json/bom/dxf/pdf，需要项目只读权限。DXF 仅用于有匹配来源数据的钣金展开，并在下载时校验修订、大小和摘要。
-- `format=pdf` 从该设计修订经过校验的 `model.step` 生成 A3 工程图预览；可选 `tolerance_mm` 必须在 `(0,100]`，表示用户输入的整图一般尺寸公差。输出包括正交三视图、装配总包围盒尺寸、项目/修订/STEP SHA、零件材料工艺、当前修订规则摘要、最新同版已完成且未过期的动力/静力条件及缺失/未检查项。超过12项的零件材料表会续到后页。生成不修改 Project 或保存导出文件。当前只有总尺寸和一个全局公差，不支持局部特征尺寸、基准/形位公差、比例标注或图纸签审；因此该 PDF 是方案审阅材料，不是可投产工程图。求解完成或规则通过不等于强度合格。
+- `format=pdf` 从指定修订经过校验的 `model.step` 生成 A3 工程图；可选 `tolerance_mm` 必须在 `(0,100]`，表示用户输入的整图一般线性公差。响应 `X-Drawing-Content-SHA256` 是不含批准页的 PDF 内容摘要。输出还包括正交三视图、总体尺寸、纸面比例、零件材料/工艺、规则/同版分析摘要、参数尺寸/草图约束、已定义基准和待确认项；超过12项的零件材料表续页。
+- Project 的 `drawing_annotations` 按修订保存用户明确录入的局部公差记录：目标为现存特征数值参数 ID，类型为 `linear`（±mm）、`angular`（±°）或有限几何符号（平面度、平行度、垂直度、位置度），并记录有效 datum ID 与用户填写的 `source_kind/source_reference`。标注添加/删除不重算 CAD，但提交一个新修订；引用必须仍有效。PDF 将它们列在来源索引页，不自动解析标准、不会在 STEP 表面上生成引线，也不验算几何公差。
+- 批准须先下载确切版本和一般公差下的 PDF，再提交其内容摘要。服务端重新生成无批准页 PDF、校验内容 SHA 与 STEP SHA，并把批准人、时间、修订、公差和摘要追加到操作记录；同内容 GET 会附带批准页。批准范围固定为设计评审，账户操作记录不是数字签名或制造放行。几何更改、新的同版分析结果或 PDF 内容变化会改变内容摘要，不会复用旧批准。求解完成或规则通过不等于强度合格。
 - POST /projects/{id}/agent `{expected_version, message, resume?}` → HTTP 202 `{task_id, status: "queued"}`。暂停时普通请求返回409 `ai_paused`；显式设置 `resume: true` 时，服务先保存协作状态新版本，再创建任务。
 - GET /projects/{id}/tasks → 最近任务摘要；GET `/projects/{id}/tasks/{task_id}` → 持久任务、对话、结果和错误；任务状态为 `queued/running/paused/cancelled/completed/failed`。
 - Agent 对话按项目和发起用户保存。新任务从该用户最近的完成/失败/取消对话恢复，最多带入32条 user/assistant 消息；前端恢复时过滤 system/tool 内容并只显示自然语言结果。

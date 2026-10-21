@@ -131,7 +131,7 @@ export async function download(
   format: string,
   partInstanceId?: string,
   toleranceMm?: number,
-) {
+): Promise<string | null> {
   const query = new URLSearchParams({ version: String(version) });
   if (format === "pdf" && toleranceMm !== undefined)
     query.set("tolerance_mm", String(toleranceMm));
@@ -151,6 +151,9 @@ export async function download(
   }
   if (!response.ok)
     throw new Error(`导出失败 (${response.status})，请检查当前几何状态`);
+  const drawingSha256 = format === "pdf" ? response.headers.get("X-Drawing-Content-SHA256") : null;
+  if (format === "pdf" && !/^[0-9a-f]{64}$/.test(drawingSha256 ?? ""))
+    throw new Error("PDF 缺少可用于审签的内容摘要");
   const url = URL.createObjectURL(await response.blob());
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -159,6 +162,7 @@ export async function download(
     : `design-v${version}.${format === "bom" ? "csv" : format}`;
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return drawingSha256;
 }
 
 export async function loadStaticField(projectId: string, runId: string): Promise<StaticField> {

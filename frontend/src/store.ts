@@ -23,6 +23,8 @@ import {
   type StaticAnalysisRun,
   type StaticAnalysisRequest,
   type StaticField,
+  type DrawingAnnotation,
+  drawingApprovalSchema,
   type SpringDamper,
   authUserSchema,
   type AuthUser,
@@ -71,7 +73,10 @@ type Store = {
     label?: string,
   ) => Promise<unknown>;
   restore: (version: number) => Promise<void>;
-  export: (format: string, toleranceMm?: number) => Promise<void>;
+  export: (format: string, toleranceMm?: number) => Promise<string | null>;
+  addDrawingAnnotation: (annotation: DrawingAnnotation) => Promise<boolean>;
+  deleteDrawingAnnotation: (annotationId: string) => Promise<void>;
+  approveDrawing: (drawingSha256: string, toleranceMm?: number) => Promise<boolean>;
   exportPartFdm: (instanceId: string) => Promise<void>;
   exportPartCnc: (instanceId: string) => Promise<void>;
   exportPartSheet: (instanceId: string) => Promise<void>;
@@ -460,6 +465,49 @@ export const useDesign = create<Store>((set, get) => {
           : [...s.hidden, id],
       })),
     dismiss: () => set({ error: null }),
+    addDrawingAnnotation: async (annotation) => {
+      const p = get().project;
+      if (!p || get().busy) return false;
+      if (!canEdit(p.id)) {
+        fail(new Error("当前项目角色只有查看权限"));
+        return false;
+      }
+      set({ busy: "保存图纸标注", error: null });
+      try {
+        const next = parseProject(await request(`/projects/${p.id}/drawing-annotations`, {
+          method: "POST",
+          body: JSON.stringify({ expected_version: p.current_version, annotation }),
+        }));
+        accept(next);
+        await refresh(next);
+        log(`已保存图纸标注 · v${next.current_version}`);
+        return true;
+      } catch (e) {
+        fail(e);
+        return false;
+      } finally {
+        set({ busy: null });
+      }
+    },
+    deleteDrawingAnnotation: async (annotationId) => {
+      const p = get().project;
+      if (!p || get().busy) return;
+      if (!canEdit(p.id)) return fail(new Error("当前项目角色只有查看权限"));
+      set({ busy: "删除图纸标注", error: null });
+      try {
+        const next = parseProject(await request(
+          `/projects/${p.id}/drawing-annotations/${encodeURIComponent(annotationId)}?expected_version=${p.current_version}`,
+          { method: "DELETE" },
+        ));
+        accept(next);
+        await refresh(next);
+        log(`已删除图纸标注 · v${next.current_version}`);
+      } catch (e) {
+        fail(e);
+      } finally {
+        set({ busy: null });
+      }
+    },
     tool: async (tool, args = {}, label = "计算设计") => {
       const p = get().project;
       if (!p || get().busy) return;
@@ -540,13 +588,40 @@ export const useDesign = create<Store>((set, get) => {
     },
     export: async (format, toleranceMm) => {
       const p = get().project;
-      if (!p || get().busy) return;
+      if (!p || get().busy) return null;
       set({ busy: `导出 ${format.toUpperCase()}`, error: null });
       try {
-        await download(p.id, p.current_version, format, undefined, toleranceMm);
+        const drawingSha256 = await download(p.id, p.current_version, format, undefined, toleranceMm);
         log(`已下载 ${format.toUpperCase()} · v${p.current_version}`);
+        return drawingSha256;
       } catch (e) {
         fail(e);
+        return null;
+      } finally {
+        set({ busy: null });
+      }
+    },
+    approveDrawing: async (drawingSha256, toleranceMm) => {
+      const p = get().project;
+      if (!p || get().busy) return false;
+      if (!canEdit(p.id)) {
+        fail(new Error("当前项目角色只有查看权限"));
+        return false;
+      }
+      set({ busy: "记录图纸评审批准", error: null });
+      try {
+        const approval = drawingApprovalSchema.parse(await request(
+          `/projects/${p.id}/drawings/${p.current_version}/approval`,
+          { method: "POST", body: JSON.stringify({ drawing_sha256: drawingSha256, tolerance_mm: toleranceMm ?? null, confirmed: true }) },
+        ));
+        if (approval.design_version !== p.current_version || approval.drawing_sha256 !== drawingSha256)
+          throw new Error("评审批准记录与当前工程图不一致");
+        await refresh(p);
+        log(`已记录设计评审批准 · v${p.current_version} · ${approval.actor}`);
+        return true;
+      } catch (e) {
+        fail(e);
+        return false;
       } finally {
         set({ busy: null });
       }

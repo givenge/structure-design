@@ -21,7 +21,7 @@ from pydantic import Field, ValidationError, model_validator
 
 from .artifact_files import file_record
 from .dynamics import AnalysisRun, DynamicsRequest, TrajectoryCheck, prepare_dynamics, run_chrono
-from .domain import MAX_STEP_IMPORT_BYTES, PARAMETERS, Datum, DesignBrief, ExtractedRequirement, Feature, GeometryResult, Joint, ManufacturingRuleSet, ManufacturingSettings, Material, PartDefinition, PartInstance, Pose, Project, SheetMetalBendData, Sketch, Specification, StepImport, StrictModel, analyze_design_brief, default_project, invalidated_features, joint_topology, now
+from .domain import MAX_STEP_IMPORT_BYTES, PARAMETERS, Datum, DesignBrief, DrawingAnnotation, ExtractedRequirement, Feature, GeometryResult, Joint, ManufacturingRuleSet, ManufacturingSettings, Material, PartDefinition, PartInstance, Pose, Project, SheetMetalBendData, Sketch, Specification, StepImport, StrictModel, analyze_design_brief, default_project, invalidated_features, joint_topology, now
 from .materials import material_catalog
 from .rules import hard_failures, run_checks
 from .static_analysis import (StaticAnalysisRequest, StaticAnalysisRun, prepare_static_analysis,
@@ -1132,6 +1132,34 @@ class DesignService:
                                     {"locked_parameters": project.locked_parameters, "ai_paused": True}, recompute=False,
                                     actor_user_id=actor_user_id)
         return project, {"locked_parameters": project.locked_parameters, "ai_paused": True}
+
+    async def add_drawing_annotation(self, project_id, expected_version, annotation, actor_user_id=None):
+        project = self.store.assert_version(project_id, expected_version)
+        if any(item.annotation_id == annotation.annotation_id for item in project.drawing_annotations):
+            raise DesignError("annotation_exists", "该图纸标注 ID 已存在", 409)
+        project.drawing_annotations.append(annotation)
+        project.ai_paused = True
+        try:
+            project = Project.model_validate(project.model_dump())
+        except ValidationError:
+            raise DesignError("invalid_drawing_annotation", "目标参数/基准无效，或该目标已有同类型标注", 422) from None
+        return await self.commit(project, expected_version, set(), "add_drawing_annotation", "user",
+                                 f"添加图纸标注 {annotation.annotation_id}",
+                                 {"drawing_annotation_id": annotation.annotation_id}, recompute=False,
+                                 actor_user_id=actor_user_id)
+
+    async def delete_drawing_annotation(self, project_id, expected_version, annotation_id, actor_user_id=None):
+        project = self.store.assert_version(project_id, expected_version)
+        original = len(project.drawing_annotations)
+        project.drawing_annotations = [item for item in project.drawing_annotations
+                                       if item.annotation_id != annotation_id]
+        if len(project.drawing_annotations) == original:
+            raise DesignError("annotation_not_found", "图纸标注不存在", 404)
+        project.ai_paused = True
+        return await self.commit(project, expected_version, set(), "delete_drawing_annotation", "user",
+                                 f"删除图纸标注 {annotation_id}",
+                                 {"drawing_annotation_id": annotation_id}, recompute=False,
+                                 actor_user_id=actor_user_id)
 
     async def apply_candidate(self, project_id, expected_version, args, actor="user", actor_user_id=None,
                               task_context=None):

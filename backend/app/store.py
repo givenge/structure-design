@@ -594,6 +594,49 @@ class Store:
         with self.connect() as db:
             db.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?)", (str(uuid4()), project_id, now(), actor, tool, version, status, message))
 
+    def add_drawing_approval(self, project_id, version, actor, approval):
+        message = json.dumps(approval, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT version FROM projects WHERE id=?", (project_id,)).fetchone()
+            if not row:
+                raise DesignError("not_found", "项目不存在", 404)
+            if row[0] != version:
+                raise DesignError("version_conflict", "项目已更新；请重新导出当前工程图后再批准", 409,
+                                  current_version=row[0])
+            existing = db.execute(
+                "SELECT created_at,actor,message FROM operations WHERE project_id=? AND version=? AND tool='drawing_approval' AND status='approved' ORDER BY created_at",
+                (project_id, version),
+            ).fetchall()
+            for created_at, existing_actor, existing_message in existing:
+                try:
+                    record = json.loads(existing_message)
+                except (TypeError, ValueError):
+                    continue
+                if existing_actor == actor and record == approval:
+                    return {"created_at": created_at, "actor": actor, **record}
+            created_at = now()
+            db.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?)",
+                       (str(uuid4()), project_id, created_at, actor, "drawing_approval", version, "approved", message))
+        return {"created_at": created_at, "actor": actor, **approval}
+
+    def drawing_approvals(self, project_id, version, drawing_sha256):
+        self.load_raw(project_id, version)
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT created_at,actor,message FROM operations WHERE project_id=? AND version=? AND tool='drawing_approval' AND status='approved' ORDER BY created_at DESC LIMIT 200",
+                (project_id, version),
+            ).fetchall()
+        approvals = []
+        for created_at, actor, message in rows:
+            try:
+                record = json.loads(message)
+            except (TypeError, ValueError):
+                continue
+            if record.get("drawing_sha256") == drawing_sha256:
+                approvals.append({"created_at": created_at, "actor": actor, **record})
+        return list(reversed(approvals))
+
     def operations(self, project_id):
         self.load_raw(project_id)
         with self.connect() as db:

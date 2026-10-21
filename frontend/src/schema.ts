@@ -367,6 +367,30 @@ export const designBriefSchema = z.object({
   clarification_questions: z.array(z.string().min(1).max(500)),
   assumptions: z.array(z.string().min(1).max(500)),
 });
+export const drawingAnnotationSchema = z.object({
+  annotation_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+  feature_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+  parameter: z.string().min(1).max(100).regex(/^[A-Za-z0-9_]+$/),
+  kind: z.enum(["linear", "angular", "geometric"]),
+  value: number.positive().max(1000),
+  symbol: z.enum(["flatness", "parallelism", "perpendicularity", "position"]).nullable(),
+  datum_ids: z.array(z.string().min(1).max(100)).max(3),
+  source_kind: z.enum(["user_instruction", "standard", "document"]),
+  source_reference: z.string().min(1).max(120),
+}).strict().superRefine((annotation, ctx) => {
+  if ((annotation.kind === "geometric") !== (annotation.symbol !== null)
+    || (annotation.kind !== "geometric" && annotation.datum_ids.length > 0)
+    || (annotation.symbol === "flatness" && annotation.datum_ids.length > 0)
+    || (["parallelism", "perpendicularity", "position"].includes(annotation.symbol ?? "")
+      && annotation.datum_ids.length === 0))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "公差类型与基准引用不匹配" });
+});
+export type DrawingAnnotation = z.infer<typeof drawingAnnotationSchema>;
+export const drawingApprovalSchema = z.object({
+  created_at: z.string(), actor: z.string().min(1), design_version: z.number().int().positive(),
+  scope: z.literal("design_review"), drawing_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  step_sha256: z.string().regex(/^[0-9a-f]{64}$/), tolerance_mm: number.positive().max(100).nullable(),
+}).strict();
 export const projectSchema = z
   .object({
     schema_version: z.literal("1.0"),
@@ -385,6 +409,7 @@ export const projectSchema = z
     instances: z.array(partInstanceSchema).max(128).default([]),
     joints: z.array(jointSchema).max(1000).default([]),
     step_imports: z.array(stepImportSchema).max(8).default([]),
+    drawing_annotations: z.array(drawingAnnotationSchema).max(500).default([]),
     assembly: z.array(z.unknown()),
     geometry: geometrySchema.nullable(),
     checks: z.array(checkSchema),
@@ -446,6 +471,12 @@ export const projectSchema = z
     const ids = project.features.map((f) => f.feature_id);
     if (new Set(ids).size !== ids.length)
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "重复的特征标识" });
+    const annotationTargets = project.drawing_annotations.map((item) =>
+      JSON.stringify([item.feature_id, item.parameter, item.kind, item.symbol, item.datum_ids]));
+    if (new Set(project.drawing_annotations.map((item) => item.annotation_id)).size !== project.drawing_annotations.length
+      || new Set(annotationTargets).size !== annotationTargets.length
+      || project.drawing_annotations.some((item) => !ids.includes(item.feature_id)))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["drawing_annotations"], message: "图纸标注标识重复或引用不存在的特征" });
     const definitions = new Map(project.part_definitions.map((part) => [part.definition_id, part]));
     if (definitions.size !== project.part_definitions.length ||
         new Set(project.part_definitions.flatMap((part) => part.source_part_id ? [part.source_part_id] : [])).size !== project.part_definitions.filter((part) => part.source_part_id).length)

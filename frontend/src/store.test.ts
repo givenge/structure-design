@@ -49,6 +49,7 @@ beforeEach(() => {
     busy: null,
     error: null,
     connected: true,
+    user: null,
     logs: [],
     chat: [],
     optimization: null,
@@ -57,6 +58,22 @@ beforeEach(() => {
   });
 });
 describe("transactional editor state", () => {
+  it("records approval for the downloaded PDF content hash and selected tolerance", async () => {
+    const drawingSha256 = "a".repeat(64), stepSha256 = "b".repeat(64);
+    mockedRequest.mockImplementation(async (path) => {
+      if (path.endsWith("/approval")) return {
+        created_at: "2026-10-21T00:00:00Z", actor: "engineer", design_version: 1,
+        scope: "design_review", drawing_sha256: drawingSha256, step_sha256: stepSha256, tolerance_mm: 0.2,
+      };
+      return [];
+    });
+    await expect(useDesign.getState().approveDrawing(drawingSha256, 0.2)).resolves.toBe(true);
+    const call = mockedRequest.mock.calls.find(([path]) => path.endsWith("/approval"));
+    expect(call?.[1]).toMatchObject({ method: "POST" });
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({
+      drawing_sha256: drawingSha256, tolerance_mm: 0.2, confirmed: true,
+    });
+  });
   it("keeps the last valid design when a geometry modification fails", async () => {
     mockedRequest.mockRejectedValue(new Error("几何失败：实体无效"));
     await useDesign.getState().tool("update_feature_parameters", {

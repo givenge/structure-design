@@ -918,6 +918,35 @@ class Feature(StrictModel):
         return self
 
 
+class DrawingAnnotation(StrictModel):
+    annotation_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1, max_length=100,
+                               pattern=r"^[a-zA-Z0-9_-]+$")
+    feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    parameter: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_]+$")
+    kind: Literal["linear", "angular", "geometric"]
+    value: float = Field(gt=0, le=1000)
+    symbol: Literal["flatness", "parallelism", "perpendicularity", "position"] | None = None
+    datum_ids: list[str] = Field(default_factory=list, max_length=3)
+    source_kind: Literal["user_instruction", "standard", "document"]
+    source_reference: str = Field(min_length=1, max_length=120)
+
+    @model_validator(mode="after")
+    def explicit_reference(self):
+        self.source_reference = self.source_reference.strip()
+        if (not self.source_reference or any(ord(char) < 32 or ord(char) == 127 for char in self.source_reference)
+                or len(set(self.datum_ids)) != len(self.datum_ids)):
+            raise ValueError("Drawing annotations require a source and unique datum references")
+        if (self.kind == "geometric") != (self.symbol is not None):
+            raise ValueError("Only geometric annotations have a geometric symbol")
+        if self.kind != "geometric" and self.datum_ids:
+            raise ValueError("Only geometric annotations can reference datums")
+        if self.symbol == "flatness" and self.datum_ids:
+            raise ValueError("Flatness does not reference a datum")
+        if self.symbol in ("parallelism", "perpendicularity", "position") and not self.datum_ids:
+            raise ValueError("This geometric annotation requires an explicit datum")
+        return self
+
+
 def dependency_order(features: list[Feature]) -> list[str]:
     by_id = {f.feature_id: f for f in features}
     if len(by_id) != len(features):
@@ -970,6 +999,7 @@ class Project(StrictModel):
     instances: list[PartInstance] = Field(default_factory=list, max_length=128)
     joints: list[Joint] = Field(default_factory=list, max_length=1000)
     step_imports: list[StepImport] = Field(default_factory=list, max_length=8)
+    drawing_annotations: list[DrawingAnnotation] = Field(default_factory=list, max_length=500)
     assembly: list[dict[str, Any]] = Field(default_factory=list)
     geometry: dict[str, Any] | None = None
     checks: list[dict[str, Any]] = Field(default_factory=list)
@@ -1001,6 +1031,25 @@ class Project(StrictModel):
         if any(sketch_id not in sketch_ids for sketch_id in sketch_references):
             raise ValueError("Solid feature references a missing sketch")
         definitions = {part.definition_id: part for part in self.part_definitions}
+        if len({item.annotation_id for item in self.drawing_annotations}) != len(self.drawing_annotations):
+            raise ValueError("Drawing annotation IDs must be unique")
+        annotation_targets = [(item.feature_id, item.parameter, item.kind, item.symbol, tuple(item.datum_ids))
+                             for item in self.drawing_annotations]
+        if len(set(annotation_targets)) != len(annotation_targets):
+            raise ValueError("A drawing target cannot have duplicate tolerance annotations")
+        for annotation in self.drawing_annotations:
+            feature = next((item for item in self.features if item.feature_id == annotation.feature_id), None)
+            target = feature.parameters.get(annotation.parameter) if feature else None
+            if feature is None or type(target) is not float:
+                raise ValueError("Drawing annotation must reference a current numeric feature parameter")
+            is_angle = annotation.parameter in {"draft_angle", "angle_degrees"}
+            if (annotation.kind == "angular") != is_angle:
+                raise ValueError("Drawing annotation units must match the referenced feature parameter")
+            if annotation.kind == "geometric":
+                definition = definitions.get(feature.target_definition_id)
+                valid_datums = {datum.datum_id for datum in definition.datums if datum.status == "valid"} if definition else set()
+                if not set(annotation.datum_ids) <= valid_datums:
+                    raise ValueError("Geometric annotation must reference valid datums on its target definition")
         stocks = [feature for feature in self.features if feature.type == "stock"]
         if len(definitions) != len(self.part_definitions):
             raise ValueError("Part definition IDs must be unique")
