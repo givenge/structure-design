@@ -1,0 +1,245 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+vi.mock("./api", async (original) => ({
+  ...(await original<typeof import("./api")>()),
+  request: vi.fn(),
+  download: vi.fn(),
+}));
+import { request } from "./api";
+import { useDesign } from "./store";
+import { projectFixture } from "./schema.fixture";
+import type { Project } from "./schema";
+const mockedRequest = vi.mocked(request);
+function version(version: number, wall: number): Project {
+  const p = projectFixture();
+  p.current_version = version;
+  p.geometry!.design_version = version;
+  p.checks = p.checks.map((c) => ({ ...c, design_version: version }));
+  p.features[0].parameters.wall_thickness = wall;
+  return p;
+}
+function blankProject(): Project {
+  const p = projectFixture();
+  p.template_id = "blank";
+  p.design_brief = { request_text: "固定传感器", extracted_requirements: [], clarification_questions: ["材料是什么？"], assumptions: [] };
+  p.features = [];
+  p.geometry = null;
+  p.checks = [];
+  p.spec.product_category = "mechanical_assembly";
+  p.spec.process = "unspecified";
+  p.spec.material = { name: "待确认", density_g_cm3: null, price_per_kg: null };
+  return p;
+}
+function agentTask(project: Project, status: string, stage: string, result: unknown = null, pause = false, cancel = false) {
+  return {
+    id: "task-1", project_id: project.id, user_id: "user-1", kind: "agent", status, stage,
+    source_version: project.current_version, payload: { message: "继续设计", attempt: 0 }, conversation: {}, result, error: null,
+    cancel_requested: cancel, pause_requested: pause,
+    created_at: "2026-10-20T00:00:00Z", updated_at: "2026-10-20T00:00:01Z",
+  };
+}
+beforeEach(() => {
+  vi.clearAllMocks();
+  useDesign.setState({
+    project: projectFixture(),
+    projects: [],
+    versions: [],
+    operations: [],
+    selected: "shell",
+    hidden: [],
+    busy: null,
+    error: null,
+    connected: true,
+    logs: [],
+    chat: [],
+    optimization: null,
+    undoStack: [],
+    redoStack: [],
+  });
+});
+describe("transactional editor state", () => {
+  it("keeps the last valid design when a geometry modification fails", async () => {
+    mockedRequest.mockRejectedValue(new Error("几何失败：实体无效"));
+    await useDesign.getState().tool("update_feature_parameters", {
+      feature_id: "shell",
+      parameters: { wall_thickness: 99 },
+    });
+    expect(useDesign.getState().project?.current_version).toBe(1);
+    expect(
+      useDesign.getState().project?.features[0].parameters.wall_thickness,
+    ).toBe(2);
+    expect(useDesign.getState().busy).toBeNull();
+    expect(useDesign.getState().undoStack).toEqual([]);
+    expect(useDesign.getState().error).toContain("实体无效");
+  });
+  it("rejects a successful HTTP response containing an old mesh", async () => {
+    const invalid = version(2, 2.4);
+    invalid.geometry!.design_version = 1;
+    mockedRequest.mockResolvedValue({ project: invalid, result: {} });
+    await useDesign.getState().tool("update_feature_parameters", {
+      feature_id: "shell",
+      parameters: { wall_thickness: 2.4 },
+    });
+    expect(useDesign.getState().project?.current_version).toBe(1);
+    expect(useDesign.getState().error).toContain("几何结果与设计版本不同");
+  });
+  it("undoes and redoes by restoring snapshots using the latest expected version", async () => {
+    const writes: Record<string, unknown>[] = [];
+    let current = version(1, 2);
+    mockedRequest.mockImplementation(async (path, init) => {
+      if (path.endsWith("/versions"))
+        return [
+          {
+            version: current.current_version,
+            created_at: "2026-10-15T00:00:00Z",
+            message: "保存",
+          },
+        ];
+      if (path.endsWith("/operations")) return [];
+      if (path === "/projects") return [{ id: current.id, name: current.name, current_version: current.current_version, role: "owner" }];
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      writes.push(body);
+      if (path.endsWith("/tools")) {
+        current = version(2, 2.4);
+        return { project: current, result: { version: 2 } };
+      }
+      if (path.endsWith("/restore")) {
+        current = version(
+          current.current_version + 1,
+          body.version === 1 ? 2 : 2.4,
+        );
+        return current;
+      }
+      throw new Error(`Unexpected ${path}`);
+    });
+    await useDesign.getState().tool("update_feature_parameters", {
+      feature_id: "shell",
+      parameters: { wall_thickness: 2.4 },
+    });
+    expect(useDesign.getState().undoStack).toEqual([1]);
+    await useDesign.getState().undo();
+    expect(
+      useDesign.getState().project?.features[0].parameters.wall_thickness,
+    ).toBe(2);
+    expect(useDesign.getState().project?.current_version).toBe(3);
+    await useDesign.getState().redo();
+    expect(
+      useDesign.getState().project?.features[0].parameters.wall_thickness,
+    ).toBe(2.4);
+    expect(useDesign.getState().project?.current_version).toBe(4);
+    expect(writes.slice(1)).toEqual([
+      { version: 1, expected_version: 2 },
+      { version: 2, expected_version: 3 },
+    ]);
+    expect(useDesign.getState().redoStack).toEqual([]);
+  });
+
+  it("sends an explicit resume flag for a handover", async () => {
+    const project = projectFixture();
+    mockedRequest.mockImplementation(async (path) => {
+      if (path.endsWith("/agent")) return { task_id: "task-1", status: "queued" };
+      if (path.endsWith("/tasks/task-1/events?after=0")) return [];
+      if (path.endsWith("/tasks/task-1")) return {
+        id: "task-1", project_id: project.id, user_id: "user-1", kind: "agent",
+        status: "completed", stage: "completed", source_version: 1,
+        payload: { message: "继续设计", attempt: 0 }, conversation: {},
+        result: { project, messages: ["已从最新版本继续"], tool_calls: [] }, error: null,
+        cancel_requested: false, pause_requested: false,
+        created_at: "2026-10-19T00:00:00Z", updated_at: "2026-10-19T00:00:01Z",
+      };
+      if (path.endsWith("/versions") || path.endsWith("/operations") || path === "/projects") return [];
+      throw new Error(`Unexpected ${path}`);
+    });
+    await useDesign.getState().agent("继续设计", true);
+    const body = JSON.parse(String(mockedRequest.mock.calls.find(([path]) => String(path).endsWith("/agent"))?.[1]?.body));
+    expect(body).toMatchObject({ expected_version: 1, message: "继续设计", resume: true });
+    expect(useDesign.getState().project?.id).toBe(project.id);
+    expect(useDesign.getState().chat.at(-1)?.text).toBe("已从最新版本继续");
+  });
+
+  it("creates a blank project with its original request", async () => {
+    const project = blankProject();
+    mockedRequest.mockImplementation(async (path, init) => {
+      if (path === "/projects" && init?.method === "POST") return project;
+      if (path === "/projects") return [{ id: project.id, name: project.name, current_version: 1, role: "owner" }];
+      if (path.endsWith("/versions") || path.endsWith("/operations") || path.endsWith("/tasks")
+        || path.endsWith("/analyses/dynamics") || path.endsWith("/analyses/static")) return [];
+      throw new Error(`Unexpected ${path}`);
+    });
+    await useDesign.getState().newProject(project.name, "blank", project.design_brief!.request_text);
+    const body = JSON.parse(String(mockedRequest.mock.calls.find(([path, init]) => path === "/projects" && init?.method === "POST")?.[1]?.body));
+    expect(body).toMatchObject({ template_id: "blank", request_text: "固定传感器" });
+    expect(useDesign.getState().project?.geometry).toBeNull();
+  });
+
+  it("restores visible chat while filtering system and tool messages", async () => {
+    const project = projectFixture();
+    const task = {
+      id: "task-1", project_id: project.id, user_id: "user-1", kind: "agent",
+      status: "completed", stage: "completed", source_version: 1,
+      payload: { message: "本轮问题", attempt: 0 },
+      conversation: { messages: [
+        { role: "system", content: "private prompt" },
+        { role: "user", content: "上一轮问题" },
+        { role: "assistant", content: "上一轮回答" },
+        { role: "user", content: "本轮问题" },
+        { role: "assistant", content: "本轮回答" },
+        { role: "tool", content: "{\"secret\":true}" },
+      ] },
+      result: { project, messages: ["本轮回答", "设计仍需工程复核"], tool_calls: [] }, error: null,
+      cancel_requested: false, pause_requested: false,
+      created_at: "2026-10-20T00:00:00Z", updated_at: "2026-10-20T00:00:01Z",
+    };
+    mockedRequest.mockImplementation(async (path) => {
+      if (path === `/projects/${project.id}`) return project;
+      if (path === "/projects") return [{ id: project.id, name: project.name, current_version: 1, role: "owner" }];
+      if (path.endsWith("/versions") || path.endsWith("/operations")) return [];
+      if (path.endsWith("/analyses/dynamics")) return [];
+      if (path.endsWith("/analyses/static")) return [];
+      if (path.endsWith("/tasks")) return [{ ...task, result: undefined, conversation: undefined }];
+      if (path.endsWith("/tasks/task-1")) return task;
+      throw new Error(`Unexpected ${path}`);
+    });
+    await useDesign.getState().load(project.id);
+    expect(useDesign.getState().chat.map((message) => message.text)).toEqual([
+      "上一轮问题", "上一轮回答", "本轮问题", "本轮回答", "设计仍需工程复核",
+    ]);
+  });
+
+  it("shows pause and cancellation states for the active task", async () => {
+    const project = projectFixture();
+    useDesign.setState({ activeTaskId: "task-1", activeTaskProjectId: project.id, taskStatus: "running", taskStage: "waiting_for_model" });
+    mockedRequest.mockResolvedValueOnce(agentTask(project, "paused", "paused", null, true));
+    await useDesign.getState().pauseAgent();
+    expect(useDesign.getState()).toMatchObject({ taskStatus: "paused", taskStage: "paused", taskPauseRequested: true });
+
+    mockedRequest.mockImplementation(async (path) => {
+      if (path.endsWith("/cancel")) return agentTask(project, "cancelled", "cancelled", null, false, false);
+      if (path.endsWith("/tasks/task-1/events?after=0")) return [];
+      if (path.endsWith("/tasks/task-1")) return agentTask(project, "cancelled", "cancelled", null, false, false);
+      throw new Error(`Unexpected ${path}`);
+    });
+    await useDesign.getState().cancelAgent();
+    expect(useDesign.getState().activeTaskId).toBeNull();
+    expect(useDesign.getState().chat.at(-1)?.text).toContain("任务已取消");
+  });
+
+  it("continues a paused task and displays its explanation without tool JSON", async () => {
+    const project = projectFixture();
+    const completed = agentTask(project, "completed", "completed", {
+      project, messages: ["已完成修改并检查。"],
+      tool_calls: [{ tool: "update_feature_parameters", arguments: { wall_thickness: 2.4 } }],
+    });
+    mockedRequest.mockImplementation(async (path) => {
+      if (path.endsWith("/resume")) return agentTask(project, "queued", "queued");
+      if (path.endsWith("/tasks/task-1/events?after=0")) return [];
+      if (path.endsWith("/tasks/task-1")) return completed;
+      if (path.endsWith("/versions") || path.endsWith("/operations") || path === "/projects") return [];
+      throw new Error(`Unexpected ${path}`);
+    });
+    useDesign.setState({ activeTaskId: "task-1", activeTaskProjectId: project.id, taskStatus: "paused", taskStage: "paused" });
+    await useDesign.getState().resumeAgent();
+    expect(useDesign.getState().activeTaskId).toBeNull();
+    expect(useDesign.getState().chat.at(-1)?.text).toBe("已完成修改并检查。");
+    expect(useDesign.getState().chat.map((item) => item.text).join("\n")).not.toContain("arguments");
+  });
+});

@@ -1,0 +1,458 @@
+import { describe, expect, it } from "vitest";
+import { parseProject, optimizationSchema, featureSchema, jointSchema, specSchema, dynamicsRunSchema, staticAnalysisRunSchema } from "./schema";
+import { manufacturingSettingsSchema, sheetMetalBendDataSchema } from "./materials";
+import { compareProjects } from "./compare";
+import { projectFixture } from "./schema.fixture";
+describe("versioned CAD response boundary", () => {
+  it("parses list-valued loft feature parameters for the generic editor", () => {
+    const feature = featureSchema.parse({
+      feature_id: "loft", name: "放样", type: "loft",
+      parameters: { section_sketch_ids: ["section-a", "section-b"], ruled: false },
+      depends_on: [], status: "valid", diagnostics: [],
+      created_at: "2026-10-20T00:00:00Z", modified_at: "2026-10-20T00:00:00Z",
+    });
+    expect(feature.parameters.section_sketch_ids).toEqual(["section-a", "section-b"]);
+  });
+  it("accepts CNC as the current manufacturing process", () =>
+    expect(specSchema.parse({ ...projectFixture().spec, process: "cnc" }).process).toBe("cnc"));
+  it("accepts sheet metal as the current manufacturing process", () =>
+    expect(specSchema.parse({ ...projectFixture().spec, process: "sheet_metal" }).process).toBe("sheet_metal"));
+  it("accepts FDM settings and version-bound print geometry", () => {
+    const project = projectFixture();
+    project.spec.process = "fdm";
+    project.spec.fdm_print = {
+      orientation: "x_up", build_volume_mm: { length: 100, width: 100, height: 100 },
+      minimum_wall_thickness_mm: 1, minimum_feature_size_mm: 0.8, max_overhang_from_vertical_degrees: 45,
+    };
+    project.geometry!.fdm_print = {
+      design_version: 1, orientation: "x_up", build_bbox: project.geometry!.bounding_box!,
+      support_required: false, unsupported_triangle_count: 0,
+    };
+    expect(parseProject(project).geometry?.fdm_print?.orientation).toBe("x_up");
+    project.geometry!.fdm_print.design_version = 2;
+    expect(() => parseProject(project)).toThrow("制造输出与设计版本不同");
+  });
+  it("accepts a version-bound sheet metal DXF only with its source record", () => {
+    const project = projectFixture();
+    project.spec.process = "sheet_metal";
+    project.spec.sheet_metal_bend_data = {
+      material_grade: "SPCC", thickness_mm: 2, inside_radius_mm: 2, k_factor: 0.33,
+      source_title: "Bend table", source_revision: "R1", source_url: "https://example.invalid/bends",
+      retrieved_on: "2026-10-20",
+    };
+    project.geometry!.flat_pattern = {
+      design_version: 1, status: "available", reason: null, file_name: "model.dxf", size: 10,
+      sha256: "a".repeat(64), source: project.spec.sheet_metal_bend_data, bend_allowances: [{
+        feature_id: "flange", angle_degrees: 90, inside_radius_mm: 2, thickness_mm: 2,
+        k_factor: 0.33, allowance_mm: Math.PI / 2 * (2 + 0.33 * 2),
+      }],
+    };
+    expect(parseProject(project).geometry?.flat_pattern?.status).toBe("available");
+    project.geometry!.flat_pattern!.sha256 = "invalid";
+    expect(() => parseProject(project)).toThrow();
+    Object.assign(project.geometry!.flat_pattern!, {
+      status: "overlap", reason: "developed_overlap", file_name: null, size: null, sha256: null,
+      bend_allowances: [],
+    });
+    expect(parseProject(project).geometry?.flat_pattern?.status).toBe("overlap");
+  });
+  it("accepts matching design, mesh and rule versions", () =>
+    expect(parseProject(projectFixture()).geometry?.design_version).toBe(1));
+  it("parses the exact per-part center of mass and inertia tensor", () => {
+    const project = projectFixture();
+    project.geometry!.parts[0].mass_properties = {
+      center_of_mass_mm: [5, 10, 15], inertia_tensor_mm5: [[1, 0, 0], [0, 2, 0], [0, 0, 3]],
+    };
+    expect(parseProject(project).geometry?.parts[0].mass_properties?.center_of_mass_mm).toEqual([5, 10, 15]);
+    project.geometry!.parts[0].mass_properties.inertia_tensor_mm5[0][1] = 0.5;
+    expect(() => parseProject(project)).toThrow("惯量矩阵必须对称");
+  });
+  it("parses version-bound Chrono trajectories and rejects mixed result versions", () => {
+    const vector = [0, 0, 0] as [number, number, number];
+    const state = {
+      instance_id: "body", position_m: vector, velocity_m_s: vector, acceleration_m_s2: vector,
+      rotation_xyzw: [0, 0, 0, 1] as [number, number, number, number],
+      angular_velocity_rad_s: vector, angular_acceleration_rad_s2: vector,
+    };
+    const value = {
+      run_id: "run", project_id: "project", user_id: "user", design_version: 3, status: "completed" as const,
+      request: { expected_version: 3, duration_s: 0.1, time_step_s: 0.01, gravity_m_s2: [0, 0, -9.80665] as [number, number, number], ground_instance_ids: [], springs: [], clearance_threshold_mm: 1, max_surface_motion_mm: 1 },
+      input_sha256: "a".repeat(64), material_revisions: { body: "2026.1" },
+      result: { protocol_version: "1" as const, solver: "PyChrono 10.0.0" as const, design_version: 3,
+        samples: [
+          { time_s: 0, bodies: [state], joint_reactions: [], spring_reactions: [] },
+          { time_s: 0.1, bodies: [state], joint_reactions: [], spring_reactions: [] },
+        ], trajectory: { status: "clear" as const, design_version: 3, initial_time_s: 0, final_time_s: 0.1,
+          last_checked_time_s: 0.1, solver_sample_count: 2, checked_sample_count: 2, interpolated_sample_count: 0,
+          pair_count: 0, pair_check_count: 0, clearance_threshold_mm: 1, requested_surface_motion_mm: 1,
+          maximum_surface_motion_mm: 0, coverage_complete: true, initial_penetrations: [], collisions: [], near_pairs: [], diagnostics: [] } },
+      error: null, stale: false, created_at: "2026-10-20T00:00:00Z", updated_at: "2026-10-20T00:00:01Z",
+    };
+    expect(dynamicsRunSchema.parse(value).result?.samples).toHaveLength(2);
+    expect(() => dynamicsRunSchema.parse({ ...value, result: { ...value.result, design_version: 2 } })).toThrow("分析结果版本必须与来源设计一致");
+    expect(() => dynamicsRunSchema.parse({ ...value, status: "failed", error: { code: "failed", message: "failed" } })).toThrow("完成的分析必须包含 Chrono 结果");
+  });
+  it("parses version-bound CalculiX static fields and rejects unsafe safety factors", () => {
+    const source = { kind: "reference" as const, title: "来源", publisher: "测试", revision: "R1",
+      retrieved_on: "2026-10-20", url: "https://example.test/material.pdf", sha256: "a".repeat(64) };
+    const boundary = { boundary_id: "fixed", region_id: "support", kind: "fixed" as const,
+      displacement_mm: null, pressure_pa: null, force_n: null, moment_nm: null };
+    const value = {
+      analysis_type: "static" as const, run_id: "run", project_id: "project", user_id: "user", design_version: 3,
+      status: "completed" as const,
+      request: { expected_version: 3, instance_id: "bar", regions: [
+        { region_id: "support", name: "固定面", origin_mm: [0, 0, 0], normal: [-1, 0, 0] },
+        { region_id: "load", name: "加载面", origin_mm: [100, 0, 0], normal: [1, 0, 0] },
+      ], boundaries: [boundary, { ...boundary, boundary_id: "force", region_id: "load", kind: "force",
+        force_n: [100, 0, 0] }], target_element_size_mm: 5, minimum_thickness_mm: null,
+        thickness_axis: null, elements_through_thickness: 3, isotropic_assumption_confirmed: false },
+      input_sha256: "b".repeat(64), material_revisions: { bar: "R1" }, stale: false,
+      result: { protocol_version: "1" as const, solver: "CalculiX 2.23" as const, design_version: 3,
+        instance_id: "bar", material_id: "steel", material_revision: "R1", material_source: source,
+        data_scope: "bulk" as const, test_conditions: "test", mesh: { gmsh_version: "4.15.2" as const,
+          element_type: "C3D10" as const, node_count: 100, element_count: 10, estimated_element_count: 100,
+          minimum_scaled_jacobian: 0.5, target_element_size_m: 0.005, elements_through_thickness: 3,
+          thickness_projection_span_m: null, maximum_element_projection_m: null,
+          regions: { support: { surface_count: 1, area_m2: 0.001 }, load: { surface_count: 1, area_m2: 0.001 } } },
+        converged: true as const, increments: 1, maximum_displacement_m: 1e-6, maximum_von_mises_pa: 1e6,
+        allowable_stress_pa: null, allowable_source: null, safety_factor: null,
+        reactions: [{ region_id: "support", force_n: [-100, 0, 0], moment_nm: [0, 0, 0] }],
+        force_balance_relative_error: 0, moment_balance_relative_error: 0,
+        field_file: { file_name: "field.bin" as const, size: 200, sha256: "c".repeat(64),
+          vertex_count: 10, triangle_count: 5, minimum_von_mises_pa: 100, maximum_von_mises_pa: 9e5,
+          maximum_displacement_m: 1e-6 }, diagnostics: ["没有允许应力"] },
+      error: null, created_at: "2026-10-20T00:00:00Z", updated_at: "2026-10-20T00:00:01Z",
+    };
+    expect(staticAnalysisRunSchema.parse(value).result?.mesh.element_type).toBe("C3D10");
+    const snapshot = { run_id: "d".repeat(36), design_version: 3, sample_time_s: 0.1,
+      target_instance_id: "bar", dynamics_input_sha256: "e".repeat(64), center_of_mass_m: [0, 0, 0],
+      body_force_n: [1, 2, 3], body_moment_about_com_nm: [4, 5, 6], connections: [],
+      omitted_support_joint_ids: ["ground-joint"] };
+    const dynamicValue = { ...value,
+      request: { ...value.request, dynamics_snapshot: { run_id: snapshot.run_id,
+        sample_time_s: snapshot.sample_time_s, bindings: [] } },
+      result: { ...value.result, dynamics_snapshot: snapshot },
+    };
+    expect(staticAnalysisRunSchema.parse(dynamicValue).result?.dynamics_snapshot?.connections).toEqual([]);
+    expect(() => staticAnalysisRunSchema.parse({ ...value, result: { ...value.result,
+      safety_factor: 2 } })).toThrow("安全系数必须绑定有效设计允许应力来源");
+  });
+  it("accepts a geometry-free project with unknown material properties", () => {
+    const project = projectFixture();
+    project.template_id = "blank";
+    project.design_brief = { request_text: "支架", extracted_requirements: [],
+      clarification_questions: ["材料牌号是什么？"], assumptions: [] };
+    project.features = [];
+    project.geometry = null;
+    project.checks = [];
+    project.spec.product_category = "mechanical_assembly";
+    project.spec.process = "unspecified";
+    project.spec.material = { name: "待确认", density_g_cm3: null, price_per_kg: null };
+    expect(parseProject(project)).toMatchObject({ template_id: "blank", geometry: null,
+      spec: { material: { density_g_cm3: null, price_per_kg: null } } });
+  });
+  it("loads version-bound sketch geometry and solver diagnostics", () => {
+    const project = projectFixture();
+    project.sketches = [{
+      sketch_id: "outline", name: "矩形轮廓", plane: "XY", origin: [0, 0, 0],
+      entities: [{ entity_id: "line", type: "line", start: [0, 0], end: [10, 0], construction: false }],
+      constraints: [{ constraint_id: "length", kind: "length", entity_ids: ["line"], value: 10, positions: null }],
+      created_at: "2026-10-20T00:00:00Z", modified_at: "2026-10-20T00:00:00Z",
+    }];
+    project.geometry!.sketch_reports = [{
+      sketch_id: "outline", plane: "XY", origin: [0, 0, 0], status: "underconstrained",
+      degrees_of_freedom: 2, entity_count: 1, constraint_count: 1, wire_count: 1,
+      closed_wire_count: 0, diagnostics: ["草图仍有 2 个自由度"],
+    }];
+    expect(parseProject(project).geometry?.sketch_reports[0].degrees_of_freedom).toBe(2);
+  });
+  it("rejects stale geometry rather than displaying it with new parameters", () => {
+    const p = projectFixture();
+    p.current_version = 2;
+    expect(() => parseProject(p)).toThrow("几何结果与设计版本不同");
+  });
+  it("rejects stale manufacturing reports independently of the mesh", () => {
+    const p = projectFixture();
+    p.checks[0].design_version = 0;
+    expect(() => parseProject(p)).toThrow("检查报告与设计版本不同");
+  });
+  it("rejects out-of-bounds triangles and incomplete vertex coordinates", () => {
+    const p = projectFixture();
+    p.geometry!.parts[0].mesh.triangles = [0, 1, 3];
+    expect(() => parseProject(p)).toThrow("CAD 网格");
+    p.geometry!.parts[0].mesh.triangles = [0, 1, 2];
+    p.geometry!.parts[0].mesh.vertices.push(0);
+    expect(() => parseProject(p)).toThrow("CAD 网格");
+  });
+  it("rejects unsupported protocol/unit boundaries", () => {
+    expect(() =>
+      parseProject({ ...projectFixture(), schema_version: "2.0" }),
+    ).toThrow();
+    expect(() =>
+      parseProject({ ...projectFixture(), units: "inch" }),
+    ).toThrow();
+  });
+  it("binds generated geometry to unique assembly definitions and instances", () => {
+    const project = projectFixture();
+    project.part_definitions = [{
+      definition_id: "shell", name: "下壳", kind: "manufactured", source_part_id: "shell",
+      source_feature_ids: ["shell"], import_id: null, source_node_id: null, source_has_geometry: false, manufacturing: null, datums: [],
+    }];
+    project.instances = [{ instance_id: "part-shell", definition_id: "shell", name: "下壳",
+      pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: null }];
+    expect(parseProject(project).instances[0].instance_id).toBe("part-shell");
+    project.instances[0].pose.rotation_xyzw = [0, 0, 0, 2];
+    expect(() => parseProject(project)).toThrow("单位长度");
+  });
+  it("rejects assembly instances that do not match generated geometry", () => {
+    const project = projectFixture();
+    project.part_definitions = [{
+      definition_id: "shell", name: "下壳", kind: "manufactured", source_part_id: "shell",
+      source_feature_ids: ["shell"], import_id: null, source_node_id: null, source_has_geometry: false, manufacturing: null, datums: [],
+    }];
+    project.instances = [{ instance_id: "missing-part", definition_id: "shell", name: "下壳",
+      pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: null }];
+    expect(() => parseProject(project)).toThrow("几何零件必须与当前生成零件实例一致");
+  });
+  it("validates joint datum references, motion limits and explicit invalidation", () => {
+    const project = projectFixture();
+    project.template_id = "step_import";
+    project.spec.product_category = "mechanical_assembly";
+    project.spec.process = "unspecified";
+    project.features = [];
+    project.checks = [];
+    project.geometry = null;
+    project.step_imports = [{ import_id: "import-1", original_name: "assembly.step", file_name: "step-import-1.step",
+      source_version: 1, size: 100, sha256: "a".repeat(64), source_units: [], assumed_unit: "MM", unit_assumed: true }];
+    project.part_definitions = ["a", "b"].map((id) => ({
+      definition_id: id, name: id, kind: "purchased" as const, source_part_id: null, source_feature_ids: [],
+      import_id: "import-1", source_node_id: `node-${id}`, source_has_geometry: true, manufacturing: null,
+      datums: [{ datum_id: `axis-${id}`, name: "Axis", kind: "axis" as const,
+        pose: { translation_mm: [0, 0, 0] as [number, number, number], rotation_xyzw: [0, 0, 0, 1] as [number, number, number, number] },
+        status: "valid" as const, invalid_reason: null }],
+    }));
+    project.instances = ["a", "b"].map((id) => ({ instance_id: `instance-${id}`, definition_id: id, name: id,
+      pose: { translation_mm: [0, 0, 0] as [number, number, number], rotation_xyzw: [0, 0, 0, 1] as [number, number, number, number] },
+      parent_instance_id: null }));
+    project.joints = [{ joint_id: "hinge", name: "Hinge", kind: "revolute",
+      parent_instance_id: "instance-a", child_instance_id: "instance-b", parent_datum_id: "axis-a", child_datum_id: "axis-b",
+      limits: { lower: -90, upper: 90 }, drive: { mode: "position", value: 45 }, status: "valid", invalid_reason: null }];
+    expect(parseProject(project).joints[0].status).toBe("valid");
+    project.joints[0].parent_datum_id = "missing-axis";
+    expect(() => parseProject(project)).toThrow("有效关节必须引用当前的实体实例与兼容基准");
+    project.joints[0].status = "invalid";
+    project.joints[0].invalid_reason = "基准已删除";
+    expect(parseProject(project).joints[0].status).toBe("invalid");
+    expect(jointSchema.safeParse({ ...project.joints[0], drive: { mode: "force", value: 1 } }).success).toBe(false);
+  });
+  it("accepts imported assembly hierarchy and a feature bound to its physical definition", () => {
+    const project = projectFixture();
+    project.features = [{
+      feature_id: "cut", name: "孔", type: "cut",
+      parameters: { sketch_id: "profile", length: 10, reverse: false }, depends_on: [],
+      target_definition_id: "part", status: "valid", diagnostics: [],
+      created_at: "2026-10-20T00:00:00Z", modified_at: "2026-10-20T00:00:00Z",
+    }];
+    project.spec.product_category = "mechanical_assembly";
+    project.spec.process = "unspecified";
+    project.step_imports = [{
+      import_id: "import-1", original_name: "assembly.step", file_name: "step-import-1.step",
+      source_version: 1, size: 100, sha256: "a".repeat(64), source_units: ["inch"],
+      assumed_unit: "MM", unit_assumed: false,
+    }];
+    project.part_definitions = [
+      { definition_id: "root", name: "Root", kind: "reference", source_part_id: null,
+        source_feature_ids: [], import_id: "import-1", source_node_id: "n1", source_has_geometry: false, manufacturing: null, datums: [] },
+      { definition_id: "part", name: "Part", kind: "purchased", source_part_id: null,
+        source_feature_ids: [], import_id: "import-1", source_node_id: "n2", source_has_geometry: true, manufacturing: null, datums: [] },
+    ];
+    project.instances = [
+      { instance_id: "root-instance", definition_id: "root", name: "Root",
+        pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: null },
+      { instance_id: "part-instance", definition_id: "part", name: "Part",
+        pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: "root-instance" },
+    ];
+    project.geometry!.parts = [{
+      part_id: "part-instance", feature_ids: ["part-instance", "cut"], name: "Part", kind: "purchased",
+      bbox: { min: [0, 0, 0], max: [10, 10, 10] }, volume_mm3: 900, solid_count: 1,
+      mass_properties: null,
+      mesh: { vertices: [0, 0, 0, 1, 0, 0, 0, 1, 0], triangles: [0, 1, 2] },
+    }];
+    project.geometry!.exact.volume_mm3 = 900;
+    project.geometry!.exact.solid_count = 1;
+    project.geometry!.bounding_box = { min: [0, 0, 0], max: [10, 10, 10] };
+    expect(parseProject(project).part_definitions[1].source_has_geometry).toBe(true);
+    const source = { kind: "manufacturer", title: "CNC fixture", publisher: "test", revision: "R1",
+      retrieved_on: "2026-10-20", url: "https://example.invalid/material", sha256: "a".repeat(64) } as const;
+    const part = project.part_definitions[1];
+    part.kind = "manufactured";
+    const cncManufacturing = manufacturingSettingsSchema.parse({ process: "cnc", material: {
+      material_id: "cnc-test", revision: "R1", family: "aluminum", grade: "6061-T6", condition: "T6",
+      process: "cnc", data_scope: "bulk", density_g_cm3: 2.7, source,
+    } });
+    part.manufacturing = cncManufacturing;
+    project.geometry!.part_cnc_exports = [{ design_version: 1, definition_id: "part",
+      instance_id: "part-instance", file_name: "part-cnc-part-instance.step", size: 100,
+      sha256: "a".repeat(64) }];
+    expect(parseProject(project).geometry?.part_cnc_exports[0].instance_id).toBe("part-instance");
+    project.geometry!.part_cnc_exports[0].design_version = 2;
+    expect(() => parseProject(project)).toThrow("CNC 零件文件必须绑定当前制造实例与修订");
+    project.geometry!.part_cnc_exports[0].design_version = 1;
+    project.features[0] = {
+      ...project.features[0], feature_id: "cnc-pocket", name: "腔槽", type: "pocket",
+      parameters: { x: 1, y: 1, length: 4, width: 4, depth: 2, corner_radius: 1,
+        tool_diameter: 2, tool_length: 3, min_wall_thickness: 1 }, target_definition_id: "part",
+    };
+    project.geometry!.parts[0].kind = "manufactured";
+    project.geometry!.parts[0].feature_ids = ["part-instance", "cnc-pocket"];
+    expect(parseProject(project).features[0].type).toBe("pocket");
+    cncManufacturing.process = "fdm";
+    cncManufacturing.material.process = "fdm";
+    expect(() => parseProject(project)).toThrow("附加特征必须引用有实体的导入零件");
+
+    const bendData = sheetMetalBendDataSchema.parse({
+      material_grade: "SPCC", thickness_mm: 2, inside_radius_mm: 2, k_factor: 0.33,
+      source_title: "Bend table", source_revision: "R1", source_url: "https://example.invalid/bends",
+      retrieved_on: "2026-10-20",
+    });
+    part.manufacturing = manufacturingSettingsSchema.parse({ process: "sheet_metal", material: {
+      ...cncManufacturing.material, material_id: "sheet-test", family: "steel", grade: "SPCC", condition: "cold rolled",
+      process: "sheet_metal", data_scope: "bulk", density_g_cm3: 7.85,
+    }, sheet_metal_bend_data: bendData });
+    project.geometry!.part_cnc_exports = [];
+    project.features = [
+      { ...project.features[0], feature_id: "part-sheet-blank", name: "平板", type: "sheet_blank",
+        parameters: { length: 100, width: 60, thickness: 2 }, depends_on: [], target_definition_id: "part" },
+      { ...project.features[0], feature_id: "part-flange", name: "法兰", type: "flange",
+        parameters: { side: "front", direction: "up", position: 4, length: 52, height: 15, inside_radius: 2, corner_relief: 4 },
+        depends_on: ["part-sheet-blank"], target_definition_id: "part" },
+    ];
+    project.geometry!.parts[0].feature_ids = ["part-instance", "part-sheet-blank", "part-flange"];
+    project.geometry!.part_sheet_exports = [{ design_version: 1, definition_id: "part", instance_id: "part-instance",
+      flat_pattern: { design_version: 1, status: "available", reason: null,
+        file_name: "part-sheet-part-instance.dxf", size: 100, sha256: "a".repeat(64), source: bendData,
+        bend_allowances: [{ feature_id: "part-flange", angle_degrees: 90, inside_radius_mm: 2,
+          thickness_mm: 2, k_factor: 0.33, allowance_mm: Math.PI / 2 * (2 + 0.33 * 2) }] } }];
+    expect(parseProject(project).geometry?.part_sheet_exports[0].flat_pattern.status).toBe("available");
+    project.geometry!.part_sheet_exports[0].design_version = 2;
+    expect(() => parseProject(project)).toThrow("钣金零件输出必须绑定当前制造实例与修订");
+  });
+  it("rejects imported references and parents that do not resolve", () => {
+    const project = projectFixture();
+    project.step_imports = [{
+      import_id: "import-1", original_name: "assembly.step", file_name: "step-import-1.step",
+      source_version: 1, size: 100, sha256: "a".repeat(64), source_units: [],
+      assumed_unit: "MM", unit_assumed: true,
+    }];
+    project.part_definitions = [{
+      definition_id: "part", name: "Part", kind: "purchased", source_part_id: null,
+      source_feature_ids: [], import_id: "missing-import", source_node_id: "n1", source_has_geometry: true, manufacturing: null, datums: [],
+    }];
+    project.instances = [{
+      instance_id: "part-instance", definition_id: "part", name: "Part",
+      pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: "missing-parent",
+    }];
+    expect(() => parseProject(project)).toThrow("零件定义引用了不存在的 STEP 源");
+  });
+});
+describe("optimization boundary", () => {
+  const run = () => ({
+    run_id: "run",
+    project_id: "project",
+    design_version: 1,
+    source_project_sha256: "a".repeat(64),
+    input_sha256: "b".repeat(64),
+    seed: 42,
+    count: 2,
+    algorithm: "random_sampling",
+    variables: { length: [100, 200] },
+    constraints: ["valid B-rep"],
+    objective_definitions: { mass_g: "volume × density" },
+    objective_weights: { mass: 0.6, cost: 0.15, space: 0.15, complexity: 0.1 },
+    analysis_constraints: { budget_s: null },
+    created_at: "2026-10-15T00:00:00Z",
+    candidates: [
+      {
+        candidate_id: "candidate-1",
+        parameters: { length: 150 },
+        variable_values: { "shell.length": 150 },
+        feasible: false,
+        failures: ["clearance"],
+        objectives: {},
+        score: null,
+        checks: [],
+        analysis_results: {},
+        geometry: null,
+      },
+    ],
+  });
+  it("retains failed candidates with empty objectives for inspection", () =>
+    expect(optimizationSchema.parse(run()).candidates[0].feasible).toBe(false));
+  it("rejects scoring infeasible candidates", () => {
+    const value = run();
+    expect(() =>
+      optimizationSchema.parse({
+        ...value,
+        candidates: [{ ...value.candidates[0], score: 0.2 }],
+      }),
+    ).toThrow("不可行候选不能评分");
+  });
+  it("requires objective details for feasible candidates", () => {
+    const value = run();
+    expect(() =>
+      optimizationSchema.parse({
+        ...value,
+        candidates: [{ ...value.candidates[0], feasible: true, score: 0.2 }],
+      }),
+    ).toThrow("可行候选缺少");
+  });
+  it("rejects candidate previews from another version", () => {
+    const value = run();
+    expect(() =>
+      optimizationSchema.parse({
+        ...value,
+        design_version: 2,
+        candidates: [
+          { ...value.candidates[0], geometry: projectFixture().geometry },
+        ],
+      }),
+    ).toThrow("候选几何或报告版本不同");
+  });
+  it("rejects a feasible candidate without its selected dynamics constraint result", () => {
+    const value = run();
+    expect(() => optimizationSchema.parse({
+      ...value,
+      analysis_constraints: { dynamics_run_id: "6a6e1446-7bc2-4a1a-90c8-57371f0a1a11", budget_s: 300 },
+      candidates: [{ ...value.candidates[0], feasible: true, score: 0.2,
+        objectives: { mass_g: 1, cost: 1, space_utilization: 0.5, complexity: 1 } }],
+    })).toThrow("可行候选缺少通过的同版动力学约束");
+  });
+});
+describe("design version comparison", () => {
+  it("compares parameter values while ignoring recompute metadata", () => {
+    const before = projectFixture(),
+      after = projectFixture();
+    after.current_version = 2;
+    after.features[0].modified_at = "2026-10-15T01:00:00Z";
+    after.features[0].parameters.wall_thickness = 2.4;
+    expect(compareProjects(before, after)).toEqual([
+      {
+        path: "特征.shell.parameters.wall_thickness",
+        before: "2",
+        after: "2.4",
+      },
+    ]);
+  });
+  it("detects deleted features and changed spec constraints", () => {
+    const before = projectFixture(),
+      after = projectFixture();
+    after.features = [];
+    after.spec.min_clearance = 2;
+    const result = compareProjects(before, after);
+    expect(result.map((r) => r.path)).toEqual([
+      "需求.min_clearance",
+      "特征.shell",
+    ]);
+    expect(result[1].after).toBe("—");
+  });
+});

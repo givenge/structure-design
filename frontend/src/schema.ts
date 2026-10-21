@@ -1,0 +1,960 @@
+import { z } from "zod";
+import { manufacturingSettingsSchema, sheetMetalBendDataSchema } from "./materials";
+import { materialSourceSchema } from "./materials";
+const number = z.number().finite();
+const point = z.tuple([number, number, number]);
+const box = z.object({ min: point, max: point });
+export const massPropertiesSchema = z.object({
+  center_of_mass_mm: point,
+  inertia_tensor_mm5: z.array(z.array(number).length(3)).length(3),
+}).strict().superRefine((properties, ctx) => {
+  const matrix = properties.inertia_tensor_mm5;
+  const scale = Math.max(1, ...matrix.flat().map(Math.abs));
+  for (let i = 0; i < 3; i++) {
+    if (matrix[i][i] <= 0 || matrix[i][i] > matrix[(i + 1) % 3][(i + 1) % 3] + matrix[(i + 2) % 3][(i + 2) % 3] + 1e-10 * scale)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["inertia_tensor_mm5"], message: "惯量矩阵的主对角项无效" });
+    for (let j = 0; j < 3; j++) if (Math.abs(matrix[i][j] - matrix[j][i]) > 1e-10 * scale)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["inertia_tensor_mm5"], message: "惯量矩阵必须对称" });
+  }
+});
+export type MassProperties = z.infer<typeof massPropertiesSchema>;
+const flatPatternSchema = z.object({
+  design_version: z.number().int().positive(),
+  status: z.enum(["available", "not_checked", "invalid_data", "overlap"]),
+  reason: z.enum(["missing_bend_data", "source_mismatch", "developed_overlap"]).nullable().default(null),
+  file_name: z.string().regex(/^(?:model|part-sheet-[A-Za-z0-9_-]+)\.dxf$/).nullable().default(null),
+  size: z.number().int().positive().nullable().default(null),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/).nullable().default(null),
+  source: sheetMetalBendDataSchema.nullable().default(null),
+  bend_allowances: z.array(z.object({
+    feature_id: z.string().min(1), angle_degrees: z.literal(90), inside_radius_mm: number.positive(),
+    thickness_mm: number.positive(), k_factor: number.positive().lt(1), allowance_mm: number.positive(),
+  }).strict()).default([]),
+}).strict().superRefine((pattern, ctx) => {
+  const hasFile = pattern.file_name !== null && pattern.size !== null && pattern.sha256 !== null;
+  if ((pattern.status === "available") !== hasFile)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "展开图文件信息与可用状态不一致" });
+  if (pattern.bend_allowances.length && pattern.source === null)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "折弯展开量缺少来源记录" });
+});
+const fdmPrintResultSchema = z.object({
+  design_version: z.number().int().positive(),
+  orientation: z.enum(["z_up", "x_up", "y_up"]),
+  build_bbox: box,
+  support_required: z.boolean().nullable(),
+  unsupported_triangle_count: z.number().int().nonnegative().nullable(),
+}).strict().superRefine((result, ctx) => {
+  if ((result.support_required === null) !== (result.unsupported_triangle_count === null)
+    || (result.support_required !== null && result.support_required !== (result.unsupported_triangle_count! > 0)))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "FDM 支撑需求与网格结果不一致" });
+});
+const partFdmExportSchema = z.object({
+  design_version: z.number().int().positive(),
+  definition_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+  instance_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+  file_name: z.string().regex(/^part-fdm-[A-Za-z0-9_-]+\.stl$/),
+  size: z.number().int().positive().max(50 * 1024 * 1024),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  orientation: z.enum(["z_up", "x_up", "y_up"]),
+  build_bbox: box,
+  support_required: z.boolean().nullable().default(null),
+  unsupported_triangle_count: z.number().int().nonnegative().nullable().default(null),
+}).strict().superRefine((result, ctx) => {
+  if (result.file_name !== `part-fdm-${result.instance_id}.stl`)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["file_name"], message: "FDM 零件文件名必须匹配实例标识" });
+  if ((result.support_required === null) !== (result.unsupported_triangle_count === null)
+    || (result.support_required !== null && result.support_required !== (result.unsupported_triangle_count! > 0)))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "FDM 零件支撑结果与三角面计数不一致" });
+});
+const partCncExportSchema = z.object({
+  design_version: z.number().int().positive(),
+  definition_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+  instance_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+  file_name: z.string().regex(/^part-cnc-[A-Za-z0-9_-]+\.step$/),
+  size: z.number().int().positive().max(50 * 1024 * 1024),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict().superRefine((result, ctx) => {
+  if (result.file_name !== `part-cnc-${result.instance_id}.step`)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["file_name"], message: "CNC 零件文件名必须匹配实例标识" });
+});
+const partSheetExportSchema = z.object({
+  design_version: z.number().int().positive(),
+  definition_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+  instance_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+  flat_pattern: flatPatternSchema,
+}).strict().superRefine((result, ctx) => {
+  if (result.flat_pattern.design_version !== result.design_version
+    || (result.flat_pattern.status === "available" && result.flat_pattern.file_name !== `part-sheet-${result.instance_id}.dxf`))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "钣金零件 DXF 必须匹配零件标识与修订" });
+});
+export const featureSchema = z.object({
+  feature_id: z.string(),
+  name: z.string(),
+  type: z.string(),
+  parameters: z.record(z.union([number, z.string(), z.boolean(), z.array(z.string())])),
+  depends_on: z.array(z.string()),
+  target_definition_id: z.string().nullable().default(null),
+  status: z.string(),
+  diagnostics: z.array(z.string()).default([]),
+  created_at: z.string(),
+  modified_at: z.string(),
+});
+export type Feature = z.infer<typeof featureSchema>;
+export const checkSchema = z.object({
+  rule_id: z.string(),
+  category: z.enum(["geometry", "empirical_dfm", "simulation"]),
+  status: z.enum(["pass", "fail", "not_checked"]),
+  severity: z.enum(["info", "warning", "error"]),
+  feature_ids: z.array(z.string()),
+  position: point.nullable(),
+  message: z.string(),
+  suggestion: z.string(),
+  design_version: z.number().int(),
+  rule_set_id: z.string(),
+  rule_set_version: z.string(),
+});
+export type Check = z.infer<typeof checkSchema>;
+const meshSchema = z
+  .object({
+    vertices: z.array(number).min(9),
+    triangles: z.array(z.number().int().nonnegative()).min(3),
+  })
+  .superRefine((mesh, ctx) => {
+    if (
+      mesh.vertices.length % 3 ||
+      mesh.triangles.length % 3 ||
+      mesh.triangles.some((i) => i >= mesh.vertices.length / 3)
+    )
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "CAD 网格索引或坐标无效",
+      });
+  });
+export const partSchema = z.object({
+  part_id: z.string(),
+  feature_ids: z.array(z.string()),
+  name: z.string(),
+  kind: z.enum(["manufactured", "purchased", "envelope"]),
+  bbox: box,
+  mesh: meshSchema,
+  volume_mm3: number.optional(),
+  solid_count: z.number().int().nonnegative().default(1),
+  mass_properties: massPropertiesSchema.nullable().default(null),
+});
+export type Part = z.infer<typeof partSchema>;
+export const geometrySchema = z.object({
+  protocol_version: z.literal("1"),
+  design_version: z.number().int(),
+  status: z.enum([
+    "success",
+    "geometry_failure",
+    "rule_failure",
+    "internal_error",
+  ]),
+  kernel: z.record(z.unknown()),
+  exact: z.object({
+    format: z.literal("B-rep"),
+    valid: z.boolean(),
+    solid_count: z.number().int(),
+    volume_mm3: number,
+  }),
+  parts: z.array(partSchema),
+  bounding_box: box,
+  diagnostics: z.array(z.string()),
+  recomputed_feature_ids: z.array(z.string()).default([]),
+  sketch_reports: z.array(z.object({
+    sketch_id: z.string(),
+    plane: z.enum(["XY", "XZ", "YZ"]),
+    origin: z.tuple([number, number, number]),
+    status: z.enum(["fully_constrained", "underconstrained", "contradictory", "invalid_geometry"]),
+    degrees_of_freedom: z.number().int().nonnegative(),
+    entity_count: z.number().int().nonnegative(),
+    constraint_count: z.number().int().nonnegative(),
+    wire_count: z.number().int().nonnegative(),
+    closed_wire_count: z.number().int().nonnegative(),
+    diagnostics: z.array(z.string()),
+  })).default([]),
+  flat_pattern: flatPatternSchema.optional(),
+  fdm_print: fdmPrintResultSchema.optional(),
+  part_fdm_exports: z.array(partFdmExportSchema).max(128).default([]),
+  part_cnc_exports: z.array(partCncExportSchema).max(128).default([]),
+  part_sheet_exports: z.array(partSheetExportSchema).max(128).default([]),
+});
+export type Geometry = z.infer<typeof geometrySchema>;
+const dimensions = z.object({
+  length: number.positive(),
+  width: number.positive(),
+  height: number.positive(),
+});
+export const fdmPrintSettingsSchema = z.object({
+  orientation: z.enum(["z_up", "x_up", "y_up"]).default("z_up"),
+  build_volume_mm: dimensions.nullable().default(null),
+  minimum_wall_thickness_mm: number.positive().nullable().default(null),
+  minimum_feature_size_mm: number.positive().nullable().default(null),
+  max_overhang_from_vertical_degrees: number.min(0).max(90).nullable().default(null),
+}).strict();
+const point2 = z.tuple([number, number]);
+export const sketchEntitySchema = z.discriminatedUnion("type", [
+  z.object({ entity_id: z.string(), type: z.literal("line"), start: point2, end: point2, construction: z.boolean() }),
+  z.object({ entity_id: z.string(), type: z.literal("arc"), start: point2, through: point2, end: point2, construction: z.boolean() }),
+  z.object({ entity_id: z.string(), type: z.literal("circle"), center: point2, radius: number, construction: z.boolean() }),
+]);
+export const sketchSchema = z.object({
+  sketch_id: z.string(),
+  name: z.string(),
+  plane: z.enum(["XY", "XZ", "YZ"]),
+  origin: z.tuple([number, number, number]),
+  entities: z.array(sketchEntitySchema),
+  constraints: z.array(z.object({
+    constraint_id: z.string(),
+    kind: z.enum(["fixed", "fixed_point", "coincident", "angle", "length", "distance", "radius", "orientation", "arc_angle"]),
+    entity_ids: z.array(z.string()),
+    value: number.nullable(),
+    positions: z.tuple([number, number]).nullable(),
+  })),
+  created_at: z.string(),
+  modified_at: z.string(),
+});
+export type Sketch = z.infer<typeof sketchSchema>;
+const identifier = z.string().min(1).max(100).regex(/^[a-zA-Z0-9_-]+$/);
+export const poseSchema = z.object({
+  translation_mm: point.default([0, 0, 0]),
+  rotation_xyzw: z.tuple([number, number, number, number]).default([0, 0, 0, 1]),
+}).strict().superRefine((pose, ctx) => {
+  const norm = Math.hypot(...pose.rotation_xyzw);
+  if (pose.translation_mm.some((value) => Math.abs(value) > 1_000_000))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["translation_mm"], message: "位姿平移不能超过 1,000,000 mm" });
+  if (Math.abs(norm - 1) > 1e-8) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["rotation_xyzw"], message: "位姿四元数必须是单位长度" });
+});
+export type Pose = z.infer<typeof poseSchema>;
+export const datumSchema = z.object({
+  datum_id: identifier,
+  name: z.string().min(1).max(100),
+  kind: z.enum(["point", "axis", "plane", "frame"]),
+  pose: poseSchema.default({ translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }),
+  status: z.enum(["valid", "invalid"]).default("valid"),
+  invalid_reason: z.string().min(1).max(1000).nullable().default(null),
+}).strict().superRefine((datum, ctx) => {
+  if ((datum.status === "invalid") !== !!datum.invalid_reason?.trim())
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["invalid_reason"], message: "基准状态必须与失效原因一致" });
+});
+const jointLimitsSchema = z.object({
+  lower: number.nullable().default(null),
+  upper: number.nullable().default(null),
+}).strict().superRefine((limits, ctx) => {
+  if (limits.lower === null && limits.upper === null)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "关节限位至少需要一个边界" });
+  if (limits.lower !== null && limits.upper !== null && limits.lower >= limits.upper)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "关节下限必须小于上限" });
+});
+const jointDriveSchema = z.object({
+  mode: z.enum(["position", "velocity", "force", "torque"]),
+  value: number.min(-1e12).max(1e12),
+}).strict();
+export const jointSchema = z.object({
+  joint_id: identifier,
+  name: z.string().min(1).max(100),
+  kind: z.enum(["fixed", "revolute", "prismatic"]),
+  parent_instance_id: identifier,
+  child_instance_id: identifier,
+  parent_datum_id: identifier,
+  child_datum_id: identifier,
+  limits: jointLimitsSchema.nullable().default(null),
+  drive: jointDriveSchema.nullable().default(null),
+  status: z.enum(["valid", "invalid"]).default("valid"),
+  invalid_reason: z.string().min(1).max(1000).nullable().default(null),
+}).strict().superRefine((joint, ctx) => {
+  if ((joint.status === "invalid") !== !!joint.invalid_reason?.trim())
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["invalid_reason"], message: "关节状态必须与失效原因一致" });
+  if (joint.parent_instance_id === joint.child_instance_id)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["child_instance_id"], message: "关节必须连接两个不同实例" });
+  if (joint.kind === "fixed" && (joint.limits !== null || joint.drive !== null))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "固定关节不能设置运动限位或驱动" });
+  if (joint.drive !== null) {
+    const allowed = joint.kind === "revolute" ? ["position", "velocity", "torque"] : ["position", "velocity", "force"];
+    if (!allowed.includes(joint.drive.mode))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["drive", "mode"], message: "驱动类型与关节类型不匹配" });
+    if (joint.drive.mode === "position" && joint.limits !== null
+      && ((joint.limits.lower !== null && joint.drive.value < joint.limits.lower)
+        || (joint.limits.upper !== null && joint.drive.value > joint.limits.upper)))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["drive", "value"], message: "位置驱动必须在关节限位内" });
+  }
+});
+export const partDefinitionSchema = z.object({
+  definition_id: identifier,
+  name: z.string().min(1).max(100),
+  kind: z.enum(["manufactured", "purchased", "reference"]),
+  source_part_id: identifier.nullable().default(null),
+  source_feature_ids: z.array(identifier).max(100).default([]),
+  import_id: identifier.nullable().default(null),
+  source_node_id: identifier.nullable().default(null),
+  source_has_geometry: z.boolean().default(false),
+  manufacturing: manufacturingSettingsSchema.nullable().default(null),
+  datums: z.array(datumSchema).max(1000).default([]),
+}).strict().superRefine((part, ctx) => {
+  if ((part.source_part_id === null) !== (part.source_feature_ids.length === 0))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "CAD 零件来源与特征引用必须同时提供" });
+  if (part.kind === "purchased" && part.source_part_id !== null)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "采购件不能引用生成 CAD 的来源" });
+  const imported = part.import_id !== null || part.source_node_id !== null;
+  if ((part.import_id === null) !== (part.source_node_id === null) || (imported && part.source_part_id !== null))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "STEP 来源引用必须完整且不能同时指向生成特征" });
+  if (part.source_has_geometry && (!imported || part.kind === "reference"))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "只有物理 STEP 零件可以携带几何" });
+  if (part.manufacturing !== null && (part.kind !== "manufactured" || (!part.source_part_id && !part.source_has_geometry)))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "制造设置必须绑定有几何的制造零件" });
+  if (imported && !part.source_has_geometry && part.kind !== "reference")
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "无实体的导入装配节点必须作为参考节点" });
+  if (new Set(part.source_feature_ids).size !== part.source_feature_ids.length || new Set(part.datums.map((datum) => datum.datum_id)).size !== part.datums.length)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "零件来源特征或基准标识重复" });
+});
+export const partInstanceSchema = z.object({
+  instance_id: identifier,
+  definition_id: identifier,
+  name: z.string().min(1).max(100),
+  pose: poseSchema.default({ translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }),
+  parent_instance_id: identifier.nullable().default(null),
+}).strict();
+export type PartDefinition = z.infer<typeof partDefinitionSchema>;
+export type PartInstance = z.infer<typeof partInstanceSchema>;
+export type Datum = z.infer<typeof datumSchema>;
+export type Joint = z.infer<typeof jointSchema>;
+const stepUnitSchema = z.enum(["MM", "CM", "M", "KM", "INCH", "FT", "MI", "UM", "NM"]);
+export const stepImportSchema = z.object({
+  import_id: identifier,
+  original_name: z.string().min(1).max(128),
+  file_name: z.string().min(1).max(128).regex(/^step-[A-Za-z0-9_-]+\.step$/),
+  source_version: z.number().int().positive(),
+  size: z.number().int().positive().max(50 * 1024 * 1024),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  source_units: z.array(z.string().min(1).max(40)).max(8),
+  assumed_unit: stepUnitSchema,
+  unit_assumed: z.boolean(),
+}).strict().superRefine((source, ctx) => {
+  if (source.file_name !== `step-${source.import_id}.step`)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["file_name"], message: "STEP 文件名必须由导入标识生成" });
+  if (source.unit_assumed !== (source.source_units.length === 0))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["unit_assumed"], message: "单位假设状态与原文件声明不一致" });
+  if (new Set(source.source_units).size !== source.source_units.length)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["source_units"], message: "原文件单位不能重复" });
+  if (/[\\/\u0000-\u001f\u007f]/.test(source.original_name))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["original_name"], message: "原始文件名不能包含路径或控制字符" });
+});
+export const specSchema = z.object({
+  product_category: z.enum(["electronic_enclosure", "mechanical_assembly"]),
+  process: z.enum(["injection_molding", "cnc", "sheet_metal", "fdm", "unspecified"]),
+  material: z.object({
+    name: z.string(),
+    density_g_cm3: number.positive().nullable(),
+    price_per_kg: number.nonnegative().nullable(),
+  }),
+  sheet_metal_bend_data: sheetMetalBendDataSchema.nullable().optional(),
+  fdm_print: fdmPrintSettingsSchema.default({ orientation: "z_up", build_volume_mm: null, minimum_wall_thickness_mm: null,
+    minimum_feature_size_mm: null, max_overhang_from_vertical_degrees: null }),
+  max_dimensions: dimensions,
+  wall_range: z.object({ min: number.positive(), max: number.positive() }),
+  min_clearance: number.nonnegative(),
+  objectives: z.record(number),
+  unknowns: z.array(z.string()),
+  confirmed_assumptions: z.array(z.string()),
+});
+export const designBriefSchema = z.object({
+  request_text: z.string().max(12000),
+  extracted_requirements: z.array(z.object({
+    category: z.enum(["dimensions", "process", "material", "function", "other", "clarification"]),
+    value: z.string().min(1).max(1000),
+  })),
+  clarification_questions: z.array(z.string().min(1).max(500)),
+  assumptions: z.array(z.string().min(1).max(500)),
+});
+export const projectSchema = z
+  .object({
+    schema_version: z.literal("1.0"),
+    id: z.string(),
+    name: z.string(),
+    template_id: z.enum(["blank", "enclosure", "step_import"]),
+    design_brief: designBriefSchema.nullable(),
+    units: z.literal("mm"),
+    created_at: z.string(),
+    current_version: z.number().int().positive(),
+    status: z.string(),
+    spec: specSchema,
+    features: z.array(featureSchema),
+    sketches: z.array(sketchSchema).default([]),
+    part_definitions: z.array(partDefinitionSchema).max(1000).default([]),
+    instances: z.array(partInstanceSchema).max(128).default([]),
+    joints: z.array(jointSchema).max(1000).default([]),
+    step_imports: z.array(stepImportSchema).max(8).default([]),
+    assembly: z.array(z.unknown()),
+    geometry: geometrySchema.nullable(),
+    checks: z.array(checkSchema),
+    history: z.array(z.unknown()),
+    locked_parameters: z.array(z.string()).default([]),
+    ai_paused: z.boolean().default(false),
+  })
+  .superRefine((project, ctx) => {
+    if (
+      project.geometry &&
+      project.geometry.design_version !== project.current_version
+    )
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["geometry", "design_version"],
+        message: "几何结果与设计版本不同，已拒绝显示过期模型",
+      });
+    if (project.geometry && [project.geometry.flat_pattern, project.geometry.fdm_print].some(
+      (output) => output !== undefined && output.design_version !== project.current_version,
+    ))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["geometry"], message: "制造输出与设计版本不同" });
+    const partFdmExports = project.geometry?.part_fdm_exports ?? [];
+    if (new Set(partFdmExports.map((output) => output.instance_id)).size !== partFdmExports.length
+      || partFdmExports.some((output) => {
+        const instance = project.instances.find((item) => item.instance_id === output.instance_id);
+        const definition = project.part_definitions.find((item) => item.definition_id === output.definition_id);
+        return output.design_version !== project.current_version || !instance || instance.definition_id !== output.definition_id
+          || !definition || definition.kind !== "manufactured" || definition.manufacturing?.process !== "fdm";
+      }))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["geometry", "part_fdm_exports"], message: "FDM 零件文件必须绑定当前制造实例与修订" });
+    const partCncExports = project.geometry?.part_cnc_exports ?? [];
+    if (new Set(partCncExports.map((output) => output.instance_id)).size !== partCncExports.length
+      || partCncExports.some((output) => {
+        const instance = project.instances.find((item) => item.instance_id === output.instance_id);
+        const definition = project.part_definitions.find((item) => item.definition_id === output.definition_id);
+        return output.design_version !== project.current_version || !instance || instance.definition_id !== output.definition_id
+          || !definition || definition.kind !== "manufactured" || definition.manufacturing?.process !== "cnc";
+      }))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["geometry", "part_cnc_exports"], message: "CNC 零件文件必须绑定当前制造实例与修订" });
+    const partSheetExports = project.geometry?.part_sheet_exports ?? [];
+    if (new Set(partSheetExports.map((output) => output.instance_id)).size !== partSheetExports.length
+      || partSheetExports.some((output) => {
+        const instance = project.instances.find((item) => item.instance_id === output.instance_id);
+        const definition = project.part_definitions.find((item) => item.definition_id === output.definition_id);
+        return output.design_version !== project.current_version || !instance || instance.definition_id !== output.definition_id
+          || !definition || definition.kind !== "manufactured" || definition.manufacturing?.process !== "sheet_metal";
+      }))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["geometry", "part_sheet_exports"], message: "钣金零件输出必须绑定当前制造实例与修订" });
+    if (
+      project.checks.some(
+        (check) => check.design_version !== project.current_version,
+      )
+    )
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["checks"],
+        message: "检查报告与设计版本不同，已拒绝过期报告",
+      });
+    const ids = project.features.map((f) => f.feature_id);
+    if (new Set(ids).size !== ids.length)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "重复的特征标识" });
+    const definitions = new Map(project.part_definitions.map((part) => [part.definition_id, part]));
+    if (definitions.size !== project.part_definitions.length ||
+        new Set(project.part_definitions.flatMap((part) => part.source_part_id ? [part.source_part_id] : [])).size !== project.part_definitions.filter((part) => part.source_part_id).length)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "零件定义标识或 CAD 来源重复" });
+    const imports = new Map(project.step_imports.map((source) => [source.import_id, source]));
+    if (imports.size !== project.step_imports.length ||
+        project.step_imports.some((source) => source.source_version > project.current_version) ||
+        project.step_imports.reduce((sum, source) => sum + source.size, 0) > 100 * 1024 * 1024)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["step_imports"], message: "STEP 导入记录重复、版本无效或超过项目容量" });
+    if (project.part_definitions.some((part) => part.import_id !== null && !imports.has(part.import_id)))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["part_definitions"], message: "零件定义引用了不存在的 STEP 源" });
+    if (new Set(project.instances.map((instance) => instance.instance_id)).size !== project.instances.length ||
+        project.instances.some((instance) => !definitions.has(instance.definition_id)))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "实例标识重复或引用不存在的零件定义" });
+    const instances = new Map(project.instances.map((instance) => [instance.instance_id, instance]));
+    if (new Set(project.joints.map((joint) => joint.joint_id)).size !== project.joints.length)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["joints"], message: "关节标识重复" });
+    for (const joint of project.joints) {
+      if (joint.status === "invalid") continue;
+      const parent = instances.get(joint.parent_instance_id);
+      const child = instances.get(joint.child_instance_id);
+      const parentDefinition = parent ? definitions.get(parent.definition_id) : undefined;
+      const childDefinition = child ? definitions.get(child.definition_id) : undefined;
+      const parentDatum = parentDefinition?.datums.find((datum) => datum.datum_id === joint.parent_datum_id);
+      const childDatum = childDefinition?.datums.find((datum) => datum.datum_id === joint.child_datum_id);
+      const allowed = joint.kind === "fixed" ? ["frame"] : ["axis", "frame"];
+      if (!parent || !child || !parentDefinition || !childDefinition || parentDefinition.kind === "reference"
+        || childDefinition.kind === "reference" || !parentDatum || !childDatum
+        || parentDatum.status !== "valid" || childDatum.status !== "valid"
+        || !allowed.includes(parentDatum.kind) || !allowed.includes(childDatum.kind))
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["joints"], message: "有效关节必须引用当前的实体实例与兼容基准" });
+    }
+    if (project.instances.some((instance) => {
+      if (instance.parent_instance_id === null) return false;
+      const parent = instances.get(instance.parent_instance_id);
+      return !parent || definitions.get(instance.definition_id)?.import_id === null ||
+        definitions.get(instance.definition_id)?.import_id !== definitions.get(parent.definition_id)?.import_id;
+    }))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["instances"], message: "STEP 实例父级必须属于同一导入文件" });
+    for (const instance of project.instances) {
+      const seen = new Set([instance.instance_id]);
+      let parent = instance.parent_instance_id ? instances.get(instance.parent_instance_id) : undefined;
+      while (parent) {
+        if (seen.has(parent.instance_id)) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["instances"], message: "装配实例不能形成循环层级" });
+          break;
+        }
+        seen.add(parent.instance_id);
+        parent = parent.parent_instance_id ? instances.get(parent.parent_instance_id) : undefined;
+      }
+    }
+    if (project.part_definitions.some((part) => part.source_feature_ids.some((featureId) => !ids.includes(featureId))))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "零件定义引用了不存在的来源特征" });
+    if (project.features.some((feature) => {
+      if (feature.target_definition_id === null) return false;
+      const target = definitions.get(feature.target_definition_id);
+      if (!target?.source_has_geometry) return true;
+      if (["extrude", "cut", "hole"].includes(feature.type)) return false;
+      if (target.manufacturing?.process === "cnc" && ["pocket", "counterbore"].includes(feature.type)) return false;
+      if (target.manufacturing?.process === "sheet_metal" && ["sheet_blank", "flange", "sheet_cutout"].includes(feature.type)) return false;
+      return true;
+    }))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["features"], message: "附加特征必须引用有实体的导入零件" });
+    for (const feature of project.features.filter((item) => item.target_definition_id !== null
+      && ["sheet_blank", "flange", "sheet_cutout"].includes(item.type))) {
+      const targetId = feature.target_definition_id!;
+      const blanks = project.features.filter((item) => item.type === "sheet_blank" && item.target_definition_id === targetId);
+      if (blanks.length > 1 || (feature.type === "sheet_blank" && (blanks.length !== 1 || feature.depends_on.length !== 0))
+        || (feature.type !== "sheet_blank" && (blanks.length !== 1 || !feature.depends_on.includes(blanks[0].feature_id))))
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["features"], message: "导入钣金特征必须依赖该零件唯一的显式平板" });
+    }
+    if (project.geometry && project.part_definitions.length) {
+      const expected = project.instances.filter((instance) => {
+        const definition = definitions.get(instance.definition_id);
+        return definition !== undefined && (definition.source_part_id !== null || definition.source_has_geometry);
+      }).map((instance) => instance.instance_id);
+      const actual = project.geometry.parts.map((part) => part.part_id);
+      if (new Set(actual).size !== actual.length || new Set(expected).size !== expected.length ||
+          actual.length !== expected.length || actual.some((partId) => !expected.includes(partId)))
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["geometry", "parts"], message: "几何零件必须与当前生成零件实例一致" });
+      const solidCount = project.geometry.parts.filter((part) => part.kind !== "envelope").reduce((sum, part) => sum + part.solid_count, 0);
+      if (solidCount !== project.geometry.exact.solid_count)
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["geometry", "exact", "solid_count"], message: "精确实体数量必须与物理零件一致" });
+    }
+  });
+export type Project = z.infer<typeof projectSchema>;
+export const authUserSchema = z.object({
+  id: z.string(),
+  username: z.string(),
+  is_admin: z.boolean(),
+  created_at: z.string(),
+});
+export type AuthUser = z.infer<typeof authUserSchema>;
+export const summarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  current_version: z.number().int(),
+  created_at: z.string().optional(),
+  role: z.enum(["admin", "owner", "editor", "viewer"]).optional(),
+});
+export const versionSchema = z.object({
+  version: z.number().int(),
+  created_at: z.string(),
+  message: z.string(),
+});
+export type Version = z.infer<typeof versionSchema>;
+export const candidateSchema = z
+  .object({
+    candidate_id: z.string(),
+    parameters: z.record(number),
+    variable_values: z.record(number),
+    feasible: z.boolean(),
+    failures: z.array(z.string()),
+    objectives: z.object({
+      mass_g: number.optional(),
+      cost: number.optional(),
+      space_utilization: number.optional(),
+      complexity: number.optional(),
+    }),
+    score: number.nullable().optional(),
+    checks: z.array(checkSchema).default([]),
+    analysis_results: z.object({
+      dynamics: z.object({
+        source_run_id: z.string(), input_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+        status: z.enum(["clear", "collision", "near", "inconclusive", "failed", "timed_out"]),
+        trajectory_status: z.enum(["clear", "collision", "near", "inconclusive", "failed"]).optional(),
+        coverage_complete: z.boolean().optional(), checked_sample_count: z.number().int().nonnegative().optional(),
+        final_time_s: number.nonnegative().optional(), error: z.string().optional(),
+      }).strict().optional(),
+      static: z.object({
+        source_run_id: z.string(), input_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+        status: z.enum(["passed", "over_limit", "failed", "timed_out"]),
+        maximum_von_mises_mpa: number.nonnegative().optional(), limit_mpa: number.positive().optional(),
+        force_balance_relative_error: number.nonnegative().optional(),
+        moment_balance_relative_error: number.nonnegative().optional(), error: z.string().optional(),
+      }).strict().optional(),
+    }).strict(),
+    geometry: geometrySchema
+      .extend({ candidate_id: z.string().optional() })
+      .nullable()
+      .optional(),
+  })
+  .superRefine((c, ctx) => {
+    if (c.geometry?.candidate_id && c.geometry.candidate_id !== c.candidate_id)
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "候选几何标识不一致",
+      });
+    if (
+      c.feasible &&
+      (c.score == null ||
+        ["mass_g", "cost", "space_utilization", "complexity"].some(
+          (key) => c.objectives[key as keyof typeof c.objectives] === undefined,
+        ))
+    )
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "可行候选缺少评分或目标明细",
+      });
+    if (!c.feasible && c.score != null)
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "不可行候选不能评分",
+      });
+  });
+export type Candidate = z.infer<typeof candidateSchema>;
+export const optimizationSchema = z
+  .object({
+    run_id: z.string(),
+    project_id: z.string(),
+    design_version: z.number().int(),
+    source_project_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    input_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    seed: z.number().int(),
+    count: z.number().int(),
+    algorithm: z.literal("random_sampling"),
+    variables: z.record(z.array(number)),
+    constraints: z.array(z.string()),
+    objective_definitions: z.record(z.string()),
+    objective_weights: z.object({
+      mass: number,
+      cost: number,
+      space: number,
+      complexity: number,
+    }),
+    analysis_constraints: z.object({
+      dynamics_run_id: z.string().optional(), static_run_id: z.string().optional(),
+      static_max_von_mises_mpa: number.positive().optional(), budget_s: number.positive().nullable(),
+    }).strict(),
+    candidates: z.array(candidateSchema),
+    created_at: z.string(),
+  })
+  .superRefine((run, ctx) => {
+    const { dynamics_run_id, static_run_id, static_max_von_mises_mpa, budget_s } = run.analysis_constraints;
+    if ((static_run_id !== undefined) !== (static_max_von_mises_mpa !== undefined)
+      || ((dynamics_run_id !== undefined || static_run_id !== undefined) !== (budget_s !== null))
+      || ((dynamics_run_id !== undefined || static_run_id !== undefined) && run.count > 2))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["analysis_constraints"], message: "求解约束来源、限值、预算或候选数量无效" });
+    if (
+      run.candidates.some(
+        (c) =>
+          (c.geometry && c.geometry.design_version !== run.design_version) ||
+          c.checks.some((check) => check.design_version !== run.design_version),
+      )
+    )
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "候选几何或报告版本不同",
+      });
+    for (const [index, candidate] of run.candidates.entries()) {
+      const dynamics = candidate.analysis_results.dynamics;
+      if (candidate.feasible && run.analysis_constraints.dynamics_run_id
+        && (dynamics?.source_run_id !== run.analysis_constraints.dynamics_run_id
+          || dynamics?.status !== "clear" || dynamics?.coverage_complete !== true))
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["candidates", index], message: "可行候选缺少通过的同版动力学约束" });
+      const staticRunId = run.analysis_constraints.static_run_id;
+      const staticResult = candidate.analysis_results.static;
+      if (candidate.feasible && staticRunId
+        && (staticResult?.source_run_id !== staticRunId || staticResult?.status !== "passed"
+          || staticResult?.limit_mpa !== run.analysis_constraints.static_max_von_mises_mpa
+          || staticResult?.maximum_von_mises_mpa === undefined
+          || staticResult.maximum_von_mises_mpa > run.analysis_constraints.static_max_von_mises_mpa!))
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["candidates", index], message: "可行候选缺少通过的同版静力约束" });
+    }
+  });
+export type Optimization = z.infer<typeof optimizationSchema>;
+export const toolResponseSchema = z.object({
+  project: projectSchema,
+  result: z.unknown(),
+});
+export const agentResponseSchema = z.object({
+  project: projectSchema,
+  messages: z.array(z.string()),
+  tool_calls: z.array(z.unknown()),
+});
+export const taskSchema = z.object({
+  id: z.string(),
+  project_id: z.string(),
+  user_id: z.string(),
+  kind: z.literal("agent"),
+  status: z.enum(["queued", "running", "paused", "cancelled", "completed", "failed"]),
+  stage: z.string(),
+  source_version: z.number().int(),
+  payload: z.object({ message: z.string(), attempt: z.number().int() }).passthrough(),
+  conversation: z.record(z.unknown()),
+  result: agentResponseSchema.nullable(),
+  error: z.object({ code: z.string(), message: z.string() }).passthrough().nullable(),
+  cancel_requested: z.boolean(),
+  pause_requested: z.boolean(),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+export const taskSummarySchema = taskSchema.pick({
+  id: true,
+  project_id: true,
+  user_id: true,
+  kind: true,
+  status: true,
+  stage: true,
+  source_version: true,
+  payload: true,
+  cancel_requested: true,
+  pause_requested: true,
+  created_at: true,
+  updated_at: true,
+});
+export const taskEventSchema = z.object({
+  sequence: z.number().int().positive(),
+  event: z.string(),
+  data: z.record(z.unknown()),
+  created_at: z.string(),
+});
+const vector3Schema = z.tuple([z.number(), z.number(), z.number()]);
+export const springDamperSchema = z.discriminatedUnion("kind", [
+  z.object({ spring_id: z.string(), kind: z.literal("linear"), parent_instance_id: z.string(), child_instance_id: z.string(),
+    parent_datum_id: z.string(), child_datum_id: z.string(), stiffness_n_m: z.number().min(0),
+    damping_n_s_m: z.number().min(0), rest_length_m: z.number().min(0) }).strict(),
+  z.object({ spring_id: z.string(), kind: z.literal("rotational"), parent_instance_id: z.string(), child_instance_id: z.string(),
+    parent_datum_id: z.string(), child_datum_id: z.string(), stiffness_n_m_rad: z.number().min(0),
+    damping_n_m_s_rad: z.number().min(0), rest_angle_rad: z.number() }).strict(),
+]);
+export type SpringDamper = z.infer<typeof springDamperSchema>;
+const trajectoryPairResultSchema = z.object({
+  part_ids: z.tuple([z.string(), z.string()]),
+  first_sampled_collision_time_s: number.min(0).nullable(),
+  initial_interference_volume_mm3: number.min(0),
+  maximum_interference_volume_mm3: number.min(0),
+  minimum_distance_mm: number.min(0).nullable(),
+  closest_time_s: number.min(0).nullable(),
+}).strict();
+const trajectoryCheckSchema = z.object({
+  status: z.enum(["clear", "collision", "near", "inconclusive", "failed"]),
+  design_version: number.int().positive(),
+  initial_time_s: number.min(0), final_time_s: number.min(0), last_checked_time_s: number.min(0),
+  solver_sample_count: number.int().min(2).max(2001),
+  checked_sample_count: number.int().min(0).max(20000),
+  interpolated_sample_count: number.int().min(0).max(20000),
+  pair_count: number.int().min(0).max(8128), pair_check_count: number.int().min(0).max(1_000_000),
+  clearance_threshold_mm: number.min(0).max(50), requested_surface_motion_mm: number.positive().max(50),
+  maximum_surface_motion_mm: number.min(0), coverage_complete: z.boolean(),
+  initial_penetrations: z.array(trajectoryPairResultSchema).max(8128),
+  collisions: z.array(trajectoryPairResultSchema).max(8128),
+  near_pairs: z.array(trajectoryPairResultSchema).max(8128), diagnostics: z.array(z.string()).max(20),
+}).strict().superRefine((trajectory, ctx) => {
+  if (trajectory.final_time_s < trajectory.initial_time_s
+    || trajectory.last_checked_time_s < trajectory.initial_time_s
+    || trajectory.last_checked_time_s > trajectory.final_time_s)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "轨迹检查时间区间无效" });
+  if (trajectory.status === "clear" && (!trajectory.coverage_complete || trajectory.collisions.length)
+    || trajectory.status === "collision" && !trajectory.collisions.length
+    || trajectory.status === "near" && (!trajectory.coverage_complete || trajectory.collisions.length || !trajectory.near_pairs.length)
+    || trajectory.status === "inconclusive" && trajectory.coverage_complete
+    || trajectory.status === "failed" && !trajectory.diagnostics.length)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "轨迹状态与检查数据不一致" });
+});
+export const dynamicsRunSchema = z.object({
+  run_id: z.string(),
+  project_id: z.string(),
+  user_id: z.string(),
+  design_version: z.number().int().positive(),
+  status: z.enum(["running", "completed", "failed", "timed_out", "cancelled"]),
+  request: z.object({
+    expected_version: z.number().int().positive(),
+    duration_s: z.number().positive(),
+    time_step_s: z.number().positive(),
+    gravity_m_s2: vector3Schema,
+    ground_instance_ids: z.array(z.string()),
+    springs: z.array(springDamperSchema),
+    clearance_threshold_mm: number.min(0).max(50),
+    max_surface_motion_mm: number.positive().max(50),
+  }).strict(),
+  input_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  material_revisions: z.record(z.string(), z.string()),
+  result: z.object({
+    protocol_version: z.literal("1"),
+    solver: z.literal("PyChrono 10.0.0"),
+    design_version: z.number().int().positive(),
+    samples: z.array(z.object({
+      time_s: z.number().nonnegative(),
+      bodies: z.array(z.object({
+        instance_id: z.string(), position_m: vector3Schema, velocity_m_s: vector3Schema,
+        acceleration_m_s2: vector3Schema,
+        rotation_xyzw: z.tuple([z.number(), z.number(), z.number(), z.number()]),
+        angular_velocity_rad_s: vector3Schema, angular_acceleration_rad_s2: vector3Schema,
+      }).strict()),
+      joint_reactions: z.array(z.object({
+        joint_id: z.string(), frame: z.literal("joint_frame_on_child"),
+        force_n: vector3Schema.nullable(), torque_nm: vector3Schema.nullable(),
+        actuator_force_n: z.number().nullable(), actuator_torque_nm: z.number().nullable(),
+      }).strict()),
+      spring_reactions: z.array(z.object({
+        spring_id: z.string(), force_n: z.number().nullable(), torque_nm: z.number().nullable(),
+      }).strict()),
+    }).strict()).min(2).max(2001),
+    trajectory: trajectoryCheckSchema,
+  }).strict().nullable(),
+  error: z.object({ code: z.string(), message: z.string() }).strict().nullable(),
+  stale: z.boolean(),
+  created_at: z.string(),
+  updated_at: z.string(),
+}).strict().superRefine((run, ctx) => {
+  if ((run.status === "completed") !== (run.result !== null))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["result"], message: "完成的分析必须包含 Chrono 结果" });
+  if (["failed", "timed_out", "cancelled"].includes(run.status) !== (run.error !== null))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["error"], message: "失败的分析必须包含诊断" });
+  if (run.result && run.result.design_version !== run.design_version)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["result", "design_version"], message: "分析结果版本必须与来源设计一致" });
+});
+export type DynamicsRun = z.infer<typeof dynamicsRunSchema>;
+export const dynamicsRunSummarySchema = z.object({
+  run_id: z.string(), design_version: z.number().int().positive(),
+  status: z.enum(["running", "completed", "failed", "timed_out", "cancelled"]),
+  stale: z.boolean(), created_at: z.string(), updated_at: z.string(),
+  error: z.object({ code: z.string(), message: z.string() }).nullable(),
+}).strict();
+const staticRegionSchema = z.object({
+  region_id: identifier,
+  name: z.string().min(1).max(100),
+  origin_mm: vector3Schema,
+  normal: vector3Schema,
+}).strict();
+const staticBoundarySchema = z.object({
+  boundary_id: identifier,
+  region_id: identifier,
+  kind: z.enum(["fixed", "displacement", "pressure", "force", "moment", "dynamic_wrench"]),
+  displacement_mm: z.tuple([number.nullable(), number.nullable(), number.nullable()]).nullable(),
+  pressure_pa: number.nullable(),
+  force_n: vector3Schema.nullable(),
+  moment_nm: vector3Schema.nullable(),
+}).strict();
+const staticDynamicsSnapshotSchema = z.object({
+  run_id: z.string().regex(/^[0-9a-f-]{36}$/), sample_time_s: number.positive(),
+  bindings: z.array(z.object({
+    source_type: z.enum(["joint_reaction", "joint_actuator", "spring"]), source_id: identifier,
+    region_id: identifier,
+  }).strict()).max(256),
+}).strict();
+export const staticAnalysisRequestSchema = z.object({
+  expected_version: z.number().int().positive(),
+  instance_id: identifier,
+  regions: z.array(staticRegionSchema).min(2).max(32),
+  boundaries: z.array(staticBoundarySchema).min(2).max(64),
+  target_element_size_mm: number.positive().max(1000),
+  minimum_thickness_mm: number.positive().max(1000).nullable(),
+  thickness_axis: vector3Schema.nullable(),
+  elements_through_thickness: z.number().int().min(2).max(10),
+  isotropic_assumption_confirmed: z.boolean(),
+  dynamics_snapshot: staticDynamicsSnapshotSchema.nullable().optional(),
+}).strict();
+export type StaticAnalysisRequest = z.infer<typeof staticAnalysisRequestSchema>;
+const staticMeshResultSchema = z.object({
+  gmsh_version: z.literal("4.15.2"), element_type: z.literal("C3D10"),
+  node_count: z.number().int().min(4).max(1_000_000),
+  element_count: z.number().int().min(1).max(500_000),
+  estimated_element_count: z.number().int().min(1).max(500_000),
+  minimum_scaled_jacobian: number.positive().max(1), target_element_size_m: number.positive(),
+  elements_through_thickness: z.number().int().min(2).max(10),
+  thickness_projection_span_m: number.nonnegative().nullable(),
+  maximum_element_projection_m: number.nonnegative().nullable(),
+  regions: z.record(z.string(), z.object({ surface_count: z.number().int().positive(), area_m2: number.positive() }).strict()),
+}).strict();
+const staticFieldFileSchema = z.object({
+  file_name: z.literal("field.bin"), size: z.number().int().positive().max(50 * 1024 * 1024),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/), vertex_count: z.number().int().min(4).max(1_000_000),
+  triangle_count: z.number().int().min(1).max(2_000_000),
+  minimum_von_mises_pa: number.nonnegative(), maximum_von_mises_pa: number.nonnegative(),
+  maximum_displacement_m: number.nonnegative(),
+}).strict();
+const staticAnalysisResultSchema = z.object({
+  protocol_version: z.literal("1"), solver: z.literal("CalculiX 2.23"),
+  design_version: z.number().int().positive(), instance_id: identifier,
+  material_id: identifier, material_revision: z.string().min(1), material_source: materialSourceSchema,
+  data_scope: z.enum(["bulk", "printed", "unspecified"]), test_conditions: z.string(),
+  mesh: staticMeshResultSchema, converged: z.literal(true), increments: z.number().int().positive(),
+  maximum_displacement_m: number.nonnegative(), maximum_von_mises_pa: number.nonnegative(),
+  allowable_stress_pa: number.positive().nullable(), allowable_source: materialSourceSchema.nullable(),
+  safety_factor: number.nonnegative().nullable(),
+  reactions: z.array(z.object({ region_id: identifier, force_n: vector3Schema, moment_nm: vector3Schema }).strict()).min(1).max(64),
+  force_balance_relative_error: number.nonnegative(), moment_balance_relative_error: number.nonnegative(),
+  dynamics_snapshot: z.object({
+    run_id: z.string().regex(/^[0-9a-f-]{36}$/), design_version: z.number().int().positive(),
+    sample_time_s: number.positive(), target_instance_id: identifier,
+    dynamics_input_sha256: z.string().regex(/^[0-9a-f]{64}$/), center_of_mass_m: vector3Schema,
+    body_force_n: vector3Schema, body_moment_about_com_nm: vector3Schema,
+    connections: z.array(z.object({
+      source_type: z.enum(["joint_reaction", "joint_actuator", "spring"]), source_id: identifier,
+      region_id: identifier, force_n: vector3Schema, moment_nm: vector3Schema, point_m: vector3Schema,
+    }).strict()).max(256), omitted_support_joint_ids: z.array(identifier).max(128),
+  }).strict().nullable().optional(),
+  field_file: staticFieldFileSchema, diagnostics: z.array(z.string()).max(100),
+}).strict().superRefine((result, ctx) => {
+  if (result.field_file.maximum_von_mises_pa > result.maximum_von_mises_pa * (1 + 1e-6) + 1e-9
+    || result.field_file.maximum_displacement_m > result.maximum_displacement_m * (1 + 1e-6) + 1e-12)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "静力场与结果包络值不一致" });
+  if ((result.allowable_stress_pa === null) !== (result.allowable_source === null)
+    || (result.allowable_stress_pa === null || result.maximum_von_mises_pa === 0) !== (result.safety_factor === null))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "安全系数必须绑定有效设计允许应力来源" });
+  if (result.safety_factor !== null && result.allowable_stress_pa !== null
+    && Math.abs(result.safety_factor - result.allowable_stress_pa / result.maximum_von_mises_pa) > 1e-8)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "安全系数与材料允许应力/结果应力不一致" });
+});
+export const staticAnalysisRunSchema = z.object({
+  analysis_type: z.literal("static"), run_id: z.string(), project_id: z.string(), user_id: z.string(),
+  design_version: z.number().int().positive(), status: z.enum(["running", "completed", "failed", "timed_out", "cancelled"]),
+  request: staticAnalysisRequestSchema, input_sha256: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
+  material_revisions: z.record(z.string(), z.string()), result: staticAnalysisResultSchema.nullable(),
+  error: z.object({ code: z.string(), message: z.string() }).strict().nullable(), stale: z.boolean(),
+  created_at: z.string(), updated_at: z.string(),
+}).strict().superRefine((run, ctx) => {
+  if ((run.status === "completed") !== (run.result !== null)
+    || (run.status === "completed") !== (run.input_sha256 !== null)
+    || (["failed", "timed_out", "cancelled"].includes(run.status) !== (run.error !== null))
+    || (run.result && run.result.design_version !== run.design_version))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "静力分析状态、来源版本与结果不一致" });
+});
+export type StaticAnalysisRun = z.infer<typeof staticAnalysisRunSchema>;
+export const staticAnalysisRunSummarySchema = z.object({
+  run_id: z.string(), design_version: z.number().int().positive(),
+  status: z.enum(["running", "completed", "failed", "timed_out", "cancelled"]),
+  stale: z.boolean(), created_at: z.string(), updated_at: z.string(),
+  error: z.object({ code: z.string(), message: z.string() }).nullable(),
+}).strict();
+export type StaticField = {
+  instance_id: string;
+  design_version: number;
+  positions_mm: Float32Array;
+  triangle_indices: Uint32Array;
+  von_mises_pa: Float32Array;
+  minimum_von_mises_pa: number;
+  maximum_von_mises_pa: number;
+};
+export const configSchema = z
+  .object({
+    model: z.string(),
+    base_url: z.string(),
+    api_key_configured: z.boolean(),
+    mode: z.enum(["local", "openai_compatible"]),
+    temperature: number,
+  })
+  .passthrough();
+export const parseProject = (value: unknown) => projectSchema.parse(value);
+
+export const operationSchema = z.object({
+  id: z.string(),
+  created_at: z.string(),
+  actor: z.string(),
+  tool: z.string(),
+  version: z.number().int(),
+  status: z.string(),
+  message: z.string(),
+});
+export type Operation = z.infer<typeof operationSchema>;

@@ -1,0 +1,532 @@
+# 本轮验证记录
+
+> 历史记号说明：2026-10-19 的 `v1`/`v2` 曾指两套 API/模型原型；其中 v2 是扩展装配的只读原型，已于 2026-10-20 删除。记录中的 `v1`–`v4` 若跟在项目、STEP 或快照后面，则表示该项目的设计修订号。当前产品只有 `/api/v1` 和 `schema_version: "1.0"`；SQLite 结构号只表示本机数据库迁移。旧验证记载保留为当时的事实，不构成旧格式兼容目标。
+
+起始验证日期：2026-10-15（Asia/Shanghai）。初始为空目录；本记录按日期追加阶段验收，不覆盖历史结果。后续完整制造交付能力仍按 architecture.md 分阶段实施。
+
+## 已运行
+
+| 验证 | 实际结果 |
+|---|---|
+| 后端全套 `.venv/bin/python -m pytest -q` | **52 passed**，18.14 s |
+| 其中真实 CAD 集成 | **19 passed**，含实体、STEP/STL、间隙、缓存、失败导出保护 |
+| 其中真实 HTTP 闭环 | 创建→包络→干涉→修复→壁厚→回滚→导出→恢复→助手→候选→重新加载，通过 |
+| 前端 `npm test` | **18 passed**：协议、版本、网格、候选、撤销/重做、错误与会话续期 |
+| 前端 `npm run build` | TypeScript 与 Vite 生产构建通过 |
+| 启动脚本 | `sh -n scripts/dev.sh` 通过；分别启动的 Vite/FastAPI 在浏览器实际联调 |
+| 内核/绑定 | CadQuery 2.8.0 / OCP distribution 7.9.3.1.1 / runtime 7.9.3.1 / OCCT 7.9.3 |
+| 运行环境 | Python 3.13.3，macOS arm64，Node 25.2.0 |
+
+FastAPI/Starlette 测试客户端对 httpx 给出一条弃用提醒，当前测试均通过；尚未迁移到其新的测试客户端依赖。没有把提醒过滤掉或当作功能失败。
+
+## 用户要求的测试覆盖
+
+| 要求 | 测试文件与检查点 |
+|---|---|
+| 参数合法性 | test_domain_service.py / test_api.py：非法范围、类型、NaN、Infinity、额外参数 |
+| 特征依赖、循环 | test_domain_service.py / test_cad.py：缺失依赖、循环、稳定ID |
+| 增量重算 | test_cad.py / test_workflow.py：组件修改只重算对应特征，壳修改传播下游 |
+| 失败回滚 | test_domain_service.py / test_workflow.py：参数/几何错误不提交版本，不替换已有STEP |
+| 器件干涉 | test_cad.py：圆角墙面和最终实体的真实距离/相交体积；test_workflow.py：干涉可修复 |
+| 几何成功与失败 | test_cad.py：实体有效性、非法柱/筋/孔、未支持特征、I/O错误分类 |
+| 制造规则 | test_domain_service.py：尺寸、间隙、壁厚、结构、未执行专业检查 |
+| STEP导出 | test_cad.py / test_workflow.py：实际导出后回读，比对实体数量、体积和精确包围盒 |
+| 保存、加载、恢复 | test_workflow.py：关闭应用实例后重新加载同一数据库，历史恢复创建新版本 |
+| 优化硬约束 | test_domain_service.py / test_workflow.py：seed复现、不可行候选不得评分、真实CAD过滤 |
+| 前后端版本 | test_api.py / test_domain_service.py / 前端schema/store测试：旧版本、错误mesh/report、CAS |
+| Agent操作边界 | test_api.py / test_domain_service.py：模拟供应商工具响应执行实际工具，破坏性确认保护、严格本地解析 |
+
+## 浏览器实测
+
+本轮在真实本地服务中创建了“工业控制器外壳”，未使用 mock 项目或生成网格替代 CAD。
+
+1. v1：默认 150 × 100 × 40 mm 下壳、独立盖板、两器件和四孔柱。
+2. v2：参数面板把壁厚 2.0 改为 2.4 mm，实体、质量、检查与版本同步更新。
+3. v3：助手执行“壁厚改为 2.6 mm”，显示 `update_feature_parameters` 调用并保存新版本。
+4. 对 v3 运行 seed=42、count=3 的真实候选搜索；查看独立指标和两个实际 CAD 网格的并排视图。
+5. 应用候选2得到 v4：下壳 153.69 × 95.375 × 36.53 mm，壁厚 1.713 mm；装配总高 38.73 mm。
+6. 通过浏览器实际下载 STEP 和完整项目 JSON，并对下载的文件再次用 CadQuery 校验。
+
+下载文件实测：STEP 131,010 bytes；JSON 527,699 bytes；2个合法制造实体；体积 **88,448.5894049172 mm³**；实体边界 **153.69 × 95.375 × 38.73 mm**；JSON/几何/检查均为 **v4**。0项硬规则失败、4项专业能力未验证。估算 ABS 质量约 **92.0 g**。
+
+本机交付样本保存在 `.artifacts/enclosure-v4.step`、`.artifacts/enclosure-v4.json` 与 `.artifacts/editor-v4.jpg`，这些是运行产物，不是源代码或制造批准。
+
+## 实测发现并修复的问题
+
+- STEP 包围盒：网格化影响默认包围盒计算，产生约0.0028 mm差异。改用 OCCT `AddOptimal` 精确计算，并保留1e-4 mm的回读验证容差。
+- 筋/柱填塞盲孔：最终布尔实体可能有合法实体但丢失声明孔。现在检查每个盲孔区域的材料占据体积；填孔返回 `blocked_boss_hole`、相关特征诊断并回滚，缓存命中也不能绕过。
+- 非法本地指令：拒绝负号、非毫米单位、否定与歧义句，避免错误修改。
+- 前端陈旧数据：校验几何、检查与候选来源版本；失败后保留有效模型；后端重启后可更新会话。
+
+## 尚未验证或未实现
+
+未对外部付费模型端点执行真实请求，仅用协议模拟测试验证适配器与工具调用；默认助手明确是有限的本地解析。没有做 Linux/Windows 部署、长时间负载、大型装配性能、资源超时/取消、多用户认证或专业制造验证。基础制造工程图/PDF/DXF、完整盖板紧固结构、卡扣、密封槽、拔模、模流与有限元不在已完成清单中。
+
+## 2026-10-18：P0.2 基线重验
+
+- `sh scripts/test-backend.sh -q`：**94 passed，1 warning，23.65s**；本轮备份/迁移新增修复之前的测试时点，修复后结果另记。
+- `cd frontend && npm test`：**18 passed / 3 files**，391ms。`npm run build`：TypeScript/Vite 通过，1.53s；JS 852.29kB / gzip 228.32kB，保留 >500kB 提示。
+- 环境：macOS 27.0 arm64、Python 3.13.3、Node 25.2.0、npm 11.21.0；后端 requirements.lock 的63包全部匹配，额外 pip 25.1.1；前端114个已安装锁定包匹配，51个跨平台 optional 包未安装。未升级依赖。
+- CadQuery 2.8.0、OCP distribution 7.9.3.1.1 / runtime 7.9.3.1、OCCT 7.9.3。
+- 使用 `.venv/bin/python` 加载旧 `.artifacts/enclosure-v4.json`，经 `Project`/`GeometryResult` 验证；CadQuery 真实回读 `.artifacts/enclosure-v4.step`。设计/几何/检查均为 v4；2个有效制造实体，体积 **88448.5894049172mm³**（与JSON差4.07e-10），精确边界 **153.69×95.375×38.73mm**（最大差7.1e-15mm）。输入文件前后 SHA-256 相同。
+- 环境与旧样件详细摘要：`.artifacts/p0-baseline-environment-20261018.json`、`.artifacts/p0-baseline-old-sample-20261018.json`；只记录环境/版本/数值与哈希，不含模型凭据。
+- 原始2026-10-15和2026-10-16记录保留；本轮未重做浏览器交互或真实外部模型调用。
+
+## 2026-10-19：P0.3–P0.6 与 P1.1
+
+### 最终完整检查
+
+| 命令 | 实际结果 |
+|---|---|
+| `make test` → `sh scripts/test-backend.sh -q` | **177 passed，1 warning，27.99s** |
+| `make test` → 独立求解器脚本自检 | **6 tests，0.031s，OK** |
+| `make test` → `cd frontend && npm test` | **83 passed / 4 files，280ms** |
+| `make build` → TypeScript / Vite | **通过，1.39s**；JS852.36kB / gzip228.34kB |
+| `sh scripts/test-backend.sh -q backend/tests/test_domain_v2.py backend/tests/test_api_v2.py backend/tests/test_store_migrations.py backend/tests/test_backup.py` | 中间集成时点 **124 passed，11.49s**；后续布尔矩阵回归包含在最终177项中 |
+
+日志：`.artifacts/test-suite-20261019.log`。现有 Starlette/httpx 测试客户端弃用提醒、主包>500kB提示仍保留，没有升级依赖或屏蔽提示。v2客户端契约按需加载，前端现有v1编辑界面不发生切换。
+
+### 备份、恢复与迁移
+
+- 修复了 SQLite `LIKE 'sqlite_%'`/`GLOB 'sqlite_*'` 名称排除不可靠的问题：合法数据库可经 `writable_schema` 将触发器重命名为 `sqlite_hidden`，`integrity_check=ok` 不能证明没有触发器。新增回归先复现7项失败，修复后对完整 `sqlite_master`（含隐式索引）与已知结构比较，并在结构版本已为1时仍验证。
+- 后端持久化拒绝坏JSON/非对象、身份或版本错配、旧视图覆写、跳版/复用版本、坏v2文件索引/目录/文件摘要。失败返回明确错误，CAS和事务回滚保留原版本。
+- 备份工具保持只依赖标准库，新增v2文件索引和空文件目录支持；新checksum不能掩盖旧快照身份/版本、损坏文件或目录越界，恢复不覆盖已有目标。测试覆盖旧候选/历史、WAL一致快照、失败清理、私密权限、未知schema与迁移回滚。
+- 真实验收命令：`sh scripts/test-backend.sh -q .artifacts/test_p0_recovery_acceptance_20261019.py` → **1 passed，5.24s**。原 `.local-data/` 只读备份至 `.artifacts/p0-verified-backup-20261019`，恢复至 `.artifacts/p0-restored-20261019`；仅恢复库从结构版本0采纳为1。原库DB/WAL/SHM及关联文件hash前后完全一致。
+- 1项目、4版本、6操作、1候选记录保持；每条版本与候选原文保持。四个历史STEP均为2有效实体，v1–v4体积分别为 **98076.6015351595、105362.10948516415、108990.53779766591、88448.5894049172 mm³**；3个候选用真实CAD重算，全部历史可经v2兼容读取和原文摘要追溯。
+- 结果：`.artifacts/p0-recovery-acceptance-20261019.json`。原库没有被迁移；恢复库和备份保留在私有产物目录，不复制真实项目或模型凭据到源代码/fixtures/日志。
+
+### 独立求解器真实运行
+
+- 当日命令：`python3 .artifacts/solvers/linux/run-container.py --offline /solver/chrono/bin/python /evidence/verify-linux-20261019-complete.py` → **退出0**。无网络、无DISPLAY、无GPU设备，独立Linux amd64用户态执行Chrono10.0.0 / Python3.12.15、Gmsh4.15.2、CalculiX2.23。
+- Linux Gmsh首次导入缺少libXft/fontconfig，新增33包原生依赖锁后实跑通过；与133包Chrono、11包CalculiX共177安装包的记录SHA256逐项匹配。未修改应用venv、未挂载项目数据/模型配置。
+- Chrono恒力/恒力矩粗/细步长最大相对误差 **0.1% / 0.05%**，减半步长变化 **约0.049975%**；均低于基本门槛。Gmsh生成 **998节点/433 C3D10**，拉杆最大伸长相对误差 **4.9999999918171056e-8**、全应力分量误差 **5.069887e-14**、反力平衡误差 **1.4656048535231667e-16**。
+- `.artifacts/solvers/linux/sha256-20261019.txt` 的 **16项文件哈希均OK**；系统、锁、日志、数值和命令详见 [solver-baseline.md](solver-baseline.md)。本轮耗时/峰值内存约247MB只对应小样例。
+- 运行范围：macOS arm64 的 Podman VM 内由Rosetta转译Linux amd64，证明用户态依赖和基本CPU计算可运行；没有声称原生x86_64服务器性能验收。关节/闭环/小角度摆、悬臂、三级网格、薄板、奇异应力和载荷映射仍属于P5/P6。VM已关闭、无残留求解进程；宿主剩余空间约4.4GB。
+
+### v2 领域、读取与前后契约
+
+- 新领域支持制造/采购/参考零件定义、重复实例的独立位姿、显式基准及失效原因，拒绝重复/缺失引用和非有限/非单位四元数；此项不包含通用参数化特征或HTTP写接口。
+- v1适配保留原JSON原文和SHA256、CAD协议1、完整几何附加字段；壳体融合特征用来源引用保留。只在原项目坐标配恒等实例；非恒等或布尔矩阵、错配assembly/feature/part、失败/旧版本几何被拒绝，不臆造局部变换或基准。
+- `test_api_v2.py` 用真实独立CAD worker完成创建→修改→读取当前/历史→原文逐字比对→受保护文件下载→STEP回读，验证2实体/体积、hash/版本、会话鉴权、v2只读、v1隔离、缺文件/符号链接/损坏文件拒绝。元数据/文件完整性测试中的文本文件明确不作为真实CAD证据。
+- 文件协议在领域、持久化、前端和标准库备份间一致，最多一个STEP/一个STL，basename/版本/size/hash受校验。v1本身没有历史文件hash，兼容视图计算当前文件身份，不证明读取前不存在外部改动。
+- 跨栈真实验证：`sh scripts/test-backend.sh -q .artifacts/test_p1_v2_acceptance_20261019.py` → **1 passed，3.61s**，生成公开默认模板真实CAD及原生Unicode边界两份HTTP响应。通过Vite SSR直接加载`schema_v2.ts`解析并逐字段比对，**2份全部通过**，2实体/体积98076.60153515887mm³、100码点名称与1000码点原因均保留。结果 `.artifacts/p1-v2-contract-acceptance-20261019.json`。
+- 本轮未重做浏览器UI交互或真实外部模型调用；没有增加团队权限、通用CAD、工艺目录或应用内分析成功占位。后续从P1.2继续。
+- 收尾检查：7份README/docs文档的本地链接全部存在，计划勾选与已验收P0/P1.1一致；`podman machine list --format json`确认Running=false，进程检查无测试、求解器、Vite或FastAPI残留任务。子代理改动均经父代理集成回归，所有开发任务已停止。
+
+## 2026-10-19：P1.2 材料、制造快照与BOM
+
+### 材料来源与字段边界
+
+- `backend/app/material_catalog.json` 现包含计划中的18种工艺/材料组合，ID唯一：注塑6、CNC 5、钣金4、FDM 3。所有18条来源 SHA256 均与 `.artifacts/material-sources/` 内对应的本地来源文件匹配。
+- 新补齐的条目和物性边界：
+
+| 条目 | 固定数据 | 来源与限制 |
+|---|---|---|
+| 注塑 ABS / Terluran GP-35 | ρ=1.04 g/cm³，E=2300 MPa | [INEOS Styrolution 产品资料](https://eshop.ineos-styrolution.com/Product/Terluran_Terluran-GP-35_SKU300600120829.html)；典型值，不是设计允许值 |
+| 注塑 PP / HG385MO | ρ=0.905 g/cm³，E=1750 MPa | [Borealis Ed.11 数据表](https://www.borealisgroup.com/storage/Datasheets/HG385MO-PDS-REG_WORLD-EN-V11-PDS-WORLD-25650-PDS_HG385MO_11_26032025.pdf)；厂家注明不用于规格工作 |
+| CNC 45钢 | ρ=7.8 g/cm³，E=206 GPa，ν=0.3 | [Materials 2020 研究论文](https://mdpi-res.com/d_attachment/materials/materials-13-05818/article_deploy/materials-13-05818-v2.pdf?version=1608630913)；这是 GB/T 699-2015 45钢的研究模型输入，交货/热处理状态未指定，不是厂家认证值 |
+| 钣金 SGCC | 密度、弹性数据为空 | [JFE 镀锌钢板目录](https://www.jfe-steel.co.jp/en/products/sheets/catalog/b1e-004.pdf)列出 JIS G 3302 SGCC，但本记录未指定基板厚度/镀层重量，不能给单一复合密度 |
+| 钣金 5052-H32 | ρ=2.68 g/cm³，E=70.3 GPa，ν=0.33 | [Protolabs 5052-H32 数据表](https://www.protolabs.com/media/iw0mfa0k/datasheet-sm-aluminum5052-h32.pdf)所列 Aluminum Association 典型数据；来源明确标注不可用于设计 |
+
+- 其余13项来源文件 SHA256 也通过同样的本地摘要匹配。没有可用来源的价格、允许应力和其他物性保持 `null`；未把FDM方向性试样值折算成各向同性弹性模量。
+
+### 领域、HTTP、CAD与备份回归
+
+- 材料快照绑定工艺，来源和允许值成对校验；制造零件可以覆盖项目默认材料。旧 v1 适配保留原文 SHA256、原密度并标记 `legacy_snapshot`，不覆盖历史。
+- 受会话保护的材料/工艺目录接口通过成功响应和401拒绝回归。工艺目录明确注塑仅有外壳模板支持；CNC、钣金、FDM仍标记未实现。
+- 真实 CadQuery STEP 样件包含3个有效实体和两个定义，分别重复2个与1个实例；BOM质量为6.6 g，实例数、CAD体积总和及两个不同币种的材料成本均通过断言。FDM行明确警告按完整CAD体积估算、没有扣除填充率。
+- v1真实项目端点按指定历史版本返回 BOM；非默认密度保留、原 JSON 原文哈希不变。v2 两版材料快照备份并恢复后，旧版本 BOM 与新版本 BOM仍分别按各自数据计算。
+- native `PartMassProperties` 校验设计版本及 STEP 摘要引用一致。该阶段仍没有 v2 HTTP CAD 写入器；由用户或普通 API 传入体积不能取代受信任 CAD 流程的真实零件测量。
+
+### 本轮最终验证
+
+| 命令 | 实际结果 |
+|---|---|
+| `make test` → `sh scripts/test-backend.sh -q` | **213 passed，1 warning，31.46s** |
+| `make test` → solver baseline tests | **6 tests，0.032s，OK** |
+| `make test` → 前端 Vitest | **184 passed / 6 files，389ms** |
+| `make build` → TypeScript / Vite | **通过，1.29s**；JS 852.36kB / gzip 228.34kB |
+
+原有 Starlette/httpx 测试客户端弃用提醒及 Vite 主包超过500kB提示保留。应用前端尚无材料选择界面；P1.2完成时的下一项为P1.3，已在下节验收。本轮没有启动Web服务、Podman VM或后台任务，也未修改 `.local-data/`。
+
+## 2026-10-19：P1.3 原子设计变更
+
+### 批量写入与幂等
+
+- 在现有受会话保护的 `POST /api/v1/projects/{id}/tools` 接入 `apply_design_changes`。每批最多50项，只接受规格更新、特征创建/参数更新/删除和显式重算；所有嵌套参数先按原工具契约校验，最后整体验证依赖图，再走一次 CAD、规则检查与 `Store.save` CAS。单项工具调用改为复用相同的变更函数。
+- `expected_version` 仍在工具请求顶层。成功历史仅保存 `idempotency_key_sha256`、`request_sha256`、来源版本和变更特征ID，不保存原始 key。相同 project、actor、来源版本、key、请求体重试时返回当前快照及原操作回执，`replayed=true`；同key不同请求返回409 `idempotency_conflict`；不同key过期写入返回409 `version_conflict`。
+- 即使两个相同请求同时重算，SQLite版本CAS仍只接受一个版本，失败方读取已提交幂等记录并返回重放结果。这样保证不重复保存；并发重复请求仍可能浪费一次CAD计算，已在代码和契约中标注。
+- 失败的批量候选不会覆盖原始Project，计算失败时清理本次临时CAD目录。批量删除继续走既有用户确认校验，AI不能通过新入口绕过。
+
+### 回归证据
+
+- `sh scripts/test-backend.sh -q backend/tests/test_domain_service.py backend/tests/test_api.py` → **36 passed**。覆盖混合规格/特征变更只构建一次、一次版本递增、失败回滚/清理、旧版本冲突、同key相同请求重放、同key不同请求拒绝、并发相同请求单一提交及AI删除边界。
+- HTTP集成使用真实 CadQuery worker 批量修改下壳壁厚、PCB位置和允许外尺寸，得到v2；新版本 STEP 回读后实体有效，实体数、体积与响应中的同版CAD协议一致。对同一请求重放后仍只有两个版本。
+- OpenAI-compatible agent 工具目录包含批量工具，系统提示让其合并关联修改；本机有限解析器和当前前端参数面板仍使用既有单项接口。
+- 最终 `make test` → **217 passed**、solver tests **6 OK**、前端 **184 passed**；`make build` → TypeScript/Vite通过（1.27s）。保留 Starlette/httpx 弃用提醒及主包 852.36kB 提示。
+
+### 范围
+
+本任务修改现有 v1 写入工具；v2 仍无 HTTP 写入，前端也没有批量编辑控件。批量原子性、版本CAS和幂等重试已通过回归，P1.4 将继续处理服务端参数锁与人工接管。
+
+## 2026-10-19：单一开发版本决策与 P1.4 参数锁/人工接管
+
+- 用户明确当前项目只需要一个持续演进的开发版本，不需要旧 API 或设计 JSON 的向后兼容。开发计划、架构、契约和 README 已更新；`current_version` 仍表示设计修订号。源码里既有双路由和旧快照适配仍被如实记录为历史实现，不再扩展为兼容功能。
+- `Project` 新增 `locked_parameters` 与 `ai_paused`。用户可通过 `set_parameter_locks` 锁定/解锁一个特征下指定的参数。模型校验确保锁路径唯一且引用现有参数；删特征清除关联锁。AI 对被锁参数的修改返回 `parameter_locked`。
+- 用户参数编辑、锁调整、批量修改和恢复会暂停 AI。暂停时新 Agent 请求返回 `ai_paused`。带 `resume: true` 的用户请求先写入恢复状态的新项目修订，再在该修订上执行。参数锁和恢复只更新几何/检查的版本绑定并复用已验证 CAD 文件；实际参数修改仍执行 CAD 与规则重算。
+- UI 在特征参数面板提供锁/解锁控制，并在助手面板标明人工接管状态。发送新指令或显式点“从当前版本继续”都会带恢复标记。
+- 并发接管验收模拟模型请求期间发生人工修改，断言陈旧模型响应不会返回或覆盖新项目。P1.4 代码不取消已发出的模型网络请求；持久取消及任务恢复留到 P1.6。
+- 定向检查：`sh scripts/test-backend.sh -q backend/tests/test_domain_service.py backend/tests/test_api.py` → **40 passed，1 warning**；`cd frontend && npm test` → **185 passed / 6 files**。
+- 完整检查：`make test` → **221 backend passed，1 warning，33.49s；6 solver tests OK，0.032s；185 frontend passed / 6 files，407ms**。最终 `make build` → TypeScript/Vite 通过，2.44s，JS 853.41kB / gzip 228.76kB；构建保留 500kB 主包提醒。
+- 未启动 Web 服务、Podman VM 或后台任务；未修改 `.local-data/`。
+
+## 2026-10-19：P1.5 账号与项目权限
+
+- 首次设置创建唯一管理员；管理员创建普通账户。密码以 scrypt 摘要保存，会话 token 只保存 SHA-256 摘要，12小时过期且可主动注销。测试覆盖首位管理员只初始化一次、大小写不敏感登录、密码错误、session 到期清理和注销。
+- 新项目保存时同步建立 owner 关系；首位管理员初始化时接管迁移前已有项目。owner 可管理 editor/viewer，editor 可写、viewer 只读，管理员可以访问全项目。owner 不可通过成员入口降级或移除。
+- 越权回归覆盖项目列表、项目数据、历史、操作、任务、导出、BOM、v2文件/原始快照、Agent配置和账户管理。viewer 可读取授权文件但写入被拒；无成员关系的用户列表为空，项目/历史/文件请求返回404。首位管理员可继承既有项目 owner 关系。
+- 在远端 Agent 模型等待期间移除 editor 成员，模拟模型返回修改工具调用；服务端提交前重新检查成员角色，返回403 `permission_revoked`，设计版本和参数均未改变。
+- 数据库结构升至2，新增 users/sessions/project_members。隔离测试验证结构1和未标记的旧表能够无损增加权限表，原始设计版本、操作、候选记录保持不变。备份工具在迁移前验证并备份结构1数据库，恢复至新目录后再由 Store 迁移到结构2。
+- 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_auth.py backend/tests/test_store_migrations.py backend/tests/test_api.py backend/tests/test_api_v2.py backend/tests/test_materials.py backend/tests/test_workflow.py` → **87 passed，1 warning**；迁移前备份回归 `sh scripts/test-backend.sh -q backend/tests/test_backup.py::test_version_one_database_can_be_backed_up_before_account_migration` → **1 passed**。
+- 最终验证：`make test` → **229 backend passed，1 warning，31.70s；6 solver tests OK，0.029s；186 frontend passed / 6 files，360ms**。`make build` → TypeScript/Vite 通过，1.34s；JS 862.03kB / gzip 230.81kB，保留 bundle >500kB 提醒。
+- 所有数据库回归均通过 `scripts/test-backend.sh` 在隔离目录运行；未迁移 `.local-data/`，未启动服务、Podman VM 或后台任务。
+
+## 2026-10-19：P1.5 账号与项目权限
+
+- 首次设置创建唯一管理员；管理员创建普通账户。密码以 scrypt 摘要保存，会话 token 只保存 SHA-256 摘要，12小时过期且可主动注销。测试覆盖首位管理员只初始化一次、大小写不敏感登录、密码错误、session 到期清理和注销。
+- 新项目保存时同步建立 owner 关系；首位管理员初始化时接管迁移前已有项目。owner 可管理 editor/viewer，editor 可写、viewer 只读，管理员可以访问全项目。owner 不可通过成员入口降级或移除。
+- 越权回归覆盖项目列表、项目数据、历史、操作、任务、导出、BOM、v2文件/原始快照、Agent配置和账户管理。viewer 可读取授权文件但写入被拒；无成员关系的用户列表为空，项目/历史/文件请求返回404。
+- 在远端 Agent 模型等待期间移除 editor 成员，模拟模型返回修改工具调用；服务端提交前重新检查成员角色，返回403 `permission_revoked`，设计版本和参数均未改变。
+- 数据库结构升至2，新增 users/sessions/project_members。隔离测试验证结构1和未标记的旧表能够无损增加权限表，原始设计版本、操作、候选记录保持不变。新备份工具在迁移前验证结构1备份，恢复至新目录后再由 Store 迁移到结构2。
+- `sh scripts/test-backend.sh -q backend/tests/test_auth.py backend/tests/test_store_migrations.py backend/tests/test_api.py backend/tests/test_api_v2.py backend/tests/test_materials.py backend/tests/test_workflow.py` → **87 passed，1 warning**；`sh scripts/test-backend.sh -q backend/tests/test_backup.py::test_version_one_database_can_be_backed_up_before_account_migration` → **1 passed**。
+- 最终验证：`make test` → **229 backend passed，1 warning，31.70s；6 solver tests OK，0.029s；186 frontend passed / 6 files，360ms**。`make build` → TypeScript/Vite 通过，1.34s；JS 862.03kB / gzip 230.81kB，保留 bundle >500kB 提醒。
+- 所有数据库测试都通过 `scripts/test-backend.sh` 隔离目录运行；未迁移 `.local-data/`，未启动服务、Podman VM 或后台任务。
+
+## 2026-10-19：P1.6 持久任务与事件
+
+- SQLite 结构3增加持久 Agent task、事件、步骤及每项目一个 queued/running 写任务约束；结构1和2的迁移保留快照/账号原文。备份检查接受已知结构1/2/3。所有迁移与备份回归由 `scripts/test-backend.sh` 放在隔离目录执行，没有打开或修改 `.local-data/`。
+- Agent HTTP 提交返回202及 task ID。任务详情、摘要和递增事件都受项目成员授权。worker 启动时恢复队列，30秒写租约每5秒续期；正常退出释放任务，崩溃后可在租约过期后重新领取。任务对话与模型回复/工具调用先写入 SQLite，工具参数和步骤回执与结果一起保存。
+- 成功写入的 SQLite 单事务包含项目版本 CAS、版本快照、`operations` 审计、任务步骤完成回执和任务事件。事件插入失败测试使用 SQLite authorizer 拒绝 `task_events` 写入，确认项目版本、审计和步骤状态全回滚。取消请求中途到达保存事务时确认设计版本与审计保持原样；queued/running 写权阻止同项目并发任务或人工提交。
+- 恢复测试使用本地模型协议模拟：在工具修改成功、工具回执写回对话之前中断；领取恢复任务后复用已完成步骤和保存的模型工具调用。最终只有一个新版本、一条成功修改审计，且模型没有重新发起修改响应。另有真实 CadQuery workflow 验证 Agent 任务修改 STEP 后实体、体积及版本一致。
+- 前端状态轮询任务和事件，展示安全点暂停/取消及从最新版本继续。刷新会重新挂接运行/暂停任务，并读回最近完成任务的对话。
+- 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_tasks.py` → **6 passed**。完整回归：`make test` → **237 backend passed / 1 warning / 32.19s；6 solver tests OK / 0.030s；186 frontend passed / 6 files / 354ms**。`make build` → TypeScript/Vite通过，1.21s；JS 868.40kB / gzip 232.30kB。
+- 已知范围：暂停/取消需等待当前模型 HTTP 响应或 CAD 计算到安全点；CAD 结果在提交前再次检查任务状态，避免中断后写入，但目前不会强杀 CAD 进程。P8 才验收进程超时终止。没有实际调用外部模型或凭据，没有启动 Web 服务或 Podman VM。
+
+## 2026-10-20：P2.1 草图、基准与约束
+
+- 后端快照保存当前唯一 Project 的草图定义：XY/XZ/YZ 标准基准平面、origin(mm)、线段/圆弧/完整圆、construction 线和约束。约束支持 fixed、fixed point、coincident、angle、length、distance、radius、orientation、arc angle。模型边界检查 ID/引用/参数/平面、同项目草图总量，并拒绝无效线段和三点共线圆弧。
+- 新增 CadQuery sketch solver，运行在现有隔离 CAD worker 中。复用 CadQuery 2.8.0/NLopt solver；计算满足度残差及约束 Jacobian 的有限差分秩，从可动坐标中得出剩余自由度；通过 OCCT 生成求解后的实体并合并真实 wire，报告 wire 数与闭合数。无效/矛盾草图阻断该项目提交；欠约束、开放轮廓保留报告且不会冒充封闭轮廓。
+- 三类真实 CAD 结构通过：闭合尺寸矩形 0自由度/1封闭 wire、固定圆弧开放 wire、仅给半径的圆剩余2自由度。冲突案例把直线全固定后再强制改长度，返回 contradictory。HTTP 创建草图新版本时，项目/几何版本同为2，STEP 真实导入后实体有效；冲突草图 HTTP 返回422并保留版本2和STEP原始字节。
+- 同版 `sketch_reports` 在前端严格契约校验中被测试；草图 CRUD/list 经 `/tools` 及 `expected_version`。没有草图编辑 UI，没有将轮廓用于三维实体构建，留给 P2.2/P2.5。完整圆约束暂不支持点/端点基准，项目限制每草图64实体/128约束及全项目512实体/1024约束以限制数值求解开销。
+- 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_sketch.py` → **3 passed**（套件还包括草图总量限制）。前端 schema 回归 `npm test -- --run src/schema.test.ts src/schema_v2.test.ts` → **81 passed**，`npm run build` → TypeScript/Vite通过。
+- 最终验证：`make test` → **241 backend passed，1 warning，33.51s；6 solver tests OK，0.029s；187 frontend passed / 6 files，371ms**。`make build` → TypeScript/Vite通过，1.24s；JS 870.92kB / gzip 233.06kB。
+- 未启动 Web服务、Podman VM 或后台模型；未修改 `.local-data/`。保留 Starlette/httpx 弃用提醒和 Vite >500kB 主包提示。
+
+## 2026-10-20：P2.2 通用实体特征
+
+- 基于同版 Project sketches 新增 `create_feature`：extrude、revolve、cut、hole、hollow、fillet、chamfer、pattern、mirror、sweep、loft。每类使用严格参数模型/稳定语义 sketch 或 feature ID，不保存 face/edge 序号。变更复用现有项目版本 CAS、单项目持久任务写权及 CAD 隔离 worker；只有几何成功、拓扑合法且 STEP 导出回读通过才提交。
+- 真实成功结果：矩形截面拉伸并与下壳融合；XZ截面旋转生成凸台；矩形切除真实减少底板体积；圆形 hole 的体积损失与圆截面积×底板厚度一致；正 Z 拉伸体打开顶面并形成薄壁；壳体全边 fillet/chamfer；复制螺丝柱的线性阵列与镜像；闭合圆截面沿真实3D直线路径 sweep；两个闭合截面 loft。每个结果均通过真实 STEP 导入、实体有效性/数量和体积一致校验。
+- 失败/回滚结果：拉伸开放轮廓、切除落在实体外、hole 误用矩形、厚度过大的 hollow、超限 fillet 和 chamfer、镜像不增加材料、阵列后出现分离实体、扫掠开放截面、共面退化 loft 均返回几何错误。HTTP 当前修订号不变，前一有效版本 STEP 原始字节不变。
+- 已知特征范围：hollow 仅支持正 Z 拉伸实体且移除顶面；fillet/chamfer 仅支持下壳全部边；阵列/镜像需要显式来源实体且结果要增加材料；sweep 仅接受一个封闭截面和一个路径 wire；loft 有2–8个截面。面/边可选引用、一般特征目标选择和交互编辑留到后续，没有标注为已支持能力。
+- 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_sketch_features.py` → **11 passed**；阵列分离失败随后专项重跑 → **1 passed**。完整回归：`make test` → **252 backend passed / 1 warning / 56.76s；6 solver tests OK / 0.029s；187 frontend passed / 6 files / 363ms**；`make build` → TypeScript/Vite通过，1.28s，JS 870.92kB / gzip 233.06kB。
+- 未启动 Web 服务、Podman VM 或后台模型任务；未修改 `.local-data/`。保留 Starlette/httpx 测试弃用提醒与 Vite >500kB 主包提示。下一项 P2.3 多零件装配。
+
+## 2026-10-20：P2.3 多零件装配
+
+- 当前可编辑 `Project` 保存 CAD 来源零件定义与重复实例；`list_assembly` 读取装配，创建/位姿修改/删除实例和批量 `apply_design_changes` 均使用同一写入模型、版本 CAS 和真实 CAD 重算。新实例只接受已有参数化 CAD 来源；无来源采购件/导入件等 STEP 导入后再接入。
+- 实例位姿是来源几何局部变换：局部原点取当前来源 B-rep 包围盒最小点，identity 保持原 authored position；局部平移限制在 ±1,000,000 mm，四元数必须为单位长度。每个 Project 最多128个实例，以限制精确几何配对成本；显式可命名 datum 原点留待来源建模扩展。
+- 每个实例复制独立 B-rep 拓扑，避免 OCCT 在重复的同位制造件中把相同 TShape 去重；每次重算后验证 STEP 回读实体数/体积/包围盒。制造件对通过包围盒粗筛后做精确布尔相交，涉及器件包络的配对报告精确距离和实体相交。几何成功但存在装配干涉时允许保存，`geometry.exact_interference` 会明确失败，不冒充检查通过。
+- 前端当前模型契约严格解析 `PartDefinition`、`PartInstance`、`Datum` 和 `Pose`，检查引用、位姿范围、同版 geometry part/instance 对应。视口收到已放置的 world-space mesh；帧渲染不调用 CAD。实例操作 UI 留在 P2.5。
+- 实际验收：`sh scripts/test-backend.sh -q backend/tests/test_assembly.py` → **5 passed / 7.75s**。覆盖非重叠复制与精确间距、旋转局部位姿、重叠器件包络和制造盖板的真实相交、STEP 三实体回读、单版本批量创建定位、失败输入/删除唯一壳体、128实例上限。
+- 全量验证：`make test` → **257 backend passed / 1 warning / 63.25s；6 solver tests OK / 0.030s；189 frontend passed / 6 files / 376ms**。`make build` → TypeScript/Vite通过，1.35s，JS 873.95kB / gzip 233.97kB。过程中发现旧快速服务测试桩无 geometry parts；使其返回当前实例 ID 的协议占位零件后全量回归通过。保留 Starlette/httpx弃用提醒和主包>500kB提示。
+- 未启动 Web 服务、Podman VM 或后台任务；未触碰 `.local-data/`。下一项 P2.4 STEP 装配导入。
+
+## 2026-10-20：P2.4 STEP 装配导入
+
+- 新项目可通过受保护的原始 HTTP 请求体上传 STEP；已有项目可在 `expected_version` 校验后追加 STEP。请求流按块计算大小和 SHA256，文件上限50 MiB、项目总计100 MiB/最多8个文件；原始文件存为安全生成的名称，并随后续每个项目修订复制或硬链接。下载按指定项目修订读取，Project/备份清单均核对原名、单位元数据、大小和摘要。
+- CadQuery/OCP 从 STEPCAF 读取装配定义，映射为当前 `PartDefinition`/`PartInstance`。保留装配组、父子引用、零件名和局部变换；ASCII、中文名称真实样件均通过。已声明英寸的单实体 STEP 即使请求假设为英尺，也依声明单位正确转成 mm。声明单位互相冲突或内核不认识时拒绝导入；无单位时保存并使用用户选定的单位假设。
+- 有实体的 STEP 节点导为 `purchased` 精确实体，参与当前装配的检查、网格与 STEP/STL 输出。采购件不继承项目默认 ABS 材料；BOM 标为材料未指定。真实切除在目标零件局部坐标中执行，并反映到 CAD 体积与结果特征引用。
+- 真实 HTTP/CAD 集成覆盖：中文多层装配及两件实体层级/位姿；原始文件下载字节相等；备份与新目录恢复保留源文件摘要和内容；声明 INCH 单实体转换；对导入实体真实贯穿切除；向已有外壳追加导入文件只提交一个新修订并保留旧版 STEP；损坏文件失败且版本/文件保持；50 MiB请求限制、129节点、超过32层和面数上限拒绝。
+- 定向：`sh scripts/test-backend.sh -q backend/tests/test_step_import.py` → **4 passed / 4.33s**；前后端 schema 定向检查 → **85 passed**。
+- 全量：`make test` → **261 backend passed / 1 warning / 70.84s；6 solver tests OK / 0.031s；191 frontend passed / 6 files / 370ms**。`make build` → TypeScript/Vite通过，1.28s；JS 877.71kB / gzip 235.11kB。保留 Starlette/httpx 弃用提醒和主包大于500kB提示。
+- 范围：API 和当前 Project 契约已接通，未添加 STEP 上传/零件选择 UI；P2.5 继续完成模型树、实例编辑和视口拖动预览。不解析 STEP 内部的源软件参数化特征历史；混合单位文件当前拒绝，不猜测各组件尺度。未启动 Web 服务、Podman VM 或后台代理；未修改 `.local-data/`。
+
+## 2026-10-20：P2.5 通用装配编辑器
+
+- 左侧项目树按 `parent_instance_id` 展示装配组/零件实例，并保留参数化特征列表。树和视口选择使用同一实例标识；选中实体会高亮，装配节点可见但不伪造实体。实例隐藏状态由零件 mesh 的 instance ID 驱动。
+- STEP 上传界面支持新建导入项目或将文件追加至当前项目，长度单位选择只作为未声明单位的假设；请求通过受保护原始请求体上传并由当前 Project schema 校验返回值。API 客户端测试断言文件 body 未被 JSON 编码、`application/step`、会话头、文件名 URL 编码和 `expected_version`。
+- 实例检查器提供局部 XYZ 平移、XYZ 欧拉角（提交时转换为单位四元数），并显示父级与原 STEP 来源。视口开启“拖动定位”后，选中实体先在本地预览平移；释放时相对父节点旋转换算为局部平移，并经 `update_part_instance_pose` 执行当前修订 CAS 和真实 CAD 重建。后端失败会恢复本地预览；pointer cancel 也会复位。
+- 特征检查器已补齐当前所有已支持特征参数，包括动态特征/草图引用、布尔选项和放样截面 ID 列表；前端严格 Project 契约可解析数组型特征参数。
+- “添加特征”支持选择有实体 STEP 零件并绘制一个局部 XY 矩形或圆截面，创建拉伸/切除/圆孔。新建草图与目标特征经一个 `apply_design_changes` 批次单次 CAD 重算/规则检查/CAS；实体特征参数可在检查器中继续编辑。定向 HTTP/CAD 回归证明此前 STEP 局部切除仍为真实 OCCT 几何并只提交一个版本。
+- 定向验证：`sh scripts/test-backend.sh -q backend/tests/test_step_import.py backend/tests/test_domain_service.py` → **38 passed / 4.53s**。`cd frontend && npm test -- --run src/api.test.ts src/schema.test.ts src/store.test.ts` → **48 passed / 3 files / 340ms**。
+- 全量验证：`make test` → **261 backend passed / 1 warning / 70.59s；6 solver tests OK / 0.030s；193 frontend passed / 6 files / 375ms**。随后加入隐藏父装配节点时隐藏全部后代；最新 `cd frontend && npm test` → **193 passed / 6 files / 471ms**，最新 `make build` → TypeScript/Vite 通过，1.15s；JS 894.50kB / gzip 240.04kB。保留 Starlette/httpx 弃用提醒与 Vite 主包超过500kB 提示。
+- 边界：视口拖动用于平移，旋转通过属性面板输入；不含任意面/边选取、一般多实体草图/约束编辑、通用运动机构交互。没有使用真实 `.local-data/`、启动常驻 Web 服务或 Podman VM。
+
+## 2026-10-20：P3.1 需求创建与持久对话
+
+- 新建项目支持空白机械项目与电子外壳模板，并将最长12,000字符的原始需求保存到当前 `Project.design_brief`。确定性解析只抽取明确尺寸/单位、已识别工艺/材料词和明确用途提示；未匹配的条件不推断，缺失维度显示为澄清问题。外壳模板的 ABS/尺寸/注塑只作未确认假设。
+- 需求面板展示提取条件、未解决问题和模板假设。用户填写回答或显式勾选确认后，`update_design_brief` 创建新修订且不重算 CAD；假设确认由后端限制为用户操作。答复累积保留，已回答问题不再出现。密度/单价可为空，缺少物性不计算质量/成本，优化器会拒绝缺失质量/价格数据的请求。
+- 空白 Project 的 geometry 为 null、checks 为空；存储与备份不要求空白版本生成 STEP/STL。前端“添加特征”可建立首个 shell，真实 CadQuery/OCCT 生成实体后再导出。真实 STEP 回读实体有效，实体数与版本体积相符。
+- Agent 对话按项目及发起用户续接，任务以最近一次终态对话的最多32条 user/assistant 消息为上下文；前端刷新时过滤 system/tool JSON，并恢复自然语言对话。失败/取消的历史对话也可继续。没有调用外部模型；P3.4 再验收真实模型的端到端需求到 CAD 流程。
+- 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_requirements.py` → **6 passed / 2.26s**；其中真实 CadQuery/OCCT 首个壳体与 STEP 回读通过。发现存储迁移测试保存无几何项目时目标空目录尚不存在；Store 仅在项目路径位于 artifacts 下且没有几何/STEP 源时创建空目录。对应原失败的3项测试重跑 → **3 passed**。
+- 全量回归：`make test` → **266 backend passed / 1 warning / 70.27s；6 solver tests OK / 0.031s；196 frontend passed / 6 files / 376ms**。最新 `make build` → TypeScript/Vite通过，1.16s；JS 899.92kB / gzip 241.58kB。保留 Starlette/httpx 弃用提醒和 Vite 主包大于500kB 提示。
+- 未人工打开浏览器做视觉验收，未调用外部模型或真实凭据，未启动常驻 Web 服务/Podman，也未读取或修改 `.local-data/`。P3.1 的模型理解目前限于明确词条；复杂需求解析与真实模型闭环仍未验收。
+
+## 2026-10-20：P3.2 工具编排与自动修复
+
+- 新增 `get_capabilities`，从当前参数模型和工具目录返回可用特征参数 schema 与 Agent 工具；能力描述随当前唯一实现生成，不保留第二套契约。每个远程模型任务写入前必须先读能力、需求、规格、特征、几何和检查；实例/草图写入分别要求 `list_assembly`/`list_sketches`。未完成读取时服务端拒绝调用写服务并记录 `planning_required`。
+- 同组 CAD 修改继续通过 `apply_design_changes` 原子验证/提交。写入结果带新修订的规则检查项，Agent 需要检查并修复失败；连续未解决问题最多修复3次。修复状态和读取状态随持久任务检查点保存，超过上限后清空剩余写调用、保留当前有效 Project/诊断并停止。任务界面只呈现自然语言，不展示工具原始 JSON。
+- 定向验证：`sh scripts/test-backend.sh -q backend/tests/test_api.py::test_agent_blocks_writes_until_it_reads_the_current_design backend/tests/test_api.py::test_agent_reads_the_relevant_structure_before_sketch_or_assembly_writes backend/tests/test_api.py::test_agent_stops_after_three_failed_repair_attempts backend/tests/test_api.py::test_provider_tool_calls_execute_same_validated_service` → **7 passed / 2.13s**。验证包含直接/批量草图和装配写入门禁、有效版本读回、同版规则结果、真实模拟 CAD 几何失败、三次修复上限与任务恢复状态持久化。
+- 首轮全量测试发现持久任务的旧模拟模型仍直接发起写入。将该模拟器改为先读当前设计，并使模拟崩溃准确发生在写任务步提交后；权限撤销模拟也改为在读取结束、写入前撤权。针对任务恢复与权限撤销的定向回归通过后重跑全量。
+- 全量验证：`make test` → **274 backend passed / 1 warning / 70.80s；6 solver tests OK / 0.030s；196 frontend passed / 6 files / 370ms**。`make build` → TypeScript/Vite通过，1.30s；JS 899.92kB / gzip 241.58kB。保留 Starlette/httpx 测试弃用提醒与 Vite 主包超过500kB 提醒。
+- 未调用外部模型或真实凭据；真实模型端到端 CAD 流程仍留在 P3.4。未启动常驻 Web 服务/Podman，未读取或修改 `.local-data/`。
+
+## 2026-10-20：P3.3 人工辅助交互
+
+- 工作台对持久任务显示 queued/running/paused 状态及当前阶段，提供安全点暂停、取消和从当前修订继续；人工编辑/参数锁仍由 P1.4 服务端状态控制。任务完成后显示 Agent 的自然语言变更/检查说明；项目操作日志单独提供审计记录。
+- 刷新任务和恢复对话只读取 user/assistant 文本，system prompt 和工具参数 JSON 不渲染到聊天窗口。取消时明确说明已提交步骤仍保留在版本历史。
+- 前端定向与全量回归：`cd frontend && npm test` → **198 passed / 6 files / 404ms**；覆盖当前阶段暂停/取消、恢复后的说明呈现和不显示工具 JSON。`make build` → TypeScript/Vite通过，1.19s，JS 899.92kB / gzip 241.58kB。
+- 后端锁定/暂停/恢复及任务安全点、持久对话回归已包含在 P3.2 全量结果：`make test` → **274 backend passed / 1 warning / 70.80s；6 solver tests OK / 0.030s**。保留 Starlette/httpx 弃用提醒与 Vite 主包体积提示。
+- 未人工打开浏览器做视觉验收；P3.4 的真实模型需求到 CAD 闭环未验收，当前 Agent 配置没有模型端点/模型名/API key。
+
+## 2026-10-20：单一开发模型文档收敛与 P4.1 注塑基本结构
+
+- README、架构、契约和开发计划统一说明：当前只维护一套 Project/API 模型并直接演进；不做旧 API/设计 JSON 读取转换、双写或兼容验收。`current_version` 是项目设计修订。过去的 v1/v2 测试与真实数据结果留在本文件作为历史证据，不再视作后续产品需求。
+- Shell 增加 0–10° 正 Z 拔模参数；CadQuery/OCCT 通过下壳外/内轮廓、柱外壁/盲孔、筋和盖板侧壁放样生成真实拔模实体。内腔起始轮廓补偿底板高度上的斜率偏移，保持两侧几何对称。盖板底轮廓匹配下壳顶部并对齐底板螺柱，在项目参数提供螺钉杆径和盖孔间隙后自动开锥形通孔；越界、孔重叠和拔模后截面坍缩会拒绝 CAD 版本。
+- 工艺/装配规则检查正 Z 直抽适用范围、侧壁开孔的侧抽需求、盖孔边界与孔间距、螺钉头覆盖、杆径/盲孔关系及由螺钉长度计算的啮合区间。螺钉与角度示例值可由用户编辑但没有映射具体标准/供应商；没有计算螺纹强度、夹紧力、防松或材料/纹理所需拔模角。规则和 CAD 诊断明确保留这些未检查项。
+- 新增真实 CAD 回归：壳体、盖板配孔/柱孔和筋拔模后 STEP 重导入，几何有效且实体数/体积一致；对真实截面进行体积采样确认壳体、螺柱和筋沿拔模方向收窄；在盖板孔中放置同轴检验柱确认不干涉。非法参数/布尔和历史 STEP 保持测试继续通过。
+- 定向验证：`sh scripts/test-backend.sh -q backend/tests/test_cad.py backend/tests/test_domain_service.py backend/tests/test_requirements.py backend/tests/test_sketch.py` → **66 passed / 1 warning / 12.79s**；修正 CAD 主体对称与测试预期后，新增/关联真实 STEP 定向验证 **23 passed / 1 warning / 19.58s**。
+- 全量验证：`make test` → **276 backend passed / 1 warning / 85.16s；6 solver tests OK / 0.030s；198 frontend passed / 6 files / 379ms**。`make build` → TypeScript/Vite 通过，1.25s，JS 900.29kB / gzip 241.73kB。保留 Starlette/httpx 弃用提醒与主包超过500kB提示。
+- 未启动服务、Podman VM 或后台模型任务；没有修改 `.local-data/` 或调用外部模型。未进行浏览器视觉验收。P3.4 仍需管理员配置真实模型端点；下一项 P4.2 从定位/简单卡扣与直抽冲突检查继续。
+
+## 2026-10-20：P4.2 注塑补全与 DFM
+
+- 下壳增加前/后定位孔，盖板生成配合销；定位孔受直壁边界、残余壁厚、柱/筋干涉和相互间距约束。盖板密封槽可关闭或以宽/深成对启用；CAD 检查闭合轮廓、不穿透和与螺孔/定位销冲突。
+- `snap_fit` 在前/后直壁生成真实悬臂梁、横向挂钩和壳壁配合窗口；窗口需切除受支持壁段，不能与其他连接切口、侧壁开孔、柱/筋冲突。壳体/盖板 STEP 重读后均为有效实体，装配几何干涉为空。
+- DFM 检查对侧壁开孔及卡扣横向挂钩报告正Z直抽冲突/侧向机构需求；筋厚与壳壁厚只做几何关系比较。连接规则检查定位销插入/间隙及卡扣几何干涉。梁挠度、装配力、疲劳、保持力、垫圈压缩/密封，以及缩水/翘曲和强度明确保持未检查。
+- 定向真实 CAD 与服务回归覆盖：密封槽启用/关闭的体积差、前后定位销和配合孔实体、前后卡扣窗口/挂钩、无效卡扣失败不导出、STEP 重读，以及同版本规则/项目提交。旧只读原型测试使用 P4.2 前的历史模板快照；没有修改或扩展原型转换器。
+- 全量验证：`make test` → **282 backend passed / 1 warning / 100.93s；6 solver tests / 0.030s；198 frontend passed / 6 files / 375ms**。`make build` → TypeScript/Vite 通过，1.33s，JS 901.48kB / gzip 242.11kB。保留 Starlette/httpx 弃用提醒和 Vite 主包超过 500kB 提示。
+- 未启动常驻服务、Podman VM 或后台模型；未修改 `.local-data/`，未调用外部模型，也未进行浏览器视觉验收。P3.4 仍等待管理员配置真实模型端点；下一项 P4.3 CNC 三轴铣钻。
+
+## 2026-10-20：P4.3 CNC 三轴铣钻（当前首批范围）
+
+- 当前 Project 可将空白项目工艺设为 `cnc`，创建一个矩形 `stock` 根特征，再增加圆角 `pocket` 及 `counterbore` 特征。多个不同深度的圆角腔槽可形成真实台阶；沉孔直径/深度同时为0时是普通钻孔，孔深等于毛坯高时为通孔，小于毛坯高时为盲孔。
+- OCCT 对毛坯、多个腔槽/台阶、通孔/沉孔和盲孔构建单一有效实体，导出 STEP 后回读并核对体积。项目层、CAD worker 与界面只接受 CNC 毛坯根特征和依赖毛坯的加工特征；加工方向固定从 +Z 顶面进入。
+- 同版规则检查腔槽深度与周边保留材料、刀具刃长、刀径对内角/平面尺寸的限制，以及孔/沉孔的刃长和毛坯边距。回归也将刀径调大、刀刃缩短、最小壁厚/孔边距设为不满足，确认检查失败而真实 CAD 几何结果没有被伪装为强度或可生产通过。
+- 定向真实 CAD/服务回归：`sh scripts/test-backend.sh -q backend/tests/test_requirements.py::test_blank_cnc_stock_pocket_and_counterbore_produce_real_step` → **1 passed / 3.57s**。全量验证：`make test` → **283 backend passed / 1 warning / 102.44s；6 solver tests / 0.031s；199 frontend passed / 6 files / 380ms**。`make build` → TypeScript/Vite 通过，1.24s，JS 903.18kB / gzip 242.60kB。
+- 未验证刀路碰撞、装夹、进给/转速、材料切削数据、表面粗糙度、毛刺与尺寸公差；目前仅为顶面 +Z 的矩形毛坯工作流。未启动常驻服务、Podman VM 或外部模型，未修改 `.local-data/`，未做浏览器视觉验收。P3.4 仍等待管理员配置真实模型端点；下一项 P4.4 钣金折弯实体。
+
+## 2026-10-20：P4.4 钣金折弯实体
+
+- 空白 `sheet_metal` Project 以恒厚矩形平板作为根实体；四条边均可放置 90°法兰。OCCT 使用内外半径相差板厚的圆弧截面并沿边拉伸，方向支持向上/向下，可组合 L、U、Z 和四边托盘。
+- 折弯端部按外弯曲半径检查角部避让。平板支持贯穿圆孔与圆角槽；孔/槽按真实 cutter 切除并重新融合/验证。DFM 与版本绑定检查板边距、折弯端避让和同版实体；K 因子、展开长度、回弹、裂纹、最小成形半径与模具/材料成形能力明确未检查。
+- 真实服务/CAD 集成回归覆盖：L → U → Z → 带角部避让托盘的变更序列；单弯新增体积与 `长度 × (板厚 × 法兰高 + π/4 × (外半径² - 内半径²))` 一致；真实圆孔/圆角槽和 STEP 重读为单一有效实体。孔边距不足会返回失败规则；角部避让小于弯曲外半径时 CAD 失败且不提交新版本。
+- 定向验证：`sh scripts/test-backend.sh -q backend/tests/test_requirements.py::test_blank_sheet_metal_l_u_z_tray_and_cutouts_produce_real_step` → **1 passed / 4.23s**。全量验证：`make test` → **284 backend passed / 1 warning / 106.06s；6 solver tests / 0.031s；200 frontend passed / 6 files / 383ms**。`make build` → TypeScript/Vite 通过，1.33s，JS 904.57kB / gzip 243.01kB。
+- 未验证材料回弹、成形极限、裂纹、折弯表、展开DXF或设备/模具能力；未启动常驻服务、Podman VM 或外部模型，未修改 `.local-data/`，未做浏览器视觉验收。P3.4 仍等待管理员配置真实模型端点；下一项 P4.5 钣金展开。
+
+## 2026-10-20：P4.5 钣金展开与版本绑定 DXF
+
+- 当前 `Specification` 可保存折弯来源牌号、板厚、内弯半径、K 因子、资料名称/版本/URL 和获取日期。URL 必须是无凭据 HTTP(S)，日期必须真实；CAD 只在来源牌号、板厚和内弯半径与当前模型精确匹配时展开。系统不自动填 K，不访问或认证资料 URL。
+- 90°圆柱弯的 BA 按 `π/2 × (Ri + K × t)` 计算，直边展开长度为法兰直段高度加 BA。`model.dxf` 使用 `$INSUNITS=4`（毫米），包含 CUT、BEND_UP、BEND_DOWN 图层；CUT 包括外边界、圆孔和圆角槽。DXF 大小/SHA-256 随几何写入同一设计修订，备份索引也记录摘要。
+- 真实 OCCT 项目验收覆盖来源缺失时 `sheet.flat_pattern=not_checked`、不创建 DXF、下载返回409；匹配来源时验证公式、闭合轮廓、圆孔/圆角槽、图层、单位和文件摘要；牌号去首尾空格并忽略大小写，板厚/半径容差为 1e-7 mm；来源半径不匹配时检查为 fail 且不导出。旧修订仍可读取它自己的已验证 DXF，当前无效修订不能借用旧文件。
+- 测试数据使用清楚标记的合成来源记录与 `.invalid` 示例 URL，不代表供应商折弯表。来源真实性、K 因子试验标定、孔槽与折弯区相交/距离、回弹、裂纹、最小成形半径和设备/模具能力未验证；同板边法兰展开区间重叠已验收为失败且不导出。DXF 不是生产批准。
+- 定向验收：`sh scripts/test-backend.sh -q backend/tests/test_requirements.py::test_sheet_metal_dxf_requires_matching_bend_source_and_binds_file_to_version` → **1 passed / 5.35s**；`cd frontend && npm test -- --run src/schema.test.ts` → **21 passed**。
+- 全量验证：`make test` → **285 backend passed / 1 warning / 108.10s；6 solver tests OK / 0.031s；201 frontend passed / 6 files / 420ms**。`make build` → TypeScript/Vite通过，1.25s，JS 908.34kB / gzip 244.27kB；保留 Starlette/httpx 弃用提醒与 >500kB 构建提示。
+- 测试通过隔离 Store 运行；未启动常驻服务、Podman VM 或后台模型，未修改 `.local-data/`，未访问外网资料或真实模型，也未做浏览器视觉验收。P3.4 继续等待管理员配置真实模型端点；下一项 P4.6 FDM 工艺。
+
+## 2026-10-20：P4.6 FDM 姿态与基础制造检查
+
+- 当前规格保存打印轴向 `z_up/x_up/y_up`、可选设备构建体积、最小参数化壁厚/细节和最大悬垂角。未填的阈值保持 `not_checked`；不会从材料名称推导打印极限。
+- CAD 将真实物理实体旋转到所选打印轴向、平移至 Z=0，并仅用该姿态导出 STL；STEP 与项目参数保留设计坐标。几何结果 `fdm_print` 绑定同版打印包围盒和超过阈值的向下三角面计数。完整闭合 STL 由代表样件逐边检查，每条无向网格边必须被两个三角面共享。
+- 当前 wall/detail 检查只读取已有参数化特征中的壳壁/底厚、筋、柱和开孔尺寸，不扫描任意 B-rep。悬垂检查按网格三角面法线相对竖直角度估算，超过用户阈值时规则失败并提示外部添加支撑；系统不生成支撑或 G-code。它不替代切片器，也未验证层高、喷嘴、材料方向性、收缩、翘曲或打印质量。
+- 真实服务/CAD 样件验证 X 轴朝上后打印包围盒为 15×20×30 mm，而 STEP 几何仍为 30×20×15 mm；实测二进制 STL 三角网格闭合。用户设备包络通过/失败、参数壁厚通过、薄筋高于细节阈值失败/调整阈值后通过、缺陷项 `not_checked` 均有回归。独立悬空桥接 B-rep 的网格悬垂启发式在 45°阈值下检测到需支撑面。
+- 定向验收：`sh scripts/test-backend.sh -q backend/tests/test_requirements.py::test_fdm_print_orientation_closed_stl_and_user_threshold_checks backend/tests/test_requirements.py::test_fdm_overhang_triangle_heuristic_detects_bridge_that_needs_support` → **2 passed / 3.28s**；`cd frontend && npm test -- --run src/schema.test.ts` → **22 passed**。
+- 全量验证：`make test` → **287 backend passed / 1 warning / 110.38s；6 solver tests OK / 0.031s；202 frontend passed / 6 files / 382ms**。`make build` → TypeScript/Vite通过，1.26s，JS 912.70kB / gzip 245.47kB；保留 Starlette/httpx 弃用提醒与 >500kB 构建提示。
+- 测试通过隔离 Store 运行；未启动常驻服务、Podman VM 或后台模型，未修改 `.local-data/`，未调用外部模型，也未做浏览器视觉验收。P3.4 继续等待管理员配置真实模型端点；下一项 P4.7 四工艺集成验收。
+
+## 2026-10-20：单一产品契约收敛与 P4.7 进行中
+
+- 删除 `/api/v2` 只读路由、`ProjectV2` 适配器及其专属测试；当前读写、材料目录和 BOM 只走 `/api/v1` 与唯一 Project。SQLite 自身结构迁移保留，它不构成产品 API 或设计 JSON 版本。
+- `PartDefinition.manufacturing` 保存工艺和冻结的材料目录快照。参数化新件仅在项目默认材料能匹配目录时获取快照；用户可在装配零件属性中选择目录材料，工艺由所选材料记录确定。对有 STEP 几何的导入件赋值会转成制造件；清除设置会还原为采购件。元数据改动沿 expected_version 保存并刷新同版检查，不重建实体。
+- `/api/v1/catalog/materials`、`/api/v1/catalog/processes`、`/api/v1/projects/{id}/bom?version=N` 已接通；CSV BOM 按每个定义的工艺与材料生成。结构化 BOM 使用当前 `schema_version: "1.0"`。
+- 真实 STEP 混合装配回归包含两个独立实体：分别指定 CNC 和 FDM 材料，检查两份快照、BOM、`not_checked` 工艺范围结果，并将提交后的 STEP 重新导入确认仍为两个有效实体。该装配没有 CNC/FDM 原生参数特征，所以不伪称通过对应工艺检查，且不会生成 FDM 定向结果。
+- 定向：`sh scripts/test-backend.sh -q backend/tests/test_materials.py backend/tests/test_step_import.py` → **33 passed / 5.54s**；权限、数据库结构、备份/恢复 → **73 passed / 8.28s**。
+- 全量：`make test` → **219 backend passed / 1 warning / 101.92s；6 solver tests OK / 0.031s；125 frontend passed / 5 files / 309ms**。`make build` → TypeScript/Vite通过，1.27s；JS 917.64kB / gzip 247.05kB。保留 Starlette/httpx 弃用提醒与主包大于500kB提示。第二套只读原型专属的68项测试随该原型移除；当前数据库迁移、权限、备份、真实 CAD 和单一契约仍由回归覆盖。
+- 未修改 `.local-data/`，测试仅用隔离目录；未启动常驻 Web 服务、Podman VM 或后台代理，未调用真实模型，也未做浏览器视觉验收。
+- P4.7 尚未完成：项目级 `spec.process` 仍驱动参数化 CAD 主路径；混装 STEP 中指定了不同工艺但没有对应原生特征的零件不能单独得到 CNC 检查、钣金 DXF 或定向 STL。后续需完成零件级特征/输出绑定和四工艺成功/失败样件集成，再勾选 P4.7。
+
+## 2026-10-20：单一产品契约与 P4.7 STEP 混装 CNC 特征
+
+- 产品开发只维护一套 Project/API/设计 JSON 结构，当前唯一产品契约为 `schema_version: "1.0"` 和 `/api/v1`。早期第二套只读原型已删除；本轮未增加旧格式适配或兼容路径。`current_version` 仍表示项目设计修订号，SQLite 结构迁移只服务于本机数据安全。
+- 对具有真实 STEP 实体且已指定 CNC 材料快照的 `PartDefinition`，现可添加 `pocket` 与 `counterbore`。腔槽/孔以源实体局部包围盒的最小 X/Y 和最高 Z 定位，从 +Z 面执行 OCCT 实际切除，结果随当前混合装配 STEP 修订导出；修改会经过原子版本提交和重算。前端特征表单与 schema 同步支持该目标约束。
+- CNC 零件规则覆盖腔深与刀具刃长、腔内角与刀径、刀径与槽尺寸、沉孔深度关系。导入件源边余量、孔边距、装夹、刀路碰撞、进给/转速、粗糙度和材料切削数据仍为 `not_checked` 或未实现；系统不会把 B-rep 相交成功当成加工可行。
+- 真实 STEP CNC/FDM 混装集成覆盖：材料快照、CNC 腔槽切削后零件体积下降、刀具参数通过/失败、不可核查项 `not_checked`、FDM 同版定向 STL、JSON BOM、整装 STEP 回读两个有效实体，以及 FDM 文件备份/恢复摘要。当前不生成单件 CNC STEP；STEP 导入钣金实体仍没有原生平板/折弯特征和零件 DXF，因此 P4.7 继续未验收。
+- 定向验证：`sh scripts/test-backend.sh -q backend/tests/test_step_import.py backend/tests/test_requirements.py::test_blank_cnc_stock_pocket_and_counterbore_produce_real_step` → **6 passed / 9.43s** (最终通用 STEP 检查保留回归)；`cd frontend && npm test -- --run src/schema.test.ts` → **22 passed**。
+- 全量：`make test` → **219 backend passed / 1 warning / 104.97s；6 solver tests OK / 0.032s；127 frontend passed / 5 files / 353ms**。随后移除混装 STEP 检查的多余早退分支并补跑影响范围定向测试，确保通用几何/材料检查仍在：**6 passed / 9.43s**。`make build` → TypeScript/Vite 通过，1.43s，JS 921.25kB / gzip 247.87kB。
+- 保留现有 Starlette/httpx 弃用提醒和主 JS 包超过 500kB 提示。测试使用隔离项目库；未修改 `.local-data/`，未启动常驻服务/Podman/外部模型，未做浏览器视觉验收。下一条直接动作：继续 P4.7，为有已确认板厚/折弯来源的 STEP 零件建立参数化钣金特征和同版 DXF；不得从任意 B-rep 猜测折弯数据。
+
+## 2026-10-20：P4.7 零件级 CNC STEP 输出
+
+- 每个具有真实实体并指定 CNC 材料快照的制造实例，在当前重算目录生成唯一 `part-cnc-{instance_id}.step`。导出时将该 STEP 重新导入，验证有效实体数、体积与包围盒；版本结果记录定义、实例、大小和 SHA-256。顶面腔槽/沉孔切除后的实体同步进入装配 STEP 与零件 STEP；不重算几何的项目修订会同步重绑文件修订号，原始字节由共享版本文件继续校验。
+- 新增受保护下载路由 `GET /api/v1/projects/{project_id}/parts/{instance_id}/export/cnc-step?version=N`，逐次核对文件类型、大小与 SHA-256。前端零件属性面板按当前制造快照显示下载入口。项目归档索引/读取也验证 CNC STEP 清单；备份恢复不覆盖现有数据目录。
+- 真实 STEP CNC/FDM 混装回归验证：CNC 切除后单件 STEP 重读为有效实体且体积等于同版 CAD 零件体积；未产生 CNC 工艺快照的旧修订下载返回 409；当前 CNC STEP 与 FDM STL 都可下载，混合 BOM、装配 STEP 的两个实体回读及项目备份/恢复后的两种零件文件摘要一致。
+- 定向验证：`sh scripts/test-backend.sh -q backend/tests/test_step_import.py::test_real_mixed_process_step_assembly_keeps_per_part_snapshots_and_unchecked_rules` → **1 passed / 4.68s**；`cd frontend && npm test -- --run src/api.test.ts src/schema.test.ts` → **44 passed**。
+- 全量：`make test` → **219 backend passed / 1 warning / 104.24s；6 solver tests OK / 0.032s；128 frontend passed / 5 files / 331ms**。`make build` → TypeScript/Vite 通过，1.31s，JS 923.25kB / gzip 248.08kB。
+- 保留 Starlette/httpx 弃用提醒和主 JS 包超过 500kB 的 Vite 提示。测试使用隔离项目库；未修改 `.local-data/`，未启动常驻服务、Podman 或外部模型，未做浏览器视觉验收。下一步：仅用用户明确给定的板厚、内半径、K 因子来源，为 STEP 导入钣金件增加零件级原生折弯/展开 DXF，禁止猜测参数。
+
+## 2026-10-20：P4.7 四工艺混装验收
+
+- STEP 钣金制造快照增加 `sheet_metal_bend_data`，冻结用户提供的牌号、板厚、内弯半径、K 因子及来源标题/修订/URL/获取日期，并校验与所选材料一致。STEP 钣金件必须显式添加 `sheet_blank`；该参数化矩形平板在生成装配实体时替换对应来源 B-rep。原始 STEP 文件和层级仍按修订保存，不从导入几何推测板厚或折弯参数。
+- 目标零件支持参数化 90°法兰、切孔/槽；有匹配来源和几何参数时，按 BA=π/2×(Ri+K×t) 生成毫米 DXF。`part_sheet_exports` 记录定义、实例、修订和展开文件摘要；受保护下载接口逐次校验文件大小与 SHA-256。元数据-only 修订会重绑记录和嵌套 `flat_pattern` 修订号，文件原始字节保持不变。
+- STEP 钣金真实 CAD/API 回归先在缺少来源时确认规则 `not_checked` 且下载返回409，再补上匹配来源，确认法兰实体、BA、DXF 毫米单位、CUT/BEND 图层、同版下载与备份恢复；修改内弯半径造成参数不匹配时输出 `invalid_data` 且拒绝下载。CNC 来源刀具不适配的 `fail` 边界由现有混装测试覆盖。
+- 四工艺同一装配回归以注塑外壳为根模型，追加 CNC/FDM/钣金 STEP 实例；经各零件材料快照、CNC 腔槽、钣金平板/法兰与折弯来源更新后，BOM 包含注塑、CNC、FDM、钣金四种工艺。CNC STEP、FDM STL、钣金 DXF 可按最终同一版本下载；总装 STEP 重导入为 5 个有效实体。缺少某工艺原生特征时规则仍为 `not_checked`。
+- 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_materials.py backend/tests/test_step_import.py::test_step_sheet_part_uses_explicit_blank_bend_source_and_versioned_dxf backend/tests/test_requirements.py::test_sheet_metal_dxf_requires_matching_bend_source_and_binds_file_to_version` → **31 passed / 7.58s**；`sh scripts/test-backend.sh -q backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 12.52s**；`cd frontend && npm test -- --run src/materials.test.ts src/schema.test.ts src/api.test.ts` → **96 passed / 3 files / 321ms**。
+- 最终完整验证：`make test` → **222 backend passed / 1 warning / 115.92s；6 solver tests OK / 0.032s；130 frontend passed / 5 files / 379ms**。`make build` → TypeScript/Vite 通过，1.42s，JS 931.80kB / gzip 249.85kB。保留 Starlette/httpx 弃用提醒与 >500kB bundle 提示。
+- 测试经 `scripts/test-backend.sh` 使用隔离项目库；未修改 `.local-data/`，未启动常驻服务、Podman 或外部模型，未做浏览器视觉验收。未验证折弯来源真实性、材料回弹/成形极限、CNC 装夹/刀路或 FDM 切片器行为。下一项 P5.1；P3.4 继续等待管理员配置真实模型端点。
+
+## 2026-10-20：P5.1 命名基准与关节定义
+
+- 当前 Project 增加严格 `Joint` 与 `JointLimits`/`JointDrive`：固定、转动、移动关节通过父/子 `PartInstance` 和所属 `PartDefinition` 的命名 datum ID 锚定。固定关节要求两端 frame；转动/移动使用 axis 或 frame。无效的实体/基准引用、同实例自连接、reference 包络、重复关节 ID、固定关节驱动、与运动类型不符的驱动，以及越界位置设定会被拒绝。
+- 转动限位以度表示，移动限位以毫米表示。转动 drive 支持位置/速度/力矩（deg、deg/s、N·m），移动 drive 支持位置/速度/力（mm、mm/s、N）；当前为常量设定，未定义时间曲线。`list_assembly` 返回关节引用、开链/闭环组件、孤立实例和失效关节；闭环只按图边/节点关系分类，不表示运动约束已收敛。
+- 新增 `create/update/delete_datum` 与 `create/update/delete_joint`，并纳入 `apply_design_changes`。仅关节/基准的提交不重算 B-rep；几何、检查与制造文件修订号同步重绑。删除仍被引用的基准或实例时，关联 joint 保留原 ID 并标成 `invalid`；重新绑定有效实体基准后才能恢复有效。删除关节和基准要求用户确认；Agent 写入需先读当前装配。
+- 前端零件属性面板支持创建/编辑/删除局部基准，选择两实体实例与锚点来创建/编辑/删除关节，录入限位和常量驱动，并按需读取开链/闭环分类。没有把拓扑提示显示成运动仿真结果。
+- 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_assembly.py` → **7 passed / 16.66s**；`cd frontend && npm test -- --run src/schema.test.ts` → **23 passed**。
+- 全量验证：`make test` → **224 backend passed / 1 warning / 121.85s；6 solver tests OK / 0.032s；131 frontend passed / 5 files / 333ms**。`make build` → TypeScript/Vite 通过，1.32s，JS 944.42kB / gzip 253.25kB。保留 Starlette/httpx 弃用提醒与 >500kB bundle 提示。
+- 测试使用隔离项目库；未修改 `.local-data/`，未启动常驻 Web 服务、Podman VM 或外部模型。本轮未做浏览器视觉验收。P5.1 不做运动学闭环求解、时间驱动或 Chrono 响应；下一项 P5.2。
+
+## 2026-10-20：P5.2 PyChrono 动力学任务
+
+- 当前 Project 每个真实 CAD 零件输出关于质心的几何惯量张量和质心。按该零件冻结材料快照密度换算质量 kg、质心 m、惯量 kg·m²；缺密度、CAD质量属性、正体积或同版几何时拒绝分析。参考包络不作为刚体，采购实体因没有可确认材料快照而拒绝整项分析，避免忽略装配内真实零件。
+- 新增 `POST/GET /api/v1/projects/{id}/analyses/dynamics`、`GET .../{run_id}` 和 `POST .../{run_id}/cancel`。SQLite结构升至4并新增持久 `analysis_runs`；请求/输入摘要、来源设计修订、每个实体材料修订、结果、错误、终态与stale标记均可查询。分析不改写Project版本；同项目同时只允许一个活动分析，全服务只启动一个Chrono进程。服务重启会把运行中记录置为失败并要求重跑。
+- 新增独立 PyChrono 10.0.0 JSON worker 与 Podman 本机执行器：只读锁定求解器卷、无网络、限制2 CPU/1.5 GiB、120秒容器超时；服务层155秒后终止进程组。输入最多128个刚体/关节、64个线性或转动弹簧/阻尼器，最多2000步和预计45 MB结果；Worker仍校验具体结果大小、版本、采样时刻和实体/关节/弹簧集合。Mac arm64 通过本机 Linux amd64 Podman/Rosetta 环境实跑；Linux 要设置 `STRUCTURE_CHRONO_PYTHON` 指向锁定的 Python 3.12 Chrono 环境，目标部署的CPU/内存隔离留待 P8。
+- 输入支持重力、选择固定实例、当前 fixed/revolute/prismatic 常量关节驱动、转动限位、线性/转动弹簧和阻尼。双方关节锚点须重合且轴向一致；线性弹簧初始锚点不得重合；转动弹簧轴须一致。不符合条件或 Chrono 非有限发散会以失败/超时记录保存，不返回伪造成功。初始时刻位置/速度等状态被输出；尚未求解的初始关节与弹簧反力返回 `null`，之后各步输出已求解值。身体位置是项目坐标中的质心；四元数描述相对初始CAD对齐刚体坐标的运动。`GetReaction2` 输出的是子侧关节坐标系中的反力，见 [Chrono ChLinkBase](https://api.projectchrono.org/10.0.0/classchrono_1_1_ch_link_base.html)。
+- 真实自由落体 API/CAD 验证：默认外壳项目两个实体均送入 Chrono，`duration=0.1s`、`dt=0.001s` 共101个采样点；解析速度 `-0.980665 m/s`、加速度 `-9.80665 m/s²`，实测与解析值匹配。位移实测 `-0.0495235825m`、解析值 `-0.04903325m`，差约1.0%，时间步收敛还需 P5.4 完整验收。证据 `.artifacts/solvers/linux/chrono-p52-gravity-api-20261020.json`。
+- 真实机构 API/CAD 验证：同版两个制造实体，shell 固定，lid 通过真实转动关节接受 `0.001 N·m` 常量力矩并连接有非零初始长度的线性弹簧/阻尼器；`duration=0.1s`、`dt=0.0001s` 输出1001个时刻。完成记录绑定设计v7及两份 `2026-10-19.1` 材料修订；末时刻关节力矩为 `0.001 N·m`，弹簧力约 `-0.292987N`。证据 `.artifacts/solvers/linux/chrono-p52-api-final-20261020.json`。此前实测发现两个线性弹簧锚点重合会造成发散，现入口和worker都明确拒绝此输入；该修复有直接求解器回归。
+- 定向验证：`sh scripts/test-backend.sh -q backend/tests/test_store_migrations.py backend/tests/test_backup.py backend/tests/test_dynamics.py` → **75 passed / 1 warning**；`python -m unittest discover -s scripts/solvers -p 'test_baselines.py' -v` → **8 checks passed**；`cd frontend && npm test -- --run src/schema.test.ts src/store.test.ts` → **33 passed**；`make build` → TypeScript/Vite通过，1.29s，JS 956.33kB / gzip 256.43kB。
+- 最终全量验证：`make test` → **232 backend passed / 1 Starlette/httpx warning / 124.19s；8 solver checks / 0.030s；133 frontend passed / 5 files / 315ms**。`make build` → TypeScript/Vite通过，1.29s，JS 956.33kB / gzip 256.43kB；保留现有 >500kB 警告。
+- 局限：真实数值案例只有自由落体和一个简单两实体驱动/弹簧样件；没有验证闭环机构/过约束/奇异位置、不同步长收敛、连续碰撞、接触/摩擦或目标 Linux 服务器性能。取消/超时终态使用隔离测试worker验证；没有等待真实求解耗满120秒。P5.3 接续轨迹干涉，P5.4 接续解析机构/收敛验收。测试使用隔离数据库及 `.artifacts` 样例；没有修改 `.local-data/`。Podman VM 已停止，无后台求解任务。
+- P5.2 完整验证后又将零件面板的结果区补齐角度、角速度和角加速度显示。回归：`cd frontend && npm test && npm run build` → **133 passed / 5 files / 360ms；TypeScript/Vite 通过 / 1.30s，JS 956.63kB / gzip 256.53kB**。后端与求解器源码未因此修改。
+
+## 2026-10-20：P5.3 轨迹与 B-rep 干涉
+
+- `DesignService` 在 Chrono 完成后读取其 `design_version` 对应的历史 Project，按既有文件摘要校验/链接 STEP 源，再通过同一个隔离 CAD worker 重建精确 B-rep。运动实体以 Chrono 质心作为旋转中心，使用当前/初始四元数差更新形状；运行分析不改变 Project/文件版本。输入 SHA-256 包含求解器和轨迹采样参数。
+- 每个采样时刻先用精确 B-rep 包围盒间距排除不可能接近的零件对，再由 OCCT 计算精确距离；接触时用布尔相交体积区分接触与正体积穿透。相邻求解样本之间按质心线性插值、姿态 SLERP，并用八个 B-box 角点到质心的最大半径计算保守表面位移上界。默认近距阈值/最大表面位移均为1 mm。
+- 预算明确为每个求解区间最多16段、最多20,000个检查时刻及1,000,000次零件对采样比较。任一上限造成覆盖不全且没有采样碰撞时返回 `inconclusive`；已观察到碰撞仍返回 `collision`。记录首次采样碰撞时刻、最大/初始重叠体积、最近采样距离与时刻、检查数、位移上界和诊断。离散采样“完整”不证明两个采样之间连续无碰撞；参考包络不参与 Chrono，因此不在本轨迹报告内。
+- 新增真实 OCCT 回归：1 mm 方块从静止方块前方穿过至其后方，两个求解端点都没有重叠，但细化样本在 `t=0.375 s` 检出碰撞，最大重叠1 mm³；另验初始穿透0.2 mm³、偏心复合形状的全角点旋转位移上界，以及零件对预算耗尽转为 `inconclusive`。
+- 定向命令：`sh scripts/test-backend.sh -q backend/tests/test_cad.py::test_trajectory_refines_between_solver_samples_and_reports_initial_penetration backend/tests/test_cad.py::test_trajectory_uses_all_bbox_corners_and_marks_capped_sampling_inconclusive backend/tests/test_dynamics.py::test_version_bound_analysis_api_persists_real_cad_inputs_and_results` → **3 passed / 5.39s**。
+- 真实端到端 API 使用临时 SQLite 项目和真实 PyChrono 10.0.0 + OCCT worker（未替换求解器）：`duration=0.01s`、`dt=0.01s`，分析终态 `completed`，轨迹终态 `near`，来源版本1，两个求解采样时刻均完成检查，零件对1，比较数2，离散覆盖完整，最大相邻表面位移上界0.980665 mm。Podman runner 运行后自动停止 VM；结束时 `podman machine list` 显示 `Running=false`，无 solver/Vite/FastAPI 残留。
+- 完整验证：`make test` → **234 backend passed / 1 warning / 124.83s；8 solver checks / 0.031s；133 frontend passed / 5 files / 334ms**。`npm run build` → TypeScript/Vite 通过 / 1.33s，JS 961.18kB / gzip 257.73kB。保留原 Starlette/httpx 弃用提醒和 >500kB bundle 提示。
+- 使用新建临时项目库；未修改 `.local-data/`，没有把项目/模型凭据写入测试 fixture 或验证日志。本项没有做浏览器视觉验收。未验证连续无碰撞、Chrono 采样点间真实非线性路径、128实体下耗时或 Linux 目标服务器隔离；这些仍是明确限制。下一项 P5.4 数值验收。
+
+## 2026-10-20：P5.4 Chrono 机构数值验收
+
+- 求解器对含关节的任务固定使用 PyChrono `ChSolverMINRES`，最多500次迭代、容差1e-10。真实运行显示默认设置在闭环样件上会留下可见枢轴残差；改用 MINRES 后四连杆与滑块曲柄各关节在全部求解输出时刻均满足位置残差≤0.1 mm、轴/固定方向偏差≤0.5°。偏差越界或转动速度电机终点响应误差大于 `max(1e-4 rad/s, 2%)` 时，worker 返回错误，由持久分析记录保存为 `failed`。Chrono 电机的正方向是 frame1(parent) 相对 frame2(child)，所以对 child 观察的角速度符号相反；这是当前唯一契约中的明确约定。
+- 新增 `chrono_mechanism_baseline.py`，直接调用生产 `chrono_worker.validate_input/run`，而不是另一套仿真实现。真实环境为固定 PyChrono 10.0.0 build / Python3.12.15，容器隔离、无显示/网络/GPU，runner 结束时关闭 Podman VM。证据 JSON：`.artifacts/solvers/linux/p54-mechanism-20261020-rerun.json`。
+- 欠约束自由刚体（1实体、0关节）恒力/恒力矩案例通过：粗/细步长下加速度、速度、角加速度和角速度误差约为浮点精度；位移误差分别0.1%和0.05%，步长减半变化0.049975%。
+- 四连杆使用4个转动关节、一个速度驱动；曲柄滑块使用3个转动关节、1个移动关节和一个转动驱动。dt=2 ms/1 ms 的闭环终点位置与解析解对照：四连杆最大误差 `1.481357e-7 m`、滑块曲柄 `4.359533e-8 m`；各自步长减半相对位置变化 `1.263999e-5` 和 `4.958126e-6`，均低于2%门槛。
+- 过约束样件在同一刚体上施加固定约束和转动速度驱动，真实 worker 在0.002 s发现 `0.000298694 m` 枢轴残差并失败。伸直位形的四连杆在驱动穿越 toggle 时于0.011 s发现 `0.000126073 m` 枢轴残差并失败；没有把有限但约束不满足的轨迹记为成功。
+- 定向自检：`.venv/bin/python -m unittest discover -s scripts/solvers -p 'test_baselines.py' -v` → **11 checks passed / 0.031s**；覆盖 payload 边界、速度驱动符号/丢步拒绝、运行时关节残差与奇异几何构造。真实算例通过上述隔离 runner 实跑。
+- 最终全量验证：`make test` → **234 backend passed / 1 warning / 125.05s；11 solver checks / 0.031s；133 frontend passed / 5 files / 349ms**。保留 Starlette/httpx 弃用提醒。P5.4 没改前端，未重跑生产构建。
+- 范围：仅验收一个欠约束自由体、一个平面四连杆常规姿态、一个曲柄滑块、一个冲突约束组合及一个伸直 toggle；没有通用自由度/雅可比秩分析、空间机构奇异性分类、关节位置/力/力矩/移动速度驱动的结果门槛、接触或真实 Linux 服务器验收。约束残差仅在离散求解时刻检查。未修改 `.local-data/`，没有把项目/模型凭据写入 fixture 或报告。下一项 P6.1。
+
+## 2026-10-21：P6.1 材料、边界与 C3D10 网格
+
+- 当前 Project 的内部 `StaticAnalysisRequest` 要求当前版本、制造零件、有效精确 CAD、来源杨氏模量/泊松比和材料来源；非 bulk 材料需用户确认各向同性假设。边界只接受固定、三分量位移、压力、分布力和力矩；请求至少含一个支承与一个载荷，每个命名区域都要使用，支承和载荷不能共用 region。无设计允许应力或无独立允许值来源时不产生安全系数。
+- CAD worker 可按实例导出 `static-part.step`；结果绑定 `design_version`、`instance_id`、固定文件名、大小和 SHA256。真实 CadQuery/OCP 回归确认回读实体数/体积与选定零件一致，摘要与字节一致。
+- 静力区域按项目全局 mm 坐标里的 `{region_id,name,origin_mm,normal}` 平面定义；法向必须为单位向量。真实 STEP 导入时，CadQuery 导出的平面也可能被 Gmsh 标记为 B-spline 面，因此 worker 用 3×3 UV 采样的零曲率与面法向识别；不匹配或同一面被多个区域重复选择会失败。该几何判定使用 Gmsh 4.15 的 `getCurvature` 接口，见 [Gmsh 官方 API 文档](https://www.gmsh.info/doc/texinfo/gmsh.html)。
+- 厚度细化以全局轴和用户指定厚度为条件，将目标网格尺寸压到 `thickness/(2×layers)`；worker 要求所选实体的投影跨度至少达到该厚度，并验证所有 C3D10 四角节点边在该轴的最大投影跨度不超过 `thickness/layers`。此前单纯统计整个 3D 网格的不同节点投影层会把面内节点误计为厚度层，已删除此判据。单个合成拉杆实测跨度10 mm，轴向最大单元边投影3.1073 mm，低于3层门槛3.3333 mm。
+- Gmsh worker 固定 4.15.2、复核 STEP SHA256、材料输入和区域边界，生成二阶四面体 C3D10；检查所有元素的 scaled Jacobian 为有限正数，并限制估算≤500,000 C3D10、实际≤500,000 C3D10、节点≤1,000,000。估算按每个实体的 AABB 分格，稀疏实体可能被保守拒绝；只对合成拉杆验收了预算与网格结果。
+- 真实 CAD→Gmsh 输入生成自临时工程模型与 `stock` 特征：100×10×10 mm 矩形杆、45钢目录快照、固定 x=0 端、x=100 端100 N轴向力。输入、来源 STEP、C3D10 网格和报告保存在 `.artifacts/solvers/linux/p61-mesh-20261021/`。真实结果：Gmsh 4.15.2、11,077个 C3D10、18,382个节点、估算71,736个单元、最小 scaled Jacobian `0.9999999999995433`；两个端面各映射一个 B-rep 面，面积各 `1.0e-4 m²`。真实 worker 的 `static_solver` 为 `not_run`，`static_baseline_passed` 为 false。
+- 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_static_analysis.py backend/tests/test_cad.py::test_static_mesh_source_is_the_selected_current_exact_manufactured_part` → **8 passed / 3.94s**。覆盖完整/不完整支承载荷、SI转换、不同边界类型、版本/材料/各向同性检查、源修订与厚度校验、数值布尔值拒绝、估算预算及真实 CadQuery STEP来源。
+- 最终完整回归：`make test` → **242 backend passed / 1 warning / 125.46s；11 solver checks / 0.032s；133 frontend passed / 5 files / 315ms**。Starlette/httpx 弃用提醒仍在；本轮没有前端改动，未跑生产构建。
+- 真实锁定环境复跑命令：
+
+```sh
+python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u DISPLAY CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 LD_LIBRARY_PATH=/solver/calculix/lib:/solver/gmsh-native/lib /solver/gmsh/bin/python /scripts/static_mesh_worker.py --input /evidence/p61-mesh-20261021/input.json --output /evidence/p61-mesh-20261021/mesh-verified'
+```
+
+- 首次真实运行暴露了平面 B-spline 匹配和厚度投影统计两个误判，最终修正后重新生成 `mesh-verified/mesh-report.json`；锁定 Gmsh 环境还需 `LD_LIBRARY_PATH=/solver/calculix/lib:/solver/gmsh-native/lib`。Podman VM 在 runner 结束后已停止。
+- 范围：还没有 CalculiX 分析、静力 API/数据库任务、位移/应力/反力结果、奇异应力诊断、三级网格收敛或动力载荷衔接。命名 region 当前仅支持全局平面，厚度层数/预算仅验收一个长方体样件；不把网格生成报告当作静力计算成功。没有修改 `.local-data/`。
+
+## 2026-10-21：P6.2 CalculiX 静力任务与结果可视化
+
+- 静力记录并入当前唯一 `analysis_runs` 表，以 `analysis_type=static` 区分现有动力记录；SQLite 结构从4增至5，v4→v5 定向迁移验证通过，保留既有行和材料/项目数据。它是本机运行库结构升级，不新增产品 JSON/API 版本或旧格式兼容路径。空白 CNC 根 `stock` 和钣金根 `sheet_blank` 此前未生成制造 `PartDefinition/PartInstance`，导致零件没有材料入口；`_sync_part_instances` 已将二者按其他根制造件同步，真实项目回归验证实例和来源。
+- 新增静力提交/摘要/详情/取消 API：`POST/GET /api/v1/projects/{id}/analyses/static`、`GET .../{run_id}`、`POST .../{run_id}/cancel`；完成后允许成员经受保护 `GET .../{run_id}/field` 下载场文件。owner/editor 提交和取消，项目成员只读。静力/Chrono 共用一个活动任务索引和同一个求解槽，项目最多一个 running 分析。记录冻结来源设计修订、所选实例的材料修订与输入 SHA-256；设计变化保留历史结果并标记 stale。worker 失败、CalculiX 奇异/超时、取消和服务中断都写终态诊断；临时 mesh/deck/solver output 随任务清理，只保留受保护场文件。
+- 当前请求一次选择一个制造实例及命名全局平面区域，要求来源杨氏模量/泊松比；非 bulk 材料要求确认各向同性。支承支持 fixed 和逐分量位移，null 表示自由；载荷支持全局分布力、压力与力矩。压力正值按 `-p·normal` 朝向表面内侧。C3D10 的均布力/压力按二阶面形函数一致分布到面中节点；力矩使用面节点六自由度最小二乘分布，核对请求合力/力矩，区域不具备完整力矩自由度时拒绝。Gmsh 重新验证同版 STEP SHA-256、region 几何匹配、C3D10 Jacobian、厚度投影与 500,000 单元/1,000,000 节点上限。
+- CalculiX 2.23 worker 必须确认固定版本、Job finished、静力 STA 增量和当前版本输出；检查每个节点位移/反力、每个元素4个积分点的有限应力、singular/zero-pivot 错误及支承反力合力/合力矩≤1%误差。结果保留积分点 von Mises 峰值和节点平均云图值、最大位移、支承区域反力、网格与材料来源。峰值离任何 region ≤1.5 个目标单元尺寸会发出需细化提示；这不是完整奇异识别。只有有独立来源的材料允许应力才计算安全系数。
+- `field.bin` 使用 SDF1：表面坐标（m）、位移（m）、节点平均 von Mises 应力（Pa）与二阶面三角细分索引；大小最多50 MiB，下载逐次检查文件大小与 SHA-256。前端当前提供固定/分量位移、分布力/压力/力矩输入，显示求解状态、峰值应力、最大位移、反力和平衡、诊断与蓝低红高表面云图；stale 结果仍可查看摘要，但禁止覆盖另一个设计修订的实体。
+- 真实直接 runner 命令：`python3 scripts/solvers/run_static_container.py --workdir .artifacts/solvers/linux/p62-static-final-20261021`。证据 `.artifacts/solvers/linux/p62-static-final-20261021/output/result.json`、同目录 `static_analysis.inp/.dat/.frd/.sta`、`static.msh` 和 `field.bin`。合成 100×10×10 mm、45钢、固定 x=0、x=100 分布100 N拉杆真实生成11,077个 C3D10/18,382节点；CalculiX 2.23 单步完成。最大积分点应力1.381701 MPa，位移 `4.84022e-7 m`；支承力/力矩相对平衡误差 `6.8849e-10` / `2.4523e-9`。材料没有来源允许应力，安全系数为 null。近固定面1.11 mm处出现峰值，当前网格不能区分边缘集中与数学奇异。
+- 真实 HTTP 全链路使用临时 SQLite 项目，CadQuery→Gmsh→CalculiX 未替换 solver；终态 `completed`、设计v4、11,077个 C3D10，API报告 `.artifacts/solvers/linux/p62-static-api-final-20261021/api-report.json`。验证 field 下载大小371,556字节且 SHA-256 `206311ccad0293c667d0e203d8077980caa5b604d46e76aa4288c27ed63dc799`；实际API结果经 `StaticAnalysisResult` 校验。Podman runner 结束后 `podman machine inspect --format '{{.State}}'` 返回 `stopped`。
+- 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_static_analysis.py backend/tests/test_store_migrations.py::test_version_four_database_adds_analysis_kind_without_changing_existing_rows backend/tests/test_requirements.py backend/tests/test_step_import.py backend/tests/test_dynamics.py` → **36 passed / 38.95s / 1 Starlette 弃用提醒**。`.venv/bin/python -m unittest discover -s scripts/solvers -p 'test_baselines.py' -v` → **16 passed**；`cd frontend && npm test` → **135 passed / 5 files / 436ms**；`cd frontend && npm run build` → TypeScript/Vite通过 / 1.21s。
+- 完整回归：`make test` → **244 backend passed / 1 warning / 125.54s；16 solver checks / 0.035s；135 frontend passed / 5 files / 436ms**。生产构建如上通过，保留 Starlette/httpx 弃用提醒及主 JS 包超过500kB提示。没有启动常驻服务或后台分析；测试数据库均隔离，未修改 `.local-data/`、未写项目/模型凭据。
+- 范围：真实数值只验单个矩形拉杆、固定端及轴向分布力，不能据此证明复杂装配/载荷下工程精度；没有三级网格收敛或解析悬臂对照。边界 region 仍按全局平面识别，工作台只用轴对齐包围盒外侧面，未提供任意面/局部 datum 选择。支承附近峰值提示需细化，不是奇异性分类；无来源允许应力不输出安全系数。动力反力、旋转惯性和连接区域映射待 P6.3，P6.4负责收敛及动力对照。
+
+
+## 2026-10-21：P6.3 动力快照到静力载荷衔接
+
+- 静力请求可带一个 Chrono `run_id`、精确输出时刻和来源绑定。服务从当前项目历史修订重建 Chrono 输入并核对 completed 状态、设计修订、输入 SHA、目标件材料修订及样本时间；缺少边界绑定时在创建静力 run 前拒绝。每次固定一个时刻，多个关键时刻分别保存为静力 run。服务将来源 SHA、时刻、目标实例、惯性力/力矩、连接载荷/作用点和省略的接地关节 ID 冻结在该静力结果中。
+- 连接反力按 Chrono 子侧 frame 转到世界坐标，再变换到目标零件初始参考坐标；父侧取反。驱动器与弹簧按轴向正负和作用点转换；接地 joint reaction 绑定为支承并从外载荷删除，避免重复施加。惯性 wrench 为 `m(g-a)` 与 `-(Iα + ω×(Iω))`。真实面网格上的分布力矩与合力由 CalculiX worker 检查；旋转惯性目前按体积权重分布并校正整体合矩，不代表逐单元旋转体力场。
+- 真实多时刻 API→CAD→PyChrono→Gmsh→CalculiX 使用隔离库 `.artifacts/solvers/linux/p63-dynamic-static-e2e-final-20261021/app-data/`。同一个 completed Chrono 记录 `82d58a97-d1b4-4c5c-b704-48de2a34aded`（设计修订8，输出 `0.01s/0.02s`）各自提交并保存独立静力 run：`1f38d6a3-e6b4-47a8-ba63-048e807abf3d` 和 `96ced0b9-832a-4ab0-ba9d-96d49c199212`。两次各生成452个 C3D10；力平衡误差均为 `0.0088814`，力矩误差为 `0.0008893`。完整报告 `multi-snapshot-report.json`。
+- 真实非接地传载样件为三根100×10×10 mm CNC 45钢杆：首杆接地，首/次杆 fixed，次/末杆以转轴相连；Chrono 加入 `0.001 N·m` 转矩驱动及 `10 N/m` 线弹簧/阻尼，在 `0.02s` 取样。静力目标为中间杆，固定 joint 反力映射到支承并省略；非接地铰链反力、驱动矩与弹簧力映射到另一命名面。生产 solver 真实完成452个 C3D10；铰链 child reaction 的 `z=+0.7649187 N` 转到 parent 后为 `z=-0.7649187 N`，驱动矩 `0.001 N·m` 与弹簧力 `3.6720e-7 N` 均出现在保存的连接载荷中。支承合力/力矩误差分别 `0.00580525`/`0.000889300`，均低于1%。报告 `connected-transfer-report.json`。首次用 `dt=0.01s` 的试跑出现非有限 Chrono 状态；将步长改为 `0.0001s` 后真实任务完成，失败记录只在隔离测试库。
+- 保留的重力接地细网格样件 `.artifacts/solvers/linux/p63-dynamic-static-e2e-final-20261021/refined-api-report.json` 有3,604个 C3D10，力/力矩误差 `0.00685014`/`0.000685851`。转换单元测试还覆盖旋转坐标、父子反力符号、线/转动弹簧方向以及 `Iα + ω×Iω`。该角惯性/陀螺项目前由合成状态回归验证，尚未以真实旋转体静力算例独立核对。
+- 定向验证：`sh scripts/test-backend.sh -q backend/tests/test_static_analysis.py` → **10 passed / 0.47s / 1 Starlette 弃用提醒**；`.venv/bin/python -m unittest discover -s scripts/solvers -p 'test_baselines.py' -v` → **18 passed / 0.035s**。全量：`make test` → **246 backend passed / 1 warning / 124.63s；18 solver checks / 0.035s；135 frontend passed / 5 files / 0.408s**。生产构建：`cd frontend && npm run build` → TypeScript/Vite通过 / 1.33s，主包 986.01 kB / gzip 263.75 kB，保留现有 >500 kB 警告。
+- 结束时 Podman VM 为 stopped；测试项目和数据库均在 `.artifacts/`，未修改 `.local-data/`。P6.3 验收了真实连接、驱动、弹簧传载及多时刻保存；不代表其他机构/姿态均正确。旋转惯性体积加权近似、真实角惯性覆盖有限。P6.4 接续悬臂解析位移与非奇异应力、三档网格收敛以及动力快照和等合力/等合矩静载对照。
+
+
+## 2026-10-21：P6.4 静力解析与网格收敛验收
+
+- 所有样件均通过当前 `/api/v1`、真实 CadQuery/C3D10 Gmsh 4.15.2 与 CalculiX 2.23 worker，在隔离项目库上运行；没有替换 CAD、网格或求解器。重复使用 P6.3 测试工程的当前 `bar` 零件（100×10×10 mm、45钢、设计修订10），没有改动 `.local-data/`。
+- 100N轴向拉杆、2.5mm目标网格生成3,604个 C3D10/6,651节点。场文件自由端截面拟合伸长 `4.83845070e-7m`，解析值 `4.85436893e-7m`，相对误差 **0.328%**。取远离固定/加载边界的 x=150mm 截面侧边积分点，von Mises均值1,000,000Pa，与 `F/A=1MPa` 相同；力/力矩平衡误差 `8.61e-9`/`3.03e-8`。全局积分点最大von Mises为1.219MPa，发生于局部端部区域，不拿它替代名义轴向应力；由于材料无来源允许应力，安全系数为null。报告 `.artifacts/solvers/linux/p64-static-convergence-20261021/tension-baseline-report.json`。
+- 1N悬臂三档网格目标尺寸为5.0/3.5355339/2.5mm，对应452/1,592/3,604个 C3D10。由自由端表面位移对截面坐标拟合中性轴位移，Euler–Bernoulli值 `1.94174757e-6m`；三档实测 `1.93854966e-6`/`1.93986828e-6`/`1.94130016e-6m`，解析误差0.165%/0.0968%/0.0230%，末两档变化 **0.0738%**。固定 x=160mm 截面的表面节点平均应力末两档变化 **3.81%**。报告 `.artifacts/solvers/linux/p64-static-convergence-20261021/cantilever-convergence-report.json`。
+- 为核对应力而非只看云图节点平均，再用生产 worker 保留每档的 `.dat/.inp` 积分点结果；选取实际单元质心靠近 x=160mm 中性高度侧面的非奇异截面，并用该质心坐标计算梁解析应力。三档积分点均值相对局部解析值误差2.355%/0.154%/0.147%；中/细网格末两档归一化应力比变化 **0.302%**。其中粗网格最近单元中心距目标截面2.79mm，细网格距0.75mm；截面积分点详细记录 `.artifacts/solvers/linux/p64-static-convergence-20261021/cantilever-integration-stress-report.json`，真实 deck/`.dat`/网格保留在同目录 `cantilever-integration-<尺寸>mm/`。表面场节点平均值仅用于可视化；此处解析核对使用 CalculiX 积分点数据。
+- 动力→静力直接对照使用 P6.3 三体 Chrono 快照 `76b971ab-ad47-4b0b-b61b-98e0bfddf460` 的 t≈0.02s 结果。将同一目标件的体惯性力与连接力/力矩合成为同一个总力/总力矩，分别作为底面分布力和自由端纯力偶，再真实求解静力。动态快照静力 run `60cc682f-5876-4084-97ba-e74ae1eaae23` 与等效手工载荷 run `d43ad05a-4f9f-4a0e-b614-7773fef887f2` 的支承反力相对差为 **0.0656%（力）/0.0100%（力矩）**；各自内部平衡误差均低于1%，安全系数均null。第一次把力偶加载在贯穿夹持边的长侧面，反力平衡误差2.738%而失败；改用自由端力偶、底面合力后通过，失败记录只留在隔离数据库。报告 `.artifacts/solvers/linux/p64-static-convergence-20261021/equivalent-wrench-report.json`。
+- 全套代码验证采用 P6.3 完成后的 `make test` → **246 backend passed / 1 warning / 124.63s；18 solver checks / 0.035s；135 frontend passed / 5 files / 0.408s**；`cd frontend && npm run build` → TypeScript/Vite通过 / 1.33s，保留主包 >500kB 警告。P6.4 只增加了隔离 `.artifacts/` 求解报告与本验证记录，没有修改产品源码。
+- P6.4 通过计划的拉杆伸长/应力、悬臂位移、三级网格末两级变化、整体力/力矩平衡和动力快照等效静载门槛。数值证据仅涵盖该拉杆、悬臂与一个动态快照；固定边局部最大应力、其他几何/载荷、薄壁收敛与工程强度判定仍需各自验证。Podman VM 结束时为 stopped，无后台任务。
+
+## 2026-10-21：P7.1 完整候选快照与同版应用
+
+- 候选 run 现在保留来源 `project_id/design_version/source_project_sha256`、搜索输入 SHA-256、种子/数量、变量上下界、确定性硬约束、各指标定义/权重。输入摘要覆盖来源项目/修订和全部搜索配置。每个候选保存其完整 Project 设计字段（CAD派生几何单独作为 preview）、shell 完整参数、候选快照SHA、CAD preview、同版规则、可行/失败原因、目标值/评分；不可行项不评分。参数范围仍只涉及参数化 shell，指标是估算而非强度/制造报价。
+- 新增受控 `apply_candidate {run_id,candidate_id}`。用户面板和 Agent 写工具均沿当前唯一工具 API；服务验证项目来源摘要、候选快照摘要、候选 run/设计修订、可行性和目标特征。Agent 还受用户写授权与参数锁保护。成功后把候选 shell 参数变化转换为一项 `apply_design_changes`，走相同 CAD/规则重算、expected_version CAS 与幂等保存；Project history 绑定候选 run/id/SHA。重复提交返回原修订回执，过期 run、被篡改/来源不匹配或不可行候选拒绝。前端 apply 控件直接调用该入口，不自行发送参数 patch。
+- 真实集成回归 `sh scripts/test-backend.sh -q backend/tests/test_workflow.py` → **1 passed / 22.94s / 1 Starlette/httpx 弃用提醒**。该流程在隔离目录创建真实 CadQuery 外壳、执行12个真实候选；选取可行且改变 shell 参数的候选，提交后新设计修订、规则和 CAD 一致，下载STEP重导入有效且体积匹配；相同候选请求重放不重复创建修订，旧候选 run 返回409 `stale_candidates`。候选种子可复现回归与端到端：`sh scripts/test-backend.sh -q backend/tests/test_domain_service.py::test_optimization_is_seeded_reproducible_and_never_scores_infeasible backend/tests/test_workflow.py` → **2 passed / 24.16s**。
+- 完整验证（最后一层摘要校验后）：`make test` → **246 backend passed / 1 warning / 133.59s；18 solver checks / 0.035s；135 frontend passed / 5 files / 0.437s**。生产构建 `cd frontend && npm run build` → TypeScript/Vite通过 / 1.35s；主包986.33kB/gzip263.81kB，保留既有 >500kB bundle 警告和 Starlette/httpx 测试客户端弃用提醒。
+- P7.1 验收了完整设计候选的来源/摘要/约束/目标记录及同版真实CAD应用。当前随机搜索只调 shell 参数；布局、孔柱、筋条联合搜索和仿真作为目标/硬约束仍由 P7.2 继续。测试仅使用隔离项目/数据库和 `.artifacts/`，未写 `.local-data/`，无运行中服务/任务/Podman VM。
+
+
+## 2026-10-21：P7.2 多特征参数搜索第一段（进行中）
+
+- 在 P7.1 来源修订/输入 SHA 的有种子 run 上，把变量扩展为特征 ID 路径：shell 长/宽/高/壁厚/底厚/圆角；component XY；boss XY/高度/外径/孔径；已有 rib XY/长/宽/厚；已有 opening X/Z/宽/高。只将当前值位于确定范围内且上下界非退化的变量加入采样；组件尺寸、螺钉杆/头/长度、Snap-fit、locator 和 joint 暂不自动改。输入摘要包含全部路径/范围，候选保留全路径值与完整设计字段摘要。
+- 每个候选经真实 CadQuery 重建及当前错误级几何/装配/工艺硬规则；失败候选保留错误、不评分。应用服务验证逐路径候选值与冻结快照一致，并拒绝任何未列入搜索输入的参数变化；之后把多个 feature patch 合并为一个 `apply_design_changes`，一次 CAD/检查重算和一次版本 CAS。Candidate 面板显示实际变化的 `feature.parameter: current → candidate`，查看 CAD preview 后再应用。候选没有跑 Chrono/CalculiX；在用户没有定义并等待同版 solver 约束时不启动仿真，也不宣称动态/强度可行。
+- 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_domain_service.py::test_optimization_is_seeded_reproducible_and_never_scores_infeasible backend/tests/test_domain_service.py::test_optimization_with_smaller_maximum_keeps_ordered_bounds_and_filters_failures backend/tests/test_workflow.py` → **3 passed / 23.04s / 1 Starlette 弃用提醒**。集成测试要求一个可行候选同时修改 shell 与非 shell 特征，并回读完整设计版本 STEP。前端 `cd frontend && npm test` → **135 passed / 5 files / 0.644s**；`npm run build` → TypeScript/Vite通过 / 1.30s，主包986.82kB/gzip263.99kB。
+- 完整回归：`make test` → **246 backend passed / 1 warning / 133.00s；18 solver checks / 0.035s；135 frontend passed / 5 files / 0.408s**。保留 Starlette/httpx 测试客户端弃用提醒和 Vite >500kB bundle 提醒。Podman VM stopped；隔离测试数据未触及 `.local-data/`。
+- **验收范围仍未完成**：候选尚未搜索关节 drive / 机构参数；没有用户可选的 Chrono/CalculiX 求解硬约束入口，也没有为此类候选设置等待状态和分析预算。P7.2 保持 `[ ]`，不得把未运行仿真记为通过。
+
+## 2026-10-21：P7.2 关节驱动候选与显式求解约束（未验收）
+
+- 候选现在只在请求明确携带当前动力学分析 run 时纳入 `joint.<joint_id>.drive.value`；采样范围围绕当前 drive 值有界，转动位置/速度受角度单位约定，移动位置/速度受 mm 单位约定，位置值进一步夹在已有 joint limits 内。候选快照、变量值和输入 SHA 包含关节值；`apply_candidate` 验证 joint 以外的字段未变，再把 `update_joint` 与 feature patch 合并进同一 `apply_design_changes`/版本 CAS。回执和历史分别记录 `changed_joint_ids`。
+- `generate_candidate` 可由用户选取同版、已完成且未过期的动力/静力 run。服务端重算动力输入 hash/材料修订；静力 run 仅作为边界和载荷模板，候选会重新生成对应网格并重新求解。动力轨迹需同版 B-rep 检查 `clear` 且覆盖完整；静力候选最大积分点 von Mises 需低于用户输入 MPa 限值。静力模板引用动力快照时要求同时选择对应动力 run。来源失败、候选求解失败/超时/超预算、动力碰撞/近距/覆盖不足或静力应力超限都会保持不可行且不评分。求解约束最多2个候选，共享300秒预算；没有显式选约束不会启动求解器。Agent 不可自行指定分析硬约束。
+- 定向回归 `sh scripts/test-backend.sh -q backend/tests/test_domain_service.py` → **40 passed / 0.97s**；覆盖有/无动力来源下 joint 变量路径、限位范围、候选应用版本提交、求解失败不评分及2候选上限。前端 `cd frontend && npm test -- --run` → **136 passed / 5 files / 0.406s**；Zod 会拒绝缺失所选求解证据却声称可行的候选。生产构建 `make build` → TypeScript/Vite通过 / 1.33s，主包992.19kB/gzip265.49kB，保留 >500kB 提醒。
+- 完整检查 `make test` → **250 backend passed / 1 Starlette/httpx 弃用提醒 / 134.01s；18 solver checks / 0.034s；136 frontend passed / 5 files / 0.406s**。
+- 本轮新候选 solver 链路使用显式 stub 检查状态门槛；**没有**启动真实 Chrono/CalculiX 候选重跑，也没有验证这条新管线的实际用户态时长/文件生命周期。因此 P7.2 仍为 `[ ]`。后续必须在隔离项目上运行真实同版 dynamics→trajectory 与静力模板→mesh→CalculiX 候选，然后再考虑验收。
+- Podman VM stopped；没有运行服务/后台分析，隔离测试未读取或修改 `.local-data/`。
+
+## 2026-10-21：P6.4 静力 mm/SI 边界复验
+
+- 修正 Gmsh 读取 STEP 时把毫米坐标再缩放一次的问题：网格仍在原生 mm 下生成，传给 CalculiX 前统一把节点位置转成 m。以真实生产 worker 对解析样件重算，没有改写历史验证记录。
+- 100 N 拉杆使用 3,614 个 C3D10；自由端伸长相对解析值误差 **0.328%**，中段积分点名义应力误差 **0%**，力/力矩平衡误差 `1.35e-8` / `2.49e-8`。
+- 悬臂网格为433/1,614/3,614个 C3D10，端部位移误差 **0.1568% / 0.0969% / 0.0249%**，中/细网格位移差 **0.0721%**。为应力比较另取433/1,614/3,614/9,322网格的实际积分点，最细样本相对该坐标处梁解析应力误差 **0.0155%**；采样质心会随网格变化，不把不同位置应力差称为网格收敛。
+- 动态快照与等合力/力矩静载的支承反力差 **0.0656%（力）/0.00999%（力矩）**。真实 solver 报告仅存于被忽略的 `.artifacts/solvers/linux/p64-static-unit-check-20261021/`。
+
+## 2026-10-21：P7.2 / P7.3 最终候选验证
+
+- 在隔离真实项目中，两个候选分别走 API→CadQuery→Chrono→同版 B-rep 轨迹检查及 API→Gmsh→CalculiX 静力重算；动力轨迹均 `clear` 并覆盖完整11个采样点，静力最大 von Mises 为 **0.004842636 / 0.004279978 MPa**，低于用户给出的100 MPa约束。
+- 应用候选2将转轴驱动值从 `0.1` 改为 `-4.031`，走 expected-version CAS 应用到设计修订8；导出的 STEP 重读为有效实体，体积 `875881.2085795368 mm³`。原版本为7。完整隔离报告在 `.artifacts/solvers/linux/p72-candidate-e2e-20261021/candidate-e2e-report.json`。
+- P7.3 对比界面列出估算质量、材料成本、空间利用率、非器件参数化特征数和综合分；可展开检查指标定义、权重与本次硬约束。复杂度不声称制造难度，材料成本也不是完整报价；特征数量在不增删特征的搜索中保持不变。
+
+## 2026-10-21：P7.4 工程图 PDF 初段（进行中）
+
+- 只读 API `GET /api/v1/projects/{id}/export/pdf?version=N&tolerance_mm=...` 校验项目读取权限、指定历史修订与真实同版 STEP 完整性后，在内存生成 A3 PDF，不写数据库或项目文件。输入一般公差只接受 `(0,100] mm`；不提供旧格式或双写路径。
+- PDF 使用该 STEP 的 OCCT 正投影生成三视图和总包围盒尺寸，附修订号、STEP SHA-256、零件工艺/材料表、规则失败与未检查项、同版最新有效动力/静力摘要和范围提示；零件超过12项时分页。还没有参数化局部尺寸、基准/形位公差、独立零件详图比例或工程签审，不能用于制造放行。
+- `sh scripts/test-backend.sh -q backend/tests/test_drawing.py` → **3 passed**，覆盖真实 HTTP 导出/公差边界、无有效实体拒绝、长零件续页与同版分析摘要。前端 `cd frontend && npm test -- --run` → **137 passed / 5 files / 0.410s**，包括 PDF URL 与公差请求。
+- 最新完整回归 `make test` → **254 backend passed / 1 Starlette/httpx 弃用提醒 / 141.13s；18 solver checks / 0.035s；137 frontend passed / 5 files / 0.410s**。`make build` → TypeScript/Vite通过 / 1.32s，主包993.55kB / gzip265.99kB；保留既有 >500kB 提醒。
+- 样例 `.artifacts/pdf/engineering-drawing-preview.pdf` 经 `pdfinfo` 确认为1页 A3（1190.88 × 841.68 pt，116,163 bytes），渲染 PNG 后人工检查中文、三视图、尺寸箭头与材料/检查摘要可读。多页样例分支通过 API 测试。
+- P7.4 保持未验收。下一步按几何参数的真实语义增加有界局部尺寸/基准参考，并在多零件和同版分析 PDF 中验证标注/分页；不推断没有来源支持的 GD&T 或制造公差。

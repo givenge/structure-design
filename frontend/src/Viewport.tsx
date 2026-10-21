@@ -1,0 +1,474 @@
+import { useEffect, useRef, useState } from "react";
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { Box, Layers3, MousePointer2, Plus, RotateCcw } from "lucide-react";
+import { useDesign } from "./store";
+import type { Feature, Geometry, Pose, StaticField } from "./schema";
+const emptyIds: string[] = [];
+export type ViewOptions = {
+  projection: "orthographic" | "perspective";
+  preset: "iso" | "top" | "front" | "right";
+  reset: number;
+  grid: boolean;
+  axes: boolean;
+  clip: boolean;
+  explode: boolean;
+  opacity: number;
+  bbox: boolean;
+  dimensions: boolean;
+};
+export const initialView: ViewOptions = {
+  projection: "orthographic",
+  preset: "iso",
+  reset: 0,
+  grid: true,
+  axes: true,
+  clip: false,
+  explode: true,
+  opacity: 1,
+  bbox: false,
+  dimensions: true,
+};
+export default function Viewport({
+  view,
+  preview,
+  transformMode = "select",
+}: {
+  view: ViewOptions;
+  preview?: { geometry: Geometry; features: Feature[]; name: string };
+  transformMode?: "select" | "translate";
+}) {
+  const container = useRef<HTMLDivElement>(null);
+  const project = useDesign((s) => s.project),
+    selectedId = useDesign((s) => s.selected),
+    hiddenIds = useDesign((s) => s.hidden),
+    select = useDesign((s) => s.select),
+    busy = useDesign((s) => s.busy),
+    connected = useDesign((s) => s.connected);
+  const staticField = useDesign((s) => s.staticField), staticRun = useDesign((s) => s.staticAnalysisRun);
+  const geometry = preview?.geometry ?? project?.geometry;
+  const features = preview?.features ?? project?.features;
+  const selected = preview ? null : selectedId?.startsWith("instance:") ? selectedId.slice(9) : selectedId,
+    hidden = preview ? emptyIds : hiddenIds;
+  const hiddenParts = new Set(hidden);
+  if (project && !preview) {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const instance of project.instances) {
+        if (instance.parent_instance_id && hiddenParts.has(instance.parent_instance_id) && !hiddenParts.has(instance.instance_id)) {
+          hiddenParts.add(instance.instance_id);
+          changed = true;
+        }
+      }
+    }
+  }
+  const saved = useRef<{
+    position: THREE.Vector3;
+    target: THREE.Vector3;
+    zoom: number;
+    view: string;
+  } | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  useEffect(() => {
+    if (!container.current || !geometry) return;
+    const host = container.current;
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+      setFailure(null);
+    } catch {
+      setFailure(
+        "当前浏览器无法创建 WebGL 视口。请启用硬件加速或使用支持 WebGL 的浏览器。参数和导出仍可使用。",
+      );
+      return;
+    }
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.localClippingEnabled = true;
+    renderer.setClearColor(0xe9eef2, 1);
+    host.appendChild(renderer.domElement);
+    const scene = new THREE.Scene();
+    const bounds = geometry.bounding_box;
+    const center = new THREE.Vector3(...bounds.min)
+      .add(new THREE.Vector3(...bounds.max))
+      .multiplyScalar(0.5);
+    const span = Math.max(...bounds.max.map((n, i) => n - bounds.min[i]), 80);
+    const distance = span * 2.3;
+    const camera: THREE.PerspectiveCamera | THREE.OrthographicCamera =
+      view.projection === "perspective"
+        ? new THREE.PerspectiveCamera(36, 1, 0.1, 10000)
+        : new THREE.OrthographicCamera(-span, span, span, -span, 0.1, 10000);
+    camera.up.set(0, 0, 1);
+    const viewKey = `${preview?.name ?? project?.id}-${view.projection}-${view.preset}-${view.reset}`;
+    const directions = {
+      iso: new THREE.Vector3(1, -1.35, 1.1),
+      top: new THREE.Vector3(0.001, -0.001, 1),
+      front: new THREE.Vector3(0, -1, 0.001),
+      right: new THREE.Vector3(1, 0, 0.001),
+    };
+    camera.position
+      .copy(center)
+      .add(directions[view.preset].normalize().multiplyScalar(distance));
+    camera.lookAt(center);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.copy(center);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.12;
+    controls.minDistance = 5;
+    controls.maxDistance = 2000;
+    if (saved.current?.view === viewKey) {
+      camera.position.copy(saved.current.position);
+      camera.zoom = saved.current.zoom;
+      controls.target.copy(saved.current.target);
+    }
+    const resize = () => {
+      const width = host.clientWidth,
+        height = host.clientHeight;
+      renderer.setSize(width, height);
+      const aspect = width / Math.max(height, 1);
+      if (camera instanceof THREE.PerspectiveCamera) camera.aspect = aspect;
+      else {
+        camera.left = -span * 0.84 * aspect;
+        camera.right = span * 0.84 * aspect;
+        camera.top = span * 0.84;
+        camera.bottom = -span * 0.84;
+      }
+      camera.updateProjectionMatrix();
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(host);
+    resize();
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x8a9aa8, 2.6));
+    const light = new THREE.DirectionalLight(0xffffff, 3.2);
+    light.position.set(100, -180, 300);
+    scene.add(light);
+    const fill = new THREE.DirectionalLight(0xcbddea, 1.6);
+    fill.position.set(-120, 100, 160);
+    scene.add(fill);
+    if (view.grid) {
+      const grid = new THREE.GridHelper(500, 50, 0xb4c3ce, 0xd3dce3);
+      grid.rotation.x = Math.PI / 2;
+      grid.position.set(center.x, center.y, -0.5);
+      scene.add(grid);
+    }
+    if (view.axes) {
+      const axes = new THREE.AxesHelper(25);
+      axes.position.set(-10, -10, 0);
+      scene.add(axes);
+    }
+    const meshes: THREE.Mesh[] = [];
+    const selectedPartId = selected;
+    const visibleStaticField: StaticField | null = !preview && staticField && staticRun?.status === "completed"
+      && staticRun.design_version === geometry.design_version && staticField.design_version === geometry.design_version
+      ? staticField : null;
+    const plane = new THREE.Plane(new THREE.Vector3(0, -1, 0), center.y);
+    for (const part of geometry.parts) {
+      if (part.feature_ids.some((id) => hiddenParts.has(id))) continue;
+      if (visibleStaticField?.instance_id === part.part_id) continue;
+      const selectedPart = !!selectedPartId && (part.part_id === selectedPartId || part.feature_ids.includes(selectedPartId));
+      const isLid = part.feature_ids.some(
+        (id) => features?.find((f) => f.feature_id === id)?.type === "lid",
+      );
+      const meshGeometry = new THREE.BufferGeometry();
+      meshGeometry.setAttribute(
+        "position",
+        new THREE.Float32BufferAttribute(part.mesh.vertices, 3),
+      );
+      meshGeometry.setIndex(part.mesh.triangles);
+      meshGeometry.computeVertexNormals();
+      const envelope = part.kind === "envelope";
+      const color = selectedPart
+        ? 0x91afca
+        : envelope
+          ? /pcb/i.test(part.name)
+            ? 0x638b80
+            : 0x8c98a8
+          : isLid
+            ? 0xbdcbd4
+            : 0xb6c5cf;
+      const opacity = envelope ? Math.min(view.opacity, 0.76) : view.opacity;
+      const material = new THREE.MeshStandardMaterial({
+        color,
+        metalness: envelope ? 0.04 : 0.12,
+        roughness: envelope ? 0.57 : 0.43,
+        transparent: opacity < 1,
+        opacity,
+        side: THREE.DoubleSide,
+        clippingPlanes: view.clip ? [plane] : [],
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1,
+      });
+      const mesh = new THREE.Mesh(meshGeometry, material);
+      mesh.userData.featureId = part.feature_ids[0];
+      mesh.userData.partId = part.part_id;
+      mesh.position.z = isLid && view.explode ? 28 : 0;
+      scene.add(mesh);
+      meshes.push(mesh);
+      const edges = new THREE.LineSegments(
+        new THREE.EdgesGeometry(meshGeometry, 26),
+        new THREE.LineBasicMaterial({
+          color: selectedPart ? 0x386d9a : envelope ? 0x52666a : 0x718391,
+          transparent: true,
+          opacity: selectedPart ? 0.8 : 0.42,
+          clippingPlanes: view.clip ? [plane] : [],
+        }),
+      );
+      mesh.add(edges);
+      if (view.bbox) {
+        const box = new THREE.Box3(
+          new THREE.Vector3(...part.bbox.min),
+          new THREE.Vector3(...part.bbox.max),
+        );
+        box.translate(mesh.position);
+        scene.add(
+          new THREE.Box3Helper(box, selectedPart ? 0x467aac : 0x91a4b2),
+        );
+      }
+    }
+    if (visibleStaticField) {
+      const heatGeometry = new THREE.BufferGeometry();
+      heatGeometry.setAttribute("position", new THREE.Float32BufferAttribute(visibleStaticField.positions_mm, 3));
+      heatGeometry.setIndex(new THREE.Uint32BufferAttribute(visibleStaticField.triangle_indices, 1));
+      const colors = new Float32Array(visibleStaticField.von_mises_pa.length * 3);
+      const span = Math.max(visibleStaticField.maximum_von_mises_pa - visibleStaticField.minimum_von_mises_pa, 1e-12);
+      const color = new THREE.Color();
+      for (let index = 0; index < visibleStaticField.von_mises_pa.length; index++) {
+        const normalized = Math.max(0, Math.min(1,
+          (visibleStaticField.von_mises_pa[index] - visibleStaticField.minimum_von_mises_pa) / span));
+        color.setHSL((1 - normalized) * 0.66, 0.95, 0.5);
+        color.toArray(colors, index * 3);
+      }
+      heatGeometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+      heatGeometry.computeVertexNormals();
+      const heatMesh = new THREE.Mesh(heatGeometry, new THREE.MeshStandardMaterial({
+        vertexColors: true, roughness: 0.52, metalness: 0.02, side: THREE.DoubleSide,
+        polygonOffset: true, polygonOffsetFactor: -1,
+      }));
+      heatMesh.userData.partId = visibleStaticField.instance_id;
+      scene.add(heatMesh);
+      meshes.push(heatMesh);
+    }
+    const raycaster = new THREE.Raycaster(),
+      pointer = new THREE.Vector2();
+    let down = [0, 0];
+    let drag: { mesh: THREE.Mesh; plane: THREE.Plane; start: THREE.Vector3; position: THREE.Vector3; instanceId: string; pose: Pose } | null = null;
+    const rayFor = (event: PointerEvent) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.set(((event.clientX - rect.left) / rect.width) * 2 - 1,
+        (-(event.clientY - rect.top) / rect.height) * 2 + 1);
+      raycaster.setFromCamera(pointer, camera);
+    };
+    const pointerDown = (event: PointerEvent) => {
+      down = [event.clientX, event.clientY];
+      if (preview || transformMode !== "translate" || !selectedPartId || event.button !== 0) return;
+      const instance = project?.instances.find((item) => item.instance_id === selectedPartId);
+      if (!instance) return;
+      rayFor(event);
+      const hit = raycaster.intersectObjects(meshes, false).find((item) => item.object.userData.partId === selectedPartId);
+      if (!hit) return;
+      const normal = camera.getWorldDirection(new THREE.Vector3());
+      const dragPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, hit.point);
+      const start = raycaster.ray.intersectPlane(dragPlane, new THREE.Vector3());
+      if (!start) return;
+      drag = { mesh: hit.object as THREE.Mesh, plane: dragPlane, start,
+        position: (hit.object as THREE.Mesh).position.clone(), instanceId: instance.instance_id,
+        pose: structuredClone(instance.pose) };
+      controls.enabled = false;
+      event.preventDefault();
+      event.stopPropagation();
+      renderer.domElement.setPointerCapture(event.pointerId);
+    };
+    const pointerMove = (event: PointerEvent) => {
+      if (!drag) return;
+      event.preventDefault();
+      event.stopPropagation();
+      rayFor(event);
+      const point = raycaster.ray.intersectPlane(drag.plane, new THREE.Vector3());
+      if (point) drag.mesh.position.copy(drag.position).add(point.sub(drag.start));
+    };
+    const pointerUp = async (event: PointerEvent) => {
+      if (drag) {
+        const current = drag;
+        drag = null;
+        controls.enabled = true;
+        event.preventDefault();
+        event.stopPropagation();
+        const worldDelta = current.mesh.position.clone().sub(current.position);
+        if (worldDelta.length() < 0.1) {
+          current.mesh.position.copy(current.position);
+          return;
+        }
+        const ancestors = [];
+        let parentId = project?.instances.find((item) => item.instance_id === current.instanceId)?.parent_instance_id;
+        while (parentId) {
+          const parent = project?.instances.find((item) => item.instance_id === parentId);
+          if (!parent) break;
+          ancestors.push(parent);
+          parentId = parent.parent_instance_id;
+        }
+        const parentRotation = new THREE.Quaternion();
+        for (const parent of ancestors.reverse()) {
+          const [x, y, z, w] = parent.pose.rotation_xyzw;
+          parentRotation.multiply(new THREE.Quaternion(x, y, z, w));
+        }
+        const localDelta = worldDelta.applyQuaternion(parentRotation.invert());
+        const pose: Pose = { ...current.pose, translation_mm: current.pose.translation_mm.map((value, axis) => value + localDelta.getComponent(axis)) as Pose["translation_mm"] };
+        const result = await useDesign.getState().tool("update_part_instance_pose", { instance_id: current.instanceId, pose }, `拖动定位 ${current.mesh.userData.partId}`);
+        if (result === undefined) current.mesh.position.copy(current.position);
+        return;
+      }
+      if (preview) return;
+      if (
+        Math.hypot(event.clientX - down[0], event.clientY - down[1]) > 5 ||
+        event.button !== 0
+      )
+        return;
+      rayFor(event);
+      const hits = raycaster
+        .intersectObjects(meshes, false)
+        .filter((h) => !view.clip || plane.distanceToPoint(h.point) >= 0);
+      const partId = hits[0]?.object.userData.partId;
+      select(partId && project?.instances.some((instance) => instance.instance_id === partId)
+        ? `instance:${partId}` : hits[0]?.object.userData.featureId ?? null);
+    };
+    const pointerCancel = () => {
+      if (!drag) return;
+      drag.mesh.position.copy(drag.position);
+      drag = null;
+      controls.enabled = true;
+    };
+    renderer.domElement.addEventListener("pointerdown", pointerDown, true);
+    renderer.domElement.addEventListener("pointermove", pointerMove, true);
+    renderer.domElement.addEventListener("pointerup", pointerUp, true);
+    renderer.domElement.addEventListener("pointercancel", pointerCancel, true);
+    renderer.setAnimationLoop(() => {
+      controls.update();
+      renderer.render(scene, camera);
+    });
+    return () => {
+      saved.current = {
+        position: camera.position.clone(),
+        target: controls.target.clone(),
+        zoom: camera.zoom,
+        view: viewKey,
+      };
+      observer.disconnect();
+      renderer.setAnimationLoop(null);
+      controls.dispose();
+      scene.traverse((object) => {
+        if (
+          object instanceof THREE.Mesh ||
+          object instanceof THREE.LineSegments
+        ) {
+          object.geometry.dispose();
+          const mats = Array.isArray(object.material)
+            ? object.material
+            : [object.material];
+          mats.forEach((m) => m.dispose());
+        }
+      });
+      renderer.dispose();
+      renderer.forceContextLoss();
+      renderer.domElement.removeEventListener("pointerdown", pointerDown, true);
+      renderer.domElement.removeEventListener("pointermove", pointerMove, true);
+      renderer.domElement.removeEventListener("pointerup", pointerUp, true);
+      renderer.domElement.removeEventListener("pointercancel", pointerCancel, true);
+      renderer.domElement.remove();
+    };
+  }, [geometry, selected, hidden, select, view, features, preview, transformMode, project,
+    staticField, staticRun?.status, staticRun?.design_version]);
+  const dims = geometry?.bounding_box.max.map(
+    (n, i) => n - geometry.bounding_box.min[i],
+  );
+  return (
+    <div className="viewport-wrap">
+      <div
+        ref={container}
+        className={`viewport-canvas ${transformMode === "translate" ? "translate-mode" : ""}`}
+        aria-label="三维参数化模型视口"
+      />
+      <div className="viewport-heading">
+        <span className="tiny-label">DESIGN SPACE</span>
+        <strong>{preview?.name ?? project?.name ?? "参数化结构工作台"}</strong>
+        <span>
+          {view.projection === "orthographic" ? "正交投影" : "透视投影"} ·{" "}
+          {view.clip
+            ? "剖切 · 无截面封口"
+            : view.explode
+              ? "爆炸展示 · 盖板 +28 mm"
+              : "装配位置"}
+        </span>
+      </div>
+      <div className="viewport-badge">
+        <span
+          className={geometry?.exact.valid ? "status-dot" : "status-dot idle"}
+        />
+        {geometry?.exact.valid ? "精确 B-rep · 内核已验证" : "等待精确几何"}
+      </div>
+      {!geometry && !busy && (
+        <div className="viewport-empty">
+          <div className="empty-symbol">
+            <Box size={42} />
+          </div>
+          <h2>从一个真实的外壳开始</h2>
+          <p>
+            创建参数化实体，放入器件，
+            <br />
+            让每一次结构修改都有据可查。
+          </p>
+          <button
+            className="primary"
+            onClick={() =>
+              connected
+                ? void useDesign.getState().newProject()
+                : void useDesign.getState().init()
+            }
+          >
+            {connected ? <Plus size={15} /> : <RotateCcw size={15} />}{" "}
+            {connected ? "创建外壳项目" : "连接本机服务"}
+          </button>
+          <small>150 × 100 × 40 mm · ABS · 孔柱 / 独立盖板</small>
+        </div>
+      )}
+      {failure && (
+        <div className="viewport-empty">
+          <p>{failure}</p>
+        </div>
+      )}
+      <div className="viewport-bottom">
+        <div className="view-dimensions">
+          {view.dimensions && dims && (
+            <>
+              <span>
+                实体总包围尺寸 <em>mm</em>
+              </span>
+              <strong>
+                {dims.map((n) => Number(n.toFixed(2))).join(" × ")}
+              </strong>
+              <small>不含爆炸位移 · 非制造工程图</small>
+            </>
+          )}
+        </div>
+        <div className="axis-triad">
+          <i className="axis-z">Z</i>
+          <i className="axis-y">Y</i>
+          <i className="axis-x">X</i>
+          <span />
+        </div>
+      </div>
+      <div className="viewport-hint">
+        <MousePointer2 size={12} /> 左键旋转 / 选择 <span>·</span> 右键平移{" "}
+        <span>·</span> 滚轮缩放
+      </div>
+      {busy && !preview && (
+        <div className="computing">
+          <Layers3 size={15} className="spin-slow" />
+          <span>{busy}…</span>
+          <small>保留最近一次有效模型</small>
+        </div>
+      )}
+    </div>
+  );
+}

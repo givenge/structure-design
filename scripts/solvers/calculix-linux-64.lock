@@ -1,0 +1,13 @@
+# CalculiX 2.23, conda-forge linux-64, resolved 2026-10-18 with glibc 2.36
+@EXPLICIT
+https://conda.anaconda.org/conda-forge/linux-64/libgomp-16.2.0-he0feb66_7.conda#92a0bb350c7be6a4eedcb4e111c60aefd176018e6b1c009a6e025dbe9bbcd758
+https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda#1dd3fffd892081df9726d7eb7e0dea6198962ba775bd88842135a4ddb4deb3c9
+https://conda.anaconda.org/conda-forge/linux-64/libgcc-16.2.0-ha9f2e26_7.conda#e031634c3a928f9594eba868bc46ef5230d6571a364a0c63215b06c4563bfcea
+https://conda.anaconda.org/conda-forge/linux-64/libstdcxx-16.2.0-h934c35e_7.conda#fa7018298629fc429971fffd6ecba3d27a7b02e4e890d6a93ea01ffebe8cb745
+https://conda.anaconda.org/conda-forge/linux-64/libgfortran5-16.2.0-h6b99dfc_7.conda#04dbab12c925b92977bb835dd2f5eda413607afa79f95a554e5a04b07a380322
+https://conda.anaconda.org/conda-forge/linux-64/libgfortran-16.2.0-h69a702a_7.conda#9682ae4dd11487e10b904b3cb3ab6379cad25233d45fdfdf90d54349df244494
+https://conda.anaconda.org/conda-forge/linux-64/libopenblas-0.3.34-pthreads_hf13c14d_2.conda#69a722751e14eab2eb3bfdcb9acb1187afbd962b0c49b48d829341e0f6787f60
+https://conda.anaconda.org/conda-forge/linux-64/libblas-3.11.0-11_h4a7cf45_openblas.conda#d942e0c820d60a613a6f786d074f0820fb6343e3f1ccfb110b1d98b44fb75968
+https://conda.anaconda.org/conda-forge/linux-64/liblapack-3.11.0-11_h47877c9_openblas.conda#1ad3f43c9319ef398a8ef45989f4903a06e3965b51e77fc669a4c894168a8411
+https://conda.anaconda.org/conda-forge/linux-64/arpack-3.9.1-nompi_hf03ea27_102.conda#6d71343420292132be0192ddd962b308f7b8a0a0630d1db83fb9d65e8167c6ce
+https://conda.anaconda.org/conda-forge/linux-64/calculix-2.23-pl5321h92dc11e_8.conda#b0295e07a4a697ed510cd17e3f1451be00ffd7c28312aec201e7e4773abd7836

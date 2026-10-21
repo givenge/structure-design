@@ -1,0 +1,1803 @@
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import json
+import math
+import multiprocessing
+import os
+import re
+import random
+import shutil
+import tempfile
+import time
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+from pydantic import Field, ValidationError, model_validator
+
+from .artifact_files import file_record
+from .dynamics import AnalysisRun, DynamicsRequest, TrajectoryCheck, prepare_dynamics, run_chrono
+from .domain import MAX_STEP_IMPORT_BYTES, PARAMETERS, Datum, DesignBrief, ExtractedRequirement, Feature, GeometryResult, Joint, ManufacturingRuleSet, ManufacturingSettings, Material, PartDefinition, PartInstance, Pose, Project, SheetMetalBendData, Sketch, Specification, StepImport, StrictModel, analyze_design_brief, default_project, invalidated_features, joint_topology, now
+from .materials import material_catalog
+from .rules import hard_failures, run_checks
+from .static_analysis import (StaticAnalysisRequest, StaticAnalysisRun, prepare_static_analysis,
+                              run_static as run_calculix, validate_static_request)
+from .static_loads import prepare_dynamic_static_loads
+from .store import DesignError, Store
+
+
+def _json_sha256(value: Any) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+class EmptyArguments(StrictModel):
+    pass
+
+
+class UpdateSpecArguments(StrictModel):
+    patch: dict[str, Any]
+
+
+class UpdateDesignBriefArguments(StrictModel):
+    request_text: str | None = Field(default=None, max_length=12000)
+    answers: dict[str, str] = Field(default_factory=dict, max_length=20)
+    confirmed_assumptions: list[str] | None = Field(default=None, max_length=20)
+
+
+class FeatureInput(StrictModel):
+    feature_id: str | None = None
+    name: str
+    type: str
+    parameters: dict[str, Any]
+    depends_on: list[str]
+    target_definition_id: str | None = None
+
+
+class CreateFeatureArguments(StrictModel):
+    feature: FeatureInput
+
+
+class UpdateFeatureArguments(StrictModel):
+    feature_id: str
+    parameters: dict[str, Any]
+
+
+class DeleteFeatureArguments(StrictModel):
+    feature_id: str
+    confirm: Literal[True]
+
+
+class CandidateArguments(StrictModel):
+    seed: int = Field(default=42, ge=0, le=2**32 - 1)
+    count: int = Field(default=6, ge=2, le=12)
+    dynamics_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+    static_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+    static_max_von_mises_mpa: float | None = Field(default=None, gt=0, le=1e12)
+
+    @model_validator(mode="after")
+    def bounded_solver_constraints(self):
+        if (self.static_run_id is None) != (self.static_max_von_mises_mpa is None):
+            raise ValueError("A static run and maximum von Mises limit must be selected together")
+        if (self.dynamics_run_id or self.static_run_id) and self.count > 2:
+            raise ValueError("Solver-constrained candidate search is limited to two candidates")
+        return self
+
+
+class CompareArguments(StrictModel):
+    run_id: str
+
+
+class ApplyCandidateArguments(StrictModel):
+    run_id: str = Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+    candidate_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class ExportArguments(StrictModel):
+    format: Literal["step", "stl", "json", "bom", "dxf", "pdf"]
+
+
+class DesignChange(StrictModel):
+    tool: Literal["update_design_spec", "update_design_brief", "create_sketch", "create_feature", "update_feature_parameters", "delete_feature", "recompute_model",
+                  "create_part_instance", "update_part_instance_pose", "delete_part_instance",
+                  "create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint"]
+    arguments: dict
+
+
+class ApplyDesignChangesArguments(StrictModel):
+    idempotency_key: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+    changes: list[DesignChange] = Field(min_length=1, max_length=50)
+
+
+class SetParameterLocksArguments(StrictModel):
+    feature_id: str
+    parameters: list[str] = Field(min_length=1, max_length=32)
+    locked: bool
+
+
+class CreateSketchArguments(StrictModel):
+    sketch: Sketch
+
+
+class UpdateSketchArguments(StrictModel):
+    sketch: Sketch
+
+
+class CreatePartInstanceArguments(StrictModel):
+    instance_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    definition_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    name: str = Field(min_length=1, max_length=100)
+    pose: Pose | None = None
+    parent_instance_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+
+
+class UpdatePartInstancePoseArguments(StrictModel):
+    instance_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    pose: Pose
+
+
+class UpdatePartManufacturingArguments(StrictModel):
+    definition_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    material_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    sheet_metal_bend_data: SheetMetalBendData | None = None
+
+
+class DeletePartInstanceArguments(StrictModel):
+    instance_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    confirm: Literal[True]
+
+
+class DatumArguments(StrictModel):
+    definition_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    datum: Datum
+
+
+class DeleteDatumArguments(StrictModel):
+    definition_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    datum_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    confirm: Literal[True]
+
+
+class JointArguments(StrictModel):
+    joint: Joint
+
+
+class DeleteJointArguments(StrictModel):
+    joint_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    confirm: Literal[True]
+
+
+MECHANISM_WRITES = {"create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint"}
+
+
+TOOL_ARGUMENTS = {
+    "get_capabilities": EmptyArguments, "get_design_spec": EmptyArguments, "get_design_brief": EmptyArguments, "list_features": EmptyArguments,
+    "inspect_geometry": EmptyArguments, "run_manufacturing_checks": EmptyArguments,
+    "update_design_spec": UpdateSpecArguments, "update_design_brief": UpdateDesignBriefArguments,
+    "create_feature": CreateFeatureArguments,
+    "update_feature_parameters": UpdateFeatureArguments, "delete_feature": DeleteFeatureArguments,
+    "recompute_model": EmptyArguments, "apply_design_changes": ApplyDesignChangesArguments,
+    "set_parameter_locks": SetParameterLocksArguments,
+    "list_sketches": EmptyArguments, "create_sketch": CreateSketchArguments,
+    "update_sketch": UpdateSketchArguments,
+    "list_assembly": EmptyArguments, "create_part_instance": CreatePartInstanceArguments,
+    "update_part_instance_pose": UpdatePartInstancePoseArguments,
+    "update_part_manufacturing": UpdatePartManufacturingArguments,
+    "delete_part_instance": DeletePartInstanceArguments,
+    "create_datum": DatumArguments, "update_datum": DatumArguments, "delete_datum": DeleteDatumArguments,
+    "create_joint": JointArguments, "update_joint": JointArguments, "delete_joint": DeleteJointArguments,
+    "generate_candidate": CandidateArguments,
+    "compare_candidates": CompareArguments, "apply_candidate": ApplyCandidateArguments,
+    "export_model": ExportArguments,
+}
+
+
+def merge_patch(original: dict, patch: dict) -> dict:
+    result = copy.deepcopy(original)
+    for key, value in patch.items():
+        result[key] = merge_patch(result[key], value) if isinstance(value, dict) and isinstance(result.get(key), dict) else value
+    return result
+
+
+def cad_task(project: dict, directory: str, motion_samples: list[dict] | None = None,
+             clearance_threshold_mm: float = 1.0, max_surface_motion_mm: float = 1.0,
+             mesh_instance_id: str | None = None) -> dict:
+    from .cad import build_geometry
+    return build_geometry(project, directory, motion_samples=motion_samples,
+                          clearance_threshold_mm=clearance_threshold_mm,
+                          max_surface_motion_mm=max_surface_motion_mm,
+                          mesh_instance_id=mesh_instance_id)
+
+
+def failed_trajectory(design_version: int, samples, options: dict[str, float], diagnostic: str) -> TrajectoryCheck:
+    initial_time, final_time = samples[0].time_s, samples[-1].time_s
+    return TrajectoryCheck(
+        status="failed", design_version=design_version, initial_time_s=initial_time,
+        final_time_s=final_time, last_checked_time_s=initial_time, solver_sample_count=len(samples),
+        checked_sample_count=0, interpolated_sample_count=0, pair_count=0, pair_check_count=0,
+        clearance_threshold_mm=options["clearance_threshold_mm"],
+        requested_surface_motion_mm=options["max_surface_motion_mm"], maximum_surface_motion_mm=0,
+        coverage_complete=False, initial_penetrations=[], collisions=[], near_pairs=[],
+        diagnostics=[diagnostic[:1000] or "B-rep 轨迹检查失败"],
+    )
+
+
+async def _write_step_upload(source_name: str, chunks, directory: Path) -> tuple[Path, int, str]:
+    if (not source_name or len(source_name) > 128 or source_name != Path(source_name).name
+            or "/" in source_name or "\\" in source_name or Path(source_name).suffix.lower() not in (".step", ".stp")
+            or any(ord(char) < 32 or ord(char) == 127 for char in source_name)):
+        raise DesignError("invalid_step_filename", "文件名必须是安全的 .step 或 .stp 文件名", 422)
+    destination = directory / "upload.step"
+    digest, size = hashlib.sha256(), 0
+    with destination.open("xb") as stream:
+        async for chunk in chunks:
+            size += len(chunk)
+            if size > MAX_STEP_IMPORT_BYTES:
+                raise DesignError("step_size_limit", "单个 STEP 文件最多 50 MB", 413)
+            digest.update(chunk)
+            stream.write(chunk)
+    if not size:
+        raise DesignError("empty_step_file", "STEP 文件不能为空", 422)
+    return destination, size, digest.hexdigest()
+
+
+class DesignService:
+    def __init__(self, store: Store, build=None):
+        self.store = store
+        self.build = build
+        self.executor = None if build else ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
+        self.worker_id = str(uuid4())
+        self.worker_task = None
+        self.work_available = asyncio.Event()
+        self.analysis_tasks: dict[str, asyncio.Task] = {}
+        self.analysis_slot = asyncio.Semaphore(1)
+
+    async def close(self):
+        runs = list(self.analysis_tasks.items())
+        for _, task in runs:
+            task.cancel()
+        if runs:
+            await asyncio.gather(*(task for _, task in runs), return_exceptions=True)
+            for run_id, _ in runs:
+                self._cancel_unstarted_analysis(run_id)
+        if self.worker_task:
+            self.worker_task.cancel()
+            try:
+                await self.worker_task
+            except asyncio.CancelledError:
+                pass
+            self.store.release_worker_tasks(self.worker_id)
+        if self.executor:
+            self.executor.shutdown(wait=True, cancel_futures=True)
+
+    async def start(self):
+        self.store.recover_interrupted_analysis_runs()
+        if self.worker_task is None:
+            self.worker_task = asyncio.create_task(self._work_tasks())
+
+    async def run_dynamics(self, project_id: str, request: DynamicsRequest, actor_user_id: str):
+        project = self.store.assert_version(project_id, request.expected_version)
+        run_id = str(uuid4())
+        timestamp = now()
+        try:
+            prepared = prepare_dynamics(project, request, run_id)
+        except (ValueError, ValidationError) as exc:
+            raise DesignError("invalid_dynamics_input", str(exc), 422) from None
+        run = AnalysisRun(run_id=run_id, project_id=project_id, user_id=actor_user_id,
+                          design_version=project.current_version, status="running", request=request,
+                          input_sha256=prepared.input_sha256, material_revisions=prepared.material_revisions,
+                          created_at=timestamp, updated_at=timestamp)
+        self.store.create_analysis_run(run.model_dump(mode="json"), actor_user_id)
+        self.analysis_tasks[run_id] = asyncio.create_task(self._execute_dynamics(project_id, project.current_version,
+                                                                                  run_id, prepared))
+        return run
+
+    def _cancel_unstarted_analysis(self, run_id: str):
+        run = self.store.get_analysis_run_for_id(run_id)
+        if run and run["status"] == "running":
+            self.store.update_analysis_run(run["project_id"], run_id,
+                                           {"status": "cancelled", "input_sha256": run["input_sha256"],
+                                            "material_revisions": run["material_revisions"], "result": None,
+                                            "analysis_type": run["analysis_type"],
+                                            "stale": self.store.load(run["project_id"]).current_version != run["design_version"],
+                                            "error": {"code": "cancelled", "message": "分析已取消"}, "updated_at": now()})
+
+    async def run_static_analysis(self, project_id: str, request: StaticAnalysisRequest, actor_user_id: str):
+        project = self.store.assert_version(project_id, request.expected_version)
+        dynamic_snapshot = None
+        try:
+            instance, material = validate_static_request(project, request)
+            if request.dynamics_snapshot is not None:
+                source_data = self.store.get_analysis_run(project_id, request.dynamics_snapshot.run_id)
+                source_run = AnalysisRun.model_validate(source_data)
+                source_project = self.store.load(project_id, version=request.expected_version)
+                source_prepared = prepare_dynamics(source_project, source_run.request, source_run.run_id)
+                dynamic_snapshot = prepare_dynamic_static_loads(project, request, source_run, source_prepared)
+        except DesignError as exc:
+            raise DesignError("invalid_static_input", exc.message, 422) from None
+        except (ValueError, ValidationError) as exc:
+            raise DesignError("invalid_static_input", str(exc), 422) from None
+        run_id, timestamp = str(uuid4()), now()
+        run = StaticAnalysisRun(
+            run_id=run_id, project_id=project_id, user_id=actor_user_id,
+            design_version=project.current_version, status="running", request=request,
+            input_sha256=None, material_revisions={instance.instance_id: material.revision},
+            created_at=timestamp, updated_at=timestamp,
+        )
+        initial = run.model_dump(mode="json")
+        initial["analysis_type"] = "static"
+        self.store.create_analysis_run(initial, actor_user_id)
+        self.analysis_tasks[run_id] = asyncio.create_task(
+            self._execute_static_analysis(project, request, run_id, initial["material_revisions"], dynamic_snapshot))
+        return run
+
+    async def _execute_static_analysis(self, project: Project, request: StaticAnalysisRequest,
+                                       run_id: str, material_revisions: dict[str, str], dynamic_snapshot: dict | None):
+        workdir = Path(tempfile.mkdtemp(prefix=f"static-{run_id}-", dir=self.store.artifacts))
+        prepared = None
+        try:
+            async with self.analysis_slot:
+                for imported_file in project.step_imports:
+                    source = self.store.artifact_dir(project.id, imported_file.source_version) / imported_file.file_name
+                    if file_record(source) != {"size": imported_file.size, "sha256": imported_file.sha256}:
+                        raise RuntimeError("Imported STEP source does not match the current design revision")
+                    destination = workdir / imported_file.file_name
+                    try:
+                        os.link(source, destination)
+                    except OSError:
+                        shutil.copyfile(source, destination)
+                if self.build:
+                    geometry = self.build(project.model_dump(), str(workdir), mesh_instance_id=request.instance_id)
+                else:
+                    future = asyncio.get_running_loop().run_in_executor(
+                        self.executor, cad_task, project.model_dump(), str(workdir), None, 1.0, 1.0,
+                        request.instance_id)
+                    geometry = await asyncio.shield(future)
+                if (geometry.get("status") != "success" or geometry.get("design_version") != request.expected_version
+                        or not geometry.get("mesh_source")):
+                    raise RuntimeError("同版精确 CAD 无法导出静力零件来源：" +
+                                       "; ".join(geometry.get("diagnostics", []))[:800])
+                prepared = prepare_static_analysis(project, request, geometry["mesh_source"], dynamic_snapshot)
+                result = await run_calculix(workdir, prepared.payload)
+                if result.design_version != request.expected_version or result.instance_id != request.instance_id:
+                    raise RuntimeError("CalculiX result does not match the requested design version and instance")
+                artifact_dir = self.store.analysis_artifact_dir(run_id)
+                artifact_dir.mkdir(mode=0o700, exist_ok=False)
+                os.replace(workdir / "output" / "field.bin", artifact_dir / "field.bin")
+                completed = self.store.update_analysis_run(project.id, run_id, {
+                    "status": "completed", "analysis_type": "static", "input_sha256": prepared.input_sha256,
+                    "material_revisions": prepared.material_revisions, "result": result.model_dump(mode="json"),
+                    "error": None, "stale": self.store.load(project.id).current_version != request.expected_version,
+                    "updated_at": now(),
+                })
+                StaticAnalysisRun.model_validate(completed)
+        except TimeoutError as exc:
+            self._finish_static_failure(project.id, request.expected_version, run_id, "timed_out", "timed_out", str(exc),
+                                        prepared, material_revisions)
+        except asyncio.CancelledError:
+            self._finish_static_failure(project.id, request.expected_version, run_id, "cancelled", "cancelled", "静力分析已取消",
+                                        prepared, material_revisions)
+            raise
+        except Exception as exc:
+            self._finish_static_failure(project.id, request.expected_version, run_id, "failed", "calculix_failed",
+                                        str(exc)[:1000] or "CalculiX analysis failed", prepared, material_revisions)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+            self.analysis_tasks.pop(run_id, None)
+
+    def _finish_static_failure(self, project_id: str, design_version: int, run_id: str,
+                               status: str, code: str, message: str, prepared, material_revisions):
+        run = self.store.get_analysis_run_for_id(run_id)
+        if not run or run["status"] != "running":
+            return
+        artifact_dir = self.store.analysis_artifact_dir(run_id)
+        shutil.rmtree(artifact_dir, ignore_errors=True)
+        self.store.update_analysis_run(project_id, run_id, {
+            "status": status, "analysis_type": "static",
+            "input_sha256": prepared.input_sha256 if prepared else None,
+            "material_revisions": prepared.material_revisions if prepared else material_revisions,
+            "result": None, "error": {"code": code, "message": message},
+            "stale": self.store.load(project_id).current_version != design_version, "updated_at": now(),
+        })
+
+    async def cancel_static_analysis(self, project_id: str, run_id: str):
+        self.store.get_static_analysis_run(project_id, run_id)
+        task = self.analysis_tasks.get(run_id)
+        if task is None:
+            raise DesignError("analysis_not_running", "静力分析当前不在运行", 409)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def _check_dynamics_trajectory(self, project: Project, design_version: int, run_id: str,
+                                         samples, options: dict[str, float]) -> TrajectoryCheck:
+        directory = Path(tempfile.mkdtemp(prefix=f"trajectory-{run_id}-", dir=self.store.artifacts))
+        try:
+            for imported_file in project.step_imports:
+                source = self.store.artifact_dir(project.id, imported_file.source_version) / imported_file.file_name
+                if file_record(source) != {"size": imported_file.size, "sha256": imported_file.sha256}:
+                    raise RuntimeError("导入 STEP 文件与轨迹检查的来源修订不一致")
+                destination = directory / imported_file.file_name
+                try:
+                    os.link(source, destination)
+                except OSError:
+                    shutil.copyfile(source, destination)
+            future = asyncio.get_running_loop().run_in_executor(
+                self.executor, cad_task, project.model_dump(), str(directory),
+                [sample.model_dump(mode="json") for sample in samples],
+                options["clearance_threshold_mm"], options["max_surface_motion_mm"],
+            )
+            try:
+                geometry = await asyncio.shield(future)
+            except asyncio.CancelledError:
+                try:
+                    await future
+                except Exception:
+                    pass
+                raise
+            if geometry.get("status") != "success" or geometry.get("design_version") != design_version:
+                raise RuntimeError("; ".join(geometry.get("diagnostics", [])) or "同版 B-rep 轨迹重建失败")
+            if not geometry.get("trajectory"):
+                raise RuntimeError("CAD worker 未返回轨迹检查结果")
+            return TrajectoryCheck.model_validate(geometry["trajectory"])
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    async def _execute_dynamics(self, project_id: str, design_version: int, run_id: str, prepared):
+        try:
+            async with self.analysis_slot:
+                result = await run_chrono(self.store.artifacts, prepared.payload)
+                try:
+                    project = self.store.load(project_id, design_version)
+                    trajectory = await self._check_dynamics_trajectory(
+                        project, design_version, run_id, result.samples, prepared.trajectory_options)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    trajectory = failed_trajectory(design_version, result.samples, prepared.trajectory_options, str(exc))
+                result = result.model_copy(update={"trajectory": trajectory})
+            stale = self.store.load(project_id).current_version != design_version
+            self.store.update_analysis_run(
+                project_id, run_id, {"status": "completed", "input_sha256": prepared.input_sha256,
+                                     "material_revisions": prepared.material_revisions,
+                                     "result": result.model_dump(mode="json"), "error": None,
+                                     "stale": stale, "updated_at": now()})
+        except TimeoutError as exc:
+            error = {"code": "timed_out", "message": str(exc)}
+            self.store.update_analysis_run(project_id, run_id, {"status": "timed_out", "input_sha256": prepared.input_sha256,
+                                                               "material_revisions": prepared.material_revisions,
+                                                               "result": None, "error": error,
+                                                               "stale": self.store.load(project_id).current_version != design_version,
+                                                               "updated_at": now()})
+        except asyncio.CancelledError:
+            self.store.update_analysis_run(project_id, run_id, {"status": "cancelled", "input_sha256": prepared.input_sha256,
+                                                                "material_revisions": prepared.material_revisions,
+                                                                "result": None,
+                                                                "stale": self.store.load(project_id).current_version != design_version,
+                                                                "error": {"code": "cancelled", "message": "分析已取消"},
+                                                                "updated_at": now()})
+            raise
+        except Exception as exc:
+            error = {"code": "chrono_failed",
+                     "message": str(exc)[:1_000] or "Chrono 分析失败；原设计保持不变"}
+            self.store.update_analysis_run(project_id, run_id, {"status": "failed", "input_sha256": prepared.input_sha256,
+                                                               "material_revisions": prepared.material_revisions,
+                                                               "result": None, "error": error,
+                                                               "stale": self.store.load(project_id).current_version != design_version,
+                                                               "updated_at": now()})
+        finally:
+            self.analysis_tasks.pop(run_id, None)
+
+    async def cancel_dynamics(self, project_id: str, run_id: str):
+        self.store.get_analysis_run(project_id, run_id)
+        task = self.analysis_tasks.get(run_id)
+        if task is None:
+            raise DesignError("analysis_not_running", "该动力学分析当前不在运行", 409)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self._cancel_unstarted_analysis(run_id)
+        return self.store.get_analysis_run(project_id, run_id)
+
+    def notify_work(self):
+        self.work_available.set()
+
+    async def _work_tasks(self):
+        while True:
+            task = self.store.claim_task(self.worker_id)
+            if task is None:
+                self.work_available.clear()
+                try:
+                    await asyncio.wait_for(self.work_available.wait(), timeout=1)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            heartbeat = asyncio.create_task(self._renew_lease(task["id"]))
+            try:
+                from .agent import TaskInterrupted, run_agent
+                project = self.store.load(task["project_id"])
+                if project.ai_paused:
+                    raise DesignError("ai_paused", "人工接管已暂停 AI；请先恢复项目再继续任务", 409)
+                result = await run_agent(self, task["project_id"], project.current_version,
+                                         task["payload"]["message"], user_id=task["user_id"],
+                                         task_id=task["id"], worker_id=self.worker_id,
+                                         conversation_state=task["conversation"],
+                                         attempt=task["payload"].get("attempt", 0))
+                self.store.finish_task(task["id"], self.worker_id, "completed", result=result)
+            except TaskInterrupted:
+                pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                error = {"code": exc.code, "message": exc.message} if isinstance(exc, DesignError) else {"code": "internal_error", "message": "任务执行失败；当前有效设计版本已保留"}
+                self.store.finish_task(task["id"], self.worker_id, "failed", error=error)
+            finally:
+                heartbeat.cancel()
+                try:
+                    await heartbeat
+                except asyncio.CancelledError:
+                    pass
+
+    async def _renew_lease(self, task_id):
+        while True:
+            await asyncio.sleep(5)
+            if not self.store.renew_task_lease(task_id, self.worker_id):
+                return
+
+    async def compute(self, project: Project, dirty: list[str], input_files: dict[str, Path] | None = None) -> tuple[Project, Path]:
+        directory = self.store.artifacts / str(uuid4())
+        directory.mkdir()
+        payload = project.model_dump()
+        payload["invalidated_feature_ids"] = dirty
+        try:
+            if not project.features and not project.step_imports:
+                project.geometry, project.checks, project.assembly = None, [], []
+                return Project.model_validate(project.model_dump()), directory
+            for imported_file in project.step_imports:
+                destination = directory / imported_file.file_name
+                source = (input_files or {}).get(imported_file.file_name)
+                if source is None:
+                    source = self.store.artifact_dir(project.id, imported_file.source_version) / imported_file.file_name
+                if file_record(source) != {"size": imported_file.size, "sha256": imported_file.sha256}:
+                    raise DesignError("invalid_step_source", "导入 STEP 文件与项目记录的摘要不符", 409)
+                try:
+                    os.link(source, destination)
+                except OSError:
+                    shutil.copyfile(source, destination)
+            if self.build:
+                geometry = self.build(payload, str(directory))
+            else:
+                # shortcut: cancellation waits for CAD output then rejects commit; add worker termination with P8 timeout supervision.
+                future = asyncio.get_running_loop().run_in_executor(self.executor, cad_task, payload, str(directory))
+                try:
+                    geometry = await asyncio.shield(future)
+                except asyncio.CancelledError:
+                    try:
+                        await future
+                    except Exception:
+                        pass
+                    shutil.rmtree(directory, ignore_errors=True)
+                    raise
+            if geometry.get("status") not in ("success", "rule_failure"):
+                raise DesignError(geometry.get("status", "internal_error"), "CAD 计算失败；已保留最近有效版本", diagnostics=geometry.get("diagnostics", []))
+            if geometry.get("protocol_version") != "1" or geometry.get("design_version") != project.current_version:
+                raise DesignError("stale_geometry", "CAD 协议或设计版本不一致", 500)
+            try:
+                geometry = GeometryResult.model_validate(geometry).model_dump(exclude_none=True)
+            except ValidationError as exc:
+                raise DesignError("invalid_geometry_protocol", "CAD 结果未通过协议校验；已拒绝保存", 500) from exc
+            if not geometry["exact"]["valid"] or geometry["exact"]["solid_count"] < 1:
+                raise DesignError("geometry_failure", "CAD 未产生合法精确实体")
+            imported_nodes = geometry.pop("imported_nodes", [])
+            imported_files = geometry.pop("imported_files", [])
+            project.geometry = geometry
+            self._sync_part_instances(project, geometry, imported_nodes)
+            for record in imported_files:
+                imported = next((item for item in project.step_imports if item.import_id == record["import_id"]), None)
+                if imported is None:
+                    raise DesignError("invalid_geometry_protocol", "CAD 结果引用了未知 STEP 导入记录", 500)
+                imported.source_units = record["source_units"]
+                imported.unit_assumed = record["unit_assumed"]
+            for feature in project.features:
+                feature.status, feature.diagnostics = "valid", []
+            project.rule_set.wall_range = project.spec.wall_range.model_copy(deep=True)
+            project.rule_set.material = project.spec.material.name
+            project.assembly = [{"part_id": p["part_id"], "feature_ids": p["feature_ids"], "kind": p["kind"],
+                                 "transform": self._pose_matrix(next((item.pose for item in project.instances if item.instance_id == p["part_id"]), Pose()))}
+                                for p in geometry.get("parts", [])]
+            project.checks = run_checks(project)
+            return Project.model_validate(project.model_dump()), directory
+        except Exception as exc:
+            shutil.rmtree(directory, ignore_errors=True)
+            if isinstance(exc, (DesignError, ValidationError)):
+                raise
+            raise DesignError("internal_error", "CAD 任务内部异常；未覆盖当前有效版本", 500) from exc
+
+    @staticmethod
+    def _pose_matrix(pose: Pose):
+        x, y, z, w = pose.rotation_xyzw
+        tx, ty, tz = pose.translation_mm
+        return [
+            1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w), 0,
+            2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w), 0,
+            2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y), 0,
+            tx, ty, tz, 1,
+        ]
+
+    @staticmethod
+    def _part_material_default(project: Project):
+        process = project.spec.process
+        if process == "unspecified":
+            return None
+        grade = project.spec.material.name.strip().casefold()
+        material = next((item for item in material_catalog()
+                         if item.process == process and grade in (item.grade.casefold(), item.family.casefold())), None)
+        return ManufacturingSettings(process=process, material=material) if material is not None else None
+
+    @staticmethod
+    def _sync_part_instances(project: Project, geometry: dict, imported_nodes: list[dict] | None = None):
+        root_features = [feature for feature in project.features if feature.type in ("shell", "lid", "component", "stock")
+                         or feature.type == "sheet_blank" and feature.target_definition_id is None]
+        source_names = {feature.feature_id: feature.name for feature in root_features}
+        source_kinds = {feature.feature_id: ("reference" if feature.type == "component" else "manufactured")
+                        for feature in root_features}
+        definitions = {item.definition_id: item for item in project.part_definitions}
+        source_by_instance = {item.instance_id: definitions[item.definition_id].source_part_id
+                              for item in project.instances if item.definition_id in definitions
+                              and definitions[item.definition_id].source_part_id is not None}
+        generated = {source_by_instance.get(part["part_id"], part["part_id"]): part
+                     for part in geometry.get("parts", [])}
+        project.part_definitions = [item for item in project.part_definitions
+                                    if item.source_part_id is None or item.source_part_id in source_names]
+        surviving = {item.definition_id for item in project.part_definitions}
+        project.instances = [item for item in project.instances if item.definition_id in surviving]
+        definitions = {item.definition_id: item for item in project.part_definitions}
+        for source_id, name in source_names.items():
+            definition = next((item for item in project.part_definitions if item.source_part_id == source_id), None)
+            if definition is None:
+                record = generated.get(source_id)
+                feature_ids = record["feature_ids"] if record else [source_id]
+                definition = PartDefinition(definition_id=source_id, name=name, kind=source_kinds[source_id],
+                                            source_part_id=source_id, source_feature_ids=feature_ids,
+                                            manufacturing=DesignService._part_material_default(project)
+                                            if source_kinds[source_id] == "manufactured" else None)
+                project.part_definitions.append(definition)
+                project.instances.append(PartInstance(instance_id=source_id, definition_id=source_id, name=name))
+            elif source_id in generated:
+                definition.name = name
+                definition.source_feature_ids = generated[source_id]["feature_ids"]
+        existing_imports = {(item.import_id, item.source_node_id) for item in project.part_definitions if item.import_id}
+        for node in imported_nodes or []:
+            key = (node["import_id"], node["source_node_id"])
+            if key in existing_imports:
+                continue
+            project.part_definitions.append(PartDefinition(
+                definition_id=node["definition_id"], name=node["name"], kind=node["kind"],
+                import_id=node["import_id"], source_node_id=node["source_node_id"],
+                source_has_geometry=node["source_has_geometry"],
+            ))
+            project.instances.append(PartInstance(
+                instance_id=node["instance_id"], definition_id=node["definition_id"], name=node["name"],
+                pose=Pose.model_validate(node["pose"]), parent_instance_id=node.get("parent_instance_id"),
+            ))
+            existing_imports.add(key)
+
+    async def create(self, name="工业控制器外壳", owner_id=None, template_id="enclosure", request_text=""):
+        if template_id == "enclosure":
+            project = default_project(name)
+        elif template_id == "blank":
+            brief = analyze_design_brief(request_text, template_id)
+            project = Project(name=name, template_id=template_id, design_brief=brief,
+                              spec=Specification(product_category="mechanical_assembly", process="unspecified",
+                                                 material=Material(name="待确认", density_g_cm3=None, price_per_kg=None),
+                                                 unknowns=brief.clarification_questions),
+                              rule_set=ManufacturingRuleSet(process="unspecified", material="待确认",
+                                                            source="空白项目；材料与工艺待需求澄清"))
+        else:
+            raise DesignError("invalid_project_template", "项目模板必须是 blank 或 enclosure", 422)
+        project.template_id = template_id
+        project.design_brief = analyze_design_brief(request_text, template_id)
+        project.spec.unknowns = list(dict.fromkeys(project.spec.unknowns + project.design_brief.clarification_questions))
+        message = "创建空白项目并记录需求" if template_id == "blank" else "创建初始参数化外壳并记录需求"
+        project.history.append({"version": 1, "at": now(), "actor": "user", "tool": "create_project", "message": message})
+        project, directory = await self.compute(project, [f.feature_id for f in project.features])
+        try:
+            self.store.save(project, 0, directory, "创建项目", owner_id=owner_id)
+        except Exception:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+        self.store.log(project.id, "user", "create_project", 1, "success", message)
+        return project
+
+    async def import_step(self, project_id, expected_version, original_name, chunks, assumed_unit="MM", actor_user_id=None):
+        if actor_user_id and not self.store.can_write_project(project_id, actor_user_id):
+            raise DesignError("permission_revoked", "项目写入权限已撤销", 403)
+        project = self.store.assert_version(project_id, expected_version)
+        if len(project.step_imports) >= 8:
+            raise DesignError("step_import_limit", "单个项目最多保留 8 个 STEP 源文件", 422)
+        with tempfile.TemporaryDirectory(prefix="step-upload-", dir=self.store.artifacts) as staging:
+            source, size, digest = await _write_step_upload(original_name, chunks, Path(staging))
+            if sum(item.size for item in project.step_imports) + size > 100 * 1024 * 1024:
+                raise DesignError("step_storage_limit", "单个项目的 STEP 源文件总计不能超过 100 MB", 413)
+            import_id = uuid4().hex
+            file_name = f"step-{import_id}.step"
+            project.step_imports.append(StepImport(
+                import_id=import_id, original_name=original_name, file_name=file_name,
+                source_version=expected_version + 1, size=size, sha256=digest,
+                assumed_unit=assumed_unit,
+            ))
+            project.ai_paused = True
+            project = await self.commit(
+                project, expected_version, set(), "import_step", "user",
+                f"导入 STEP：{original_name}", actor_user_id=actor_user_id,
+                input_files={file_name: source},
+            )
+            return project, {"import_id": import_id, "version": project.current_version}
+
+    async def create_from_step(self, name, original_name, chunks, assumed_unit="MM", owner_id=None):
+        with tempfile.TemporaryDirectory(prefix="step-upload-", dir=self.store.artifacts) as staging:
+            source, size, digest = await _write_step_upload(original_name, chunks, Path(staging))
+            import_id = uuid4().hex
+            file_name = f"step-{import_id}.step"
+            project = Project(
+                name=name or Path(original_name).stem[:100] or "STEP 导入项目", template_id="step_import",
+                design_brief=analyze_design_brief(f"从 STEP 文件 {original_name} 导入装配。", "step_import"), features=[],
+                spec=Specification(product_category="mechanical_assembly", process="unspecified",
+                                   unknowns=["导入 STEP 的材料、制造工艺和参数化历史未验证"]),
+                rule_set=ManufacturingRuleSet(process="unspecified", material="未指定",
+                                              source="导入的 STEP 装配；制造工艺和材料属性未知"),
+                step_imports=[StepImport(
+                    import_id=import_id, original_name=original_name, file_name=file_name,
+                    source_version=1, size=size, sha256=digest, assumed_unit=assumed_unit,
+                )],
+                history=[{"version": 1, "at": now(), "actor": "user", "tool": "import_step",
+                          "message": f"从 STEP 创建项目：{original_name}"}],
+            )
+            project.spec.unknowns = list(dict.fromkeys(project.spec.unknowns + project.design_brief.clarification_questions))
+            project, directory = await self.compute(project, [], input_files={file_name: source})
+            try:
+                message = f"从 STEP 创建项目：{original_name}"
+                self.store.save(project, 0, directory, message, owner_id=owner_id,
+                                audit=("user", "import_step", "success", message))
+            except Exception:
+                shutil.rmtree(directory, ignore_errors=True)
+                raise
+            return project
+
+    async def commit(self, project, expected_version, changed, tool, actor, message, history_extra=None,
+                     recompute=True, actor_user_id=None, task_context=None, input_files=None):
+        if actor_user_id and not self.store.can_write_project(project.id, actor_user_id):
+            raise DesignError("permission_revoked", "项目写入权限已撤销", 403)
+        project.current_version = expected_version + 1
+        dirty = invalidated_features(project.features, set(changed))
+        for f in project.features:
+            if f.feature_id in dirty:
+                f.status = "dirty"
+        event = {"version": project.current_version, "at": now(), "actor": actor, "tool": tool, "message": message, "invalidated_feature_ids": dirty}
+        if history_extra:
+            event.update(history_extra)
+        project.history.append(event)
+        if recompute:
+            project, directory = await self.compute(project, dirty, input_files=input_files)
+        else:
+            if project.geometry is None and (project.features or project.step_imports):
+                raise DesignError("geometry_missing", "当前项目没有可绑定到新版本的有效 CAD 几何", 409)
+            if project.geometry is None:
+                directory = self.store.artifacts / str(uuid4())
+                directory.mkdir()
+            else:
+                project.geometry["design_version"] = project.current_version
+                if isinstance(project.geometry.get("flat_pattern"), dict):
+                    project.geometry["flat_pattern"]["design_version"] = project.current_version
+                if isinstance(project.geometry.get("fdm_print"), dict):
+                    project.geometry["fdm_print"]["design_version"] = project.current_version
+                for exported in project.geometry.get("part_fdm_exports", []):
+                    exported["design_version"] = project.current_version
+                for exported in project.geometry.get("part_cnc_exports", []):
+                    exported["design_version"] = project.current_version
+                for exported in project.geometry.get("part_sheet_exports", []):
+                    exported["design_version"] = project.current_version
+                    exported["flat_pattern"]["design_version"] = project.current_version
+                for check in project.checks:
+                    check["design_version"] = project.current_version
+                directory = self.store.artifact_dir(project.id, expected_version)
+        if actor_user_id and not self.store.can_write_project(project.id, actor_user_id):
+            if recompute:
+                shutil.rmtree(directory, ignore_errors=True)
+            raise DesignError("permission_revoked", "项目写入权限已撤销；本次结果未提交", 403)
+        try:
+            audit = (actor, tool, "success", message)
+            store_task_context = None if task_context is None else (
+                task_context["task_id"], task_context["worker_id"], task_context["step_key"], task_context["result"])
+            self.store.save(project, expected_version, directory, message, audit=audit, task_context=store_task_context)
+        except Exception:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+        return project
+
+    def _apply_change(self, project, tool, args, actor):
+        changed = set()
+        if tool == "update_design_spec":
+            project.spec = Specification.model_validate(merge_patch(project.spec.model_dump(), args.patch))
+            project.rule_set.process = project.spec.process
+        elif tool == "update_design_brief":
+            current_brief = project.design_brief or analyze_design_brief("", "step_import" if project.step_imports else project.template_id)
+            previous_questions = set(current_brief.clarification_questions)
+            request_text = args.request_text if args.request_text is not None else current_brief.request_text
+            template_id = "step_import" if project.step_imports else project.template_id
+            brief = analyze_design_brief(request_text, template_id)
+            if request_text == current_brief.request_text:
+                answered = [item for item in current_brief.extracted_requirements
+                            if item.category == "clarification" and " 答复：" in item.value]
+                answered_questions = {item.value.split(" 答复：", 1)[0] for item in answered}
+                brief.extracted_requirements.extend(answered)
+                brief.clarification_questions = [question for question in brief.clarification_questions
+                                                 if question not in answered_questions]
+            if set(args.answers) - set(brief.clarification_questions):
+                raise DesignError("unknown_clarification", "回答必须对应当前未解决的问题", 422)
+            for question, answer in args.answers.items():
+                if not answer.strip() or len(answer) > 1000:
+                    raise DesignError("invalid_clarification", "澄清回答不能为空且最多 1000 字", 422)
+                brief.extracted_requirements.append(ExtractedRequirement(
+                    category="clarification", value=f"{question} 答复：{answer.strip()}"))
+                brief.clarification_questions.remove(question)
+            if actor != "user" and args.confirmed_assumptions:
+                raise DesignError("confirmation_required", "模板假设只能由用户明确确认", 403)
+            if args.confirmed_assumptions is not None and set(args.confirmed_assumptions) - set(brief.assumptions):
+                raise DesignError("unknown_assumption", "只能确认当前需求记录中的模板假设", 422)
+            project.design_brief = brief
+            retained = [item for item in project.spec.unknowns if item not in previous_questions]
+            project.spec.unknowns = retained + brief.clarification_questions
+            if args.confirmed_assumptions is not None:
+                managed_assumptions = set(brief.assumptions)
+                unrelated = [item for item in project.spec.confirmed_assumptions if item not in managed_assumptions]
+                project.spec.confirmed_assumptions = list(dict.fromkeys(unrelated + args.confirmed_assumptions))
+        elif tool == "create_sketch":
+            if any(sketch.sketch_id == args.sketch.sketch_id for sketch in project.sketches):
+                raise DesignError("sketch_exists", "草图标识已存在", 409)
+            project.sketches.append(args.sketch)
+        elif tool == "create_feature":
+            feature = Feature.model_validate(args.feature.model_dump(exclude_none=True))
+            project.features.append(feature)
+            changed.add(feature.feature_id)
+        elif tool in ("update_feature_parameters", "delete_feature"):
+            feature = next((f for f in project.features if f.feature_id == args.feature_id), None)
+            if not feature:
+                raise DesignError("feature_not_found", "指定特征不存在", 404)
+            if tool == "delete_feature":
+                if actor != "user":
+                    raise DesignError("confirmation_required", "AI 不可自行确认删除，请由用户在编辑器中确认", 403)
+                if any(feature.feature_id in f.depends_on for f in project.features):
+                    raise DesignError("has_dependents", "该特征被其他特征依赖；不能删除")
+                project.features.remove(feature)
+                project.locked_parameters = [path for path in project.locked_parameters if not path.startswith(f"{feature.feature_id}.")]
+            else:
+                locked = [name for name, value in args.parameters.items()
+                          if name in feature.parameters and f"{feature.feature_id}.{name}" in project.locked_parameters
+                          and feature.parameters[name] != value]
+                if actor == "ai" and locked:
+                    raise DesignError("parameter_locked", f"这些参数已由用户锁定：{', '.join(locked)}", 409)
+                data = feature.model_dump()
+                data.update(parameters=merge_patch(feature.parameters, args.parameters), modified_at=now())
+                project.features[project.features.index(feature)] = Feature.model_validate(data)
+            changed.add(feature.feature_id)
+        elif tool == "recompute_model":
+            changed = {feature.feature_id for feature in project.features}
+        elif tool in ("create_part_instance", "update_part_instance_pose", "delete_part_instance"):
+            self._apply_part_instance_change(project, tool, args, actor)
+        elif tool in MECHANISM_WRITES:
+            self._apply_mechanism_change(project, tool, args, actor)
+        return changed
+
+    @staticmethod
+    def _invalidate_datum_joints(project, definition_id, datum_id, reason):
+        instances = {item.instance_id: item for item in project.instances}
+        for joint in project.joints:
+            if joint.status != "valid":
+                continue
+            parent = instances.get(joint.parent_instance_id)
+            child = instances.get(joint.child_instance_id)
+            if ((parent and parent.definition_id == definition_id and joint.parent_datum_id == datum_id)
+                    or (child and child.definition_id == definition_id and joint.child_datum_id == datum_id)):
+                joint.status, joint.invalid_reason = "invalid", reason
+
+    @classmethod
+    def _apply_mechanism_change(cls, project, tool, args, actor):
+        if tool in ("create_datum", "update_datum", "delete_datum"):
+            definition = next((item for item in project.part_definitions if item.definition_id == args.definition_id), None)
+            if definition is None:
+                raise DesignError("part_definition_not_found", "指定零件定义不存在", 404)
+            if definition.kind == "reference":
+                raise DesignError("part_geometry_missing", "基准只能属于有实体的零件", 409)
+            datum_id = args.datum.datum_id if hasattr(args, "datum") else args.datum_id
+            existing = next((item for item in definition.datums if item.datum_id == datum_id), None)
+            if tool == "create_datum":
+                if args.datum.status != "valid":
+                    raise DesignError("invalid_datum", "新建基准必须有效", 422)
+                if existing is not None:
+                    raise DesignError("datum_exists", "基准标识已存在", 409)
+                definition.datums.append(args.datum)
+            elif existing is None:
+                raise DesignError("datum_not_found", "指定零件基准不存在", 404)
+            elif tool == "update_datum":
+                if args.datum.status != "valid":
+                    raise DesignError("invalid_datum", "用户编辑不能手动伪造失效基准", 422)
+                if args.datum.kind != existing.kind:
+                    cls._invalidate_datum_joints(project, definition.definition_id, datum_id,
+                                                 "基准类型已改变，请为关节重新指定基准")
+                definition.datums[definition.datums.index(existing)] = args.datum
+            else:
+                if actor != "user":
+                    raise DesignError("confirmation_required", "AI 不可自行确认删除基准", 403)
+                cls._invalidate_datum_joints(project, definition.definition_id, datum_id,
+                                             "关节所引用的基准已删除，请重新指定")
+                definition.datums.remove(existing)
+            return
+
+        if tool in ("create_joint", "update_joint"):
+            joint = args.joint
+            if joint.status != "valid":
+                raise DesignError("invalid_joint", "用户创建或编辑的关节必须有效", 422)
+            existing = next((item for item in project.joints if item.joint_id == joint.joint_id), None)
+            if tool == "create_joint":
+                if existing is not None:
+                    raise DesignError("joint_exists", "关节标识已存在", 409)
+                project.joints.append(joint)
+            elif existing is None:
+                raise DesignError("joint_not_found", "指定关节不存在", 404)
+            else:
+                project.joints[project.joints.index(existing)] = joint
+            return
+
+        if actor != "user":
+            raise DesignError("confirmation_required", "AI 不可自行确认删除关节", 403)
+        existing = next((item for item in project.joints if item.joint_id == args.joint_id), None)
+        if existing is None:
+            raise DesignError("joint_not_found", "指定关节不存在", 404)
+        project.joints.remove(existing)
+
+    @staticmethod
+    def _apply_part_instance_change(project, tool, args, actor):
+        if tool == "create_part_instance":
+            if len(project.instances) >= 128:
+                raise DesignError("assembly_limit", "单个装配最多支持 128 个零件实例", 422)
+            definition = next((item for item in project.part_definitions if item.definition_id == args.definition_id), None)
+            if definition is None:
+                raise DesignError("part_definition_not_found", "指定零件定义不存在", 404)
+            if definition.source_part_id is None and not definition.source_has_geometry:
+                raise DesignError("part_geometry_missing", "该零件定义没有可重建的 CAD 几何", 409)
+            if any(item.instance_id == args.instance_id for item in project.instances):
+                raise DesignError("part_instance_exists", "实例标识已存在", 409)
+            source = next((item for item in project.instances if item.definition_id == definition.definition_id), None)
+            parent_id = args.parent_instance_id if args.parent_instance_id is not None else (source.parent_instance_id if source and definition.import_id else None)
+            if definition.import_id and parent_id is not None:
+                parent = next((item for item in project.instances if item.instance_id == parent_id), None)
+                parent_definition = next((item for item in project.part_definitions if parent and item.definition_id == parent.definition_id), None)
+                if parent_definition is None or parent_definition.import_id != definition.import_id:
+                    raise DesignError("invalid_instance_parent", "导入零件必须放在同一 STEP 文件的装配节点下", 422)
+            if not definition.import_id and parent_id is not None:
+                raise DesignError("invalid_instance_parent", "参数化项目零件不能嵌入 STEP 装配节点", 422)
+            pose = args.pose or (source.pose.model_copy(deep=True) if source and definition.import_id else Pose())
+            project.instances.append(PartInstance(instance_id=args.instance_id, definition_id=definition.definition_id,
+                                                  name=args.name, pose=pose, parent_instance_id=parent_id))
+            return
+        instance = next((item for item in project.instances if item.instance_id == args.instance_id), None)
+        if instance is None:
+            raise DesignError("part_instance_not_found", "指定零件实例不存在", 404)
+        if tool == "update_part_instance_pose":
+            instance.pose = args.pose
+            return
+        if actor != "user":
+            raise DesignError("confirmation_required", "AI 不可自行确认删除零件实例", 403)
+        descendants = {instance.instance_id}
+        while True:
+            children = {item.instance_id for item in project.instances
+                        if item.parent_instance_id in descendants and item.instance_id not in descendants}
+            if not children:
+                break
+            descendants.update(children)
+        definitions = {item.definition_id: item for item in project.part_definitions}
+        if any(feature.target_definition_id in {project_instance.definition_id for project_instance in project.instances
+                                                if project_instance.instance_id in descendants}
+               for feature in project.features):
+            raise DesignError("part_in_use", "该实例或其子件已有附加特征，不能删除", 409)
+        definition = definitions[instance.definition_id]
+        source = next((item for item in project.features if item.feature_id == definition.source_part_id), None)
+        if source and source.type == "shell" and sum(item.definition_id == definition.definition_id for item in project.instances) == 1:
+            raise DesignError("required_shell_instance", "不能删除项目唯一的壳体实例", 409)
+        for joint in project.joints:
+            if joint.status == "valid" and (joint.parent_instance_id in descendants or joint.child_instance_id in descendants):
+                joint.status, joint.invalid_reason = "invalid", "关节连接的零件实例已删除，请重新指定连接对象"
+        project.instances = [item for item in project.instances if item.instance_id not in descendants]
+
+    @staticmethod
+    def _apply_part_manufacturing(project, args):
+        definition = next((item for item in project.part_definitions if item.definition_id == args.definition_id), None)
+        if definition is None:
+            raise DesignError("part_definition_not_found", "指定零件定义不存在", 404)
+        if definition.kind == "reference" or (definition.source_part_id is None and not definition.source_has_geometry):
+            raise DesignError("part_geometry_missing", "制造工艺只能绑定有几何的实体零件", 409)
+        if args.material_id is None:
+            if args.sheet_metal_bend_data is not None:
+                raise DesignError("invalid_manufacturing_settings", "清除材料时不能附带钣金折弯资料", 422)
+            definition.manufacturing = None
+            if definition.import_id is not None:
+                definition.kind = "purchased"
+        else:
+            material = next((item for item in material_catalog() if item.material_id == args.material_id), None)
+            if material is None:
+                raise DesignError("material_not_found", "材料目录中不存在该材料", 404)
+            definition.kind = "manufactured"
+            definition.manufacturing = ManufacturingSettings(
+                process=material.process, material=material.model_copy(deep=True),
+                sheet_metal_bend_data=args.sheet_metal_bend_data,
+            )
+        return definition
+
+    @staticmethod
+    def _batch_replay(project, expected_version, key_hash, request_hash):
+        events = [event for event in project.history if event.get("idempotency_key_sha256") == key_hash]
+        if not events:
+            return None
+        event = events[-1]
+        if event.get("source_version") != expected_version or event.get("request_sha256") != request_hash:
+            raise DesignError("idempotency_conflict", "该幂等键已用于另一项设计变更", 409)
+        version, changed = event.get("version"), event.get("changed_feature_ids")
+        if type(version) is not int or version != expected_version + 1 or not isinstance(changed, list) or not all(isinstance(item, str) for item in changed):
+            raise DesignError("invalid_snapshot", "批量变更的幂等记录无效", 500)
+        return {"changed_feature_ids": changed, "version": version, "replayed": True}
+
+    async def apply_design_changes(self, project_id, expected_version, args, actor="user", actor_user_id=None,
+                                   task_context=None, history_extra=None):
+        key_hash = hashlib.sha256(args.idempotency_key.encode("utf-8")).hexdigest()
+        parsed = [(change.tool, TOOL_ARGUMENTS[change.tool].model_validate(change.arguments)) for change in args.changes]
+        request = {"source_version": expected_version, "actor": actor,
+                   "changes": [change.model_dump(mode="json") for change in args.changes]}
+        try:
+            request_json = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError):
+            raise DesignError("invalid_parameters", "批量变更参数必须是有限的 JSON 值", 422) from None
+        request_hash = hashlib.sha256(request_json.encode("utf-8")).hexdigest()
+        project = None
+        try:
+            project = self.store.load(project_id)
+            if actor == "ai" and project.ai_paused:
+                raise DesignError("ai_paused", "AI 已暂停，请从当前最新版本恢复后再执行", 409)
+            replay = self._batch_replay(project, expected_version, key_hash, request_hash)
+            if replay is not None:
+                self.store.log(project_id, actor, "apply_design_changes", replay["version"], "success", "幂等重放，未重复修改")
+                return project, replay
+            if project.current_version != expected_version:
+                raise DesignError("version_conflict", "设计已被其他操作修改，请加载最新版本", 409,
+                                  current_version=project.current_version)
+            changed = set()
+            for tool, change_args in parsed:
+                changed.update(self._apply_change(project, tool, change_args, actor))
+            if actor == "user":
+                project.ai_paused = True
+            recompute = not all(tool in MECHANISM_WRITES for tool, _ in parsed)
+            if recompute:
+                project.geometry = None
+            project = Project.model_validate(project.model_dump())
+            result_version = expected_version + 1
+            event_metadata = {
+                "source_version": expected_version,
+                "idempotency_key_sha256": key_hash,
+                "request_sha256": request_hash,
+                "changed_feature_ids": sorted(changed),
+            }
+            if history_extra:
+                event_metadata.update(history_extra)
+            message = f"批量应用 {len(parsed)} 项设计变更"
+            task_result = {"changed_feature_ids": sorted(changed), "version": result_version, "replayed": False}
+            commit_context = None if task_context is None else {**task_context, "result": task_result}
+            # shortcut: concurrent retries may both compute, but the version CAS allows only one commit; add a lease if duplicate compute becomes costly.
+            try:
+                project = await self.commit(project, expected_version, changed, "apply_design_changes", actor,
+                                            message, event_metadata, recompute=recompute,
+                                            actor_user_id=actor_user_id, task_context=commit_context)
+            except DesignError as exc:
+                if exc.code != "version_conflict":
+                    raise
+                latest = self.store.load(project_id)
+                replay = self._batch_replay(latest, expected_version, key_hash, request_hash)
+                if replay is None:
+                    raise
+                self.store.log(project_id, actor, "apply_design_changes", replay["version"], "success", "并发幂等重放，未重复修改")
+                return latest, replay
+            return project, task_result
+        except Exception as exc:
+            if project is not None:
+                message = exc.message if isinstance(exc, DesignError) else "参数校验或内部计算失败，当前版本保持不变"
+                self.store.log(project_id, actor, "apply_design_changes", expected_version, "failed", message)
+            raise
+
+    async def _set_parameter_locks(self, project_id, expected_version, args, actor, actor_user_id=None):
+        if actor != "user":
+            raise DesignError("confirmation_required", "只有用户可以锁定或解锁参数", 403)
+        project = self.store.assert_version(project_id, expected_version)
+        feature = next((item for item in project.features if item.feature_id == args.feature_id), None)
+        if feature is None:
+            raise DesignError("feature_not_found", "指定特征不存在", 404)
+        if len(set(args.parameters)) != len(args.parameters) or any(name not in feature.parameters for name in args.parameters):
+            raise DesignError("invalid_parameter_path", "锁定项必须是该特征当前存在的参数", 422)
+        paths = {f"{feature.feature_id}.{name}" for name in args.parameters}
+        current = set(project.locked_parameters)
+        project.locked_parameters = sorted(current | paths if args.locked else current - paths)
+        project.ai_paused = True
+        project = await self.commit(project, expected_version, set(), "set_parameter_locks", actor,
+                                    ("锁定" if args.locked else "解锁") + f" {feature.name} 参数",
+                                    {"locked_parameters": project.locked_parameters, "ai_paused": True}, recompute=False,
+                                    actor_user_id=actor_user_id)
+        return project, {"locked_parameters": project.locked_parameters, "ai_paused": True}
+
+    async def apply_candidate(self, project_id, expected_version, args, actor="user", actor_user_id=None,
+                              task_context=None):
+        if actor != "user" and actor != "ai":
+            raise DesignError("confirmation_required", "方案候选只能由用户明确应用", 403)
+        if actor_user_id and not self.store.can_write_project(project_id, actor_user_id):
+            raise DesignError("permission_revoked", "项目写入权限已撤销", 403)
+        run = self.store.load_run(project_id, args.run_id)
+        if run.get("project_id") != project_id or run.get("design_version") != expected_version:
+            raise DesignError("stale_candidates", "候选方案属于旧版本，请重新生成", 409)
+        input_fields = ("project_id", "design_version", "source_project_sha256", "seed", "count",
+                        "algorithm", "variables", "constraints", "objective_definitions", "objective_weights",
+                        "analysis_constraints")
+        if (run.get("algorithm") != "random_sampling" or run.get("count") != len(run.get("candidates", []))
+                or run.get("input_sha256") != _json_sha256({key: run.get(key) for key in input_fields})):
+            raise DesignError("invalid_candidate", "候选搜索输入摘要无效", 409)
+        candidate_run_sha = _json_sha256(run)
+        latest = self.store.load(project_id)
+        prior = next((event for event in reversed(latest.history)
+                      if event.get("candidate_run_id") == args.run_id
+                      and event.get("candidate_id") == args.candidate_id
+                      and event.get("candidate_run_sha256") == candidate_run_sha
+                      and event.get("source_version") == expected_version), None)
+        if prior is not None:
+            return latest, {"changed_feature_ids": prior.get("changed_feature_ids", []),
+                            "version": prior["version"], "replayed": True,
+                            "changed_joint_ids": prior.get("changed_joint_ids", []),
+                            "candidate_run_id": args.run_id, "candidate_id": args.candidate_id}
+        candidate = next((item for item in run.get("candidates", [])
+                          if item.get("candidate_id") == args.candidate_id), None)
+        if candidate is None:
+            raise DesignError("candidate_not_found", "候选方案不存在", 404)
+        snapshot = candidate.get("project")
+        if not candidate.get("feasible") or not isinstance(snapshot, dict):
+            raise DesignError("candidate_infeasible", "不可行候选不能应用", 409)
+        project = self.store.assert_version(project_id, expected_version)
+        source_project_sha = _json_sha256(project.model_dump(mode="json"))
+        if (run.get("source_project_sha256") != source_project_sha
+                or snapshot.get("id") != project.id or snapshot.get("current_version") != expected_version
+                or snapshot.get("schema_version") != project.schema_version
+                or candidate.get("candidate_sha256") != _json_sha256(snapshot)):
+            raise DesignError("invalid_candidate", "候选完整设计快照与来源项目修订不匹配", 409)
+        candidate_project = Project.model_validate(snapshot)
+        candidate_features = {feature.feature_id: feature for feature in candidate_project.features}
+        source_features = {feature.feature_id: feature for feature in project.features}
+        candidate_joints = {joint.joint_id: joint for joint in candidate_project.joints}
+        source_joints = {joint.joint_id: joint for joint in project.joints}
+        shell = next((feature for feature in candidate_project.features if feature.type == "shell"), None)
+        source_shell = next((feature for feature in project.features if feature.type == "shell"), None)
+        if shell is None or source_shell is None or shell.feature_id != source_shell.feature_id:
+            raise DesignError("invalid_candidate", "候选 shell 来源特征与当前项目不匹配", 409)
+        preview = candidate.get("geometry")
+        checks = candidate.get("checks", [])
+        variables = run["variables"]
+        analysis_constraints = run.get("analysis_constraints")
+        analysis_results = candidate.get("analysis_results", {})
+        if not isinstance(analysis_constraints, dict) or not isinstance(analysis_results, dict):
+            raise DesignError("invalid_candidate", "候选分析约束摘要无效", 409)
+        dynamics_constraint = analysis_constraints.get("dynamics_run_id")
+        if dynamics_constraint:
+            dynamics_result = analysis_results.get("dynamics", {})
+            if (not isinstance(dynamics_result, dict)
+                    or dynamics_result.get("source_run_id") != dynamics_constraint
+                    or dynamics_result.get("status") != "clear"
+                    or dynamics_result.get("coverage_complete") is not True
+                    or not isinstance(dynamics_result.get("input_sha256"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", dynamics_result.get("input_sha256", ""))):
+                raise DesignError("invalid_candidate", "候选未通过同版 Chrono 硬约束", 409)
+        static_constraint = analysis_constraints.get("static_run_id")
+        if static_constraint:
+            static_result = analysis_results.get("static", {})
+            limit = analysis_constraints.get("static_max_von_mises_mpa")
+            if (not isinstance(static_result, dict)
+                    or not isinstance(limit, (int, float)) or isinstance(limit, bool)
+                    or not math.isfinite(limit) or limit <= 0
+                    or static_result.get("source_run_id") != static_constraint
+                    or static_result.get("status") != "passed"
+                    or static_result.get("limit_mpa") != limit
+                    or not isinstance(static_result.get("maximum_von_mises_mpa"), (int, float))
+                    or isinstance(static_result.get("maximum_von_mises_mpa"), bool)
+                    or static_result["maximum_von_mises_mpa"] > limit
+                    or not isinstance(static_result.get("input_sha256"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", static_result.get("input_sha256", ""))):
+                raise DesignError("invalid_candidate", "候选未通过同版 CalculiX 硬约束", 409)
+        variable_values = candidate.get("variable_values")
+        expected_values = {}
+        for path in variables:
+            parts = path.split(".")
+            if len(parts) == 4 and parts[0] == "joint" and parts[2:] == ["drive", "value"]:
+                joint = candidate_joints.get(parts[1])
+                if joint is None or joint.drive is None:
+                    raise DesignError("invalid_candidate", "候选变量没有对应的关节驱动", 409)
+                expected_values[path] = joint.drive.value
+            else:
+                feature_id, parameter_name = path.rsplit(".", 1)
+                feature = candidate_features.get(feature_id)
+                if feature is None or parameter_name not in feature.parameters:
+                    raise DesignError("invalid_candidate", "候选变量没有对应的设计参数", 409)
+                expected_values[path] = feature.parameters[parameter_name]
+        if (candidate.get("parameters") != shell.parameters or variable_values != expected_values
+                or set(candidate_features) != set(source_features)
+                or set(candidate_joints) != set(source_joints)
+                or not isinstance(preview, dict) or preview.get("design_version") != expected_version
+                or preview.get("exact", {}).get("valid") is not True
+                or candidate.get("failures") or hard_failures(checks)
+                or any(item.get("design_version") != expected_version for item in checks)):
+            raise DesignError("invalid_candidate", "候选 CAD preview、参数和同版硬约束记录不一致", 409)
+        changes = []
+        changed_joint_ids = []
+        for feature_id, source in source_features.items():
+            target = candidate_features[feature_id]
+            changed_parameters = {name: value for name, value in target.parameters.items()
+                                  if source.parameters.get(name) != value}
+            if not changed_parameters:
+                continue
+            if any(f"{feature_id}.{name}" not in variables for name in changed_parameters):
+                raise DesignError("invalid_candidate", "候选修改了搜索范围之外的设计参数", 409)
+            if actor == "ai":
+                locked = [name for name in changed_parameters
+                          if f"{feature_id}.{name}" in project.locked_parameters]
+                if locked:
+                    raise DesignError("parameter_locked", f"候选修改了锁定参数：{', '.join(locked)}", 409)
+            changes.append(DesignChange(
+                tool="update_feature_parameters",
+                arguments={"feature_id": feature_id, "parameters": changed_parameters},
+            ))
+        for joint_id, source in source_joints.items():
+            target = candidate_joints[joint_id]
+            if target == source:
+                continue
+            path = f"joint.{joint_id}.drive.value"
+            normalized_target = target.model_dump(mode="json")
+            normalized_source = source.model_dump(mode="json")
+            if source.drive is None or target.drive is None or path not in variables:
+                raise DesignError("invalid_candidate", "候选修改了搜索范围之外的关节", 409)
+            normalized_target["drive"]["value"] = normalized_source["drive"]["value"]
+            if normalized_target != normalized_source:
+                raise DesignError("invalid_candidate", "候选修改了关节驱动值以外的数据", 409)
+            changes.append(DesignChange(tool="update_joint", arguments={"joint": target.model_dump(mode="json")}))
+            changed_joint_ids.append(joint_id)
+        if not changes:
+            raise DesignError("candidate_unchanged", "候选方案没有可应用的参数变化", 409)
+        result = await self.apply_design_changes(
+            project_id, expected_version,
+            ApplyDesignChangesArguments(idempotency_key=f"apply-candidate:{args.run_id}:{args.candidate_id}",
+                                         changes=changes),
+            actor, actor_user_id, task_context,
+            {"candidate_run_id": args.run_id, "candidate_id": args.candidate_id,
+             "candidate_run_sha256": candidate_run_sha, "changed_joint_ids": changed_joint_ids},
+        )
+        return result[0], {**result[1], "candidate_run_id": args.run_id,
+                           "candidate_id": args.candidate_id, "changed_joint_ids": changed_joint_ids}
+
+    async def resume_ai(self, project_id, expected_version, actor_user_id=None):
+        project = self.store.assert_version(project_id, expected_version)
+        if not project.ai_paused:
+            raise DesignError("ai_not_paused", "AI 当前没有暂停", 409)
+        project.ai_paused = False
+        return await self.commit(project, expected_version, set(), "resume_agent", "user", "从当前最新版本恢复 AI",
+                                 {"locked_parameters": project.locked_parameters, "ai_paused": False}, recompute=False,
+                                 actor_user_id=actor_user_id)
+
+    async def tool(self, project_id, tool, expected_version, arguments, actor="user", actor_user_id=None, task_context=None):
+        if tool not in TOOL_ARGUMENTS:
+            raise DesignError("unknown_tool", f"不支持工具 {tool}")
+        args = TOOL_ARGUMENTS[tool].model_validate(arguments)
+        if tool == "set_parameter_locks":
+            return await self._set_parameter_locks(project_id, expected_version, args, actor, actor_user_id)
+        if tool == "apply_design_changes":
+            return await self.apply_design_changes(project_id, expected_version, args, actor, actor_user_id, task_context)
+        if tool == "apply_candidate":
+            try:
+                return await self.apply_candidate(project_id, expected_version, args, actor, actor_user_id, task_context)
+            except Exception as exc:
+                message = exc.message if isinstance(exc, DesignError) else "候选方案未提交，当前版本保持不变"
+                self.store.log(project_id, actor, tool, expected_version, "failed", message)
+                raise
+        if actor_user_id and not self.store.can_write_project(project_id, actor_user_id):
+            raise DesignError("permission_revoked", "项目写入权限已撤销", 403)
+        if actor == "ai":
+            current = self.store.load(project_id)
+            if current.ai_paused:
+                raise DesignError("ai_paused", "AI 已暂停，请从当前最新版本恢复后再执行", 409)
+        project = self.store.assert_version(project_id, expected_version)
+        def read_result(result):
+            self.store.log(project_id, actor, tool, expected_version, "success", "读取当前版本的设计数据或检查结果")
+            return project, result
+        try:
+            if tool == "get_capabilities":
+                return read_result({"features": {name: parameters.model_json_schema() for name, parameters in sorted(PARAMETERS.items())},
+                                    "tools": [name for name in TOOL_ARGUMENTS if name not in
+                                              ("delete_feature", "delete_part_instance", "delete_datum", "delete_joint",
+                                               "set_parameter_locks", "update_part_manufacturing")]})
+            if tool == "get_design_spec":
+                return read_result(project.spec.model_dump())
+            if tool == "get_design_brief":
+                return read_result({"design_brief": project.design_brief.model_dump() if project.design_brief else None,
+                                    "unknowns": project.spec.unknowns,
+                                    "confirmed_assumptions": project.spec.confirmed_assumptions})
+            if tool == "list_features":
+                return read_result([f.model_dump() for f in project.features])
+            if tool == "list_sketches":
+                return read_result([sketch.model_dump() for sketch in project.sketches])
+            if tool == "list_assembly":
+                return read_result({"part_definitions": [part.model_dump() for part in project.part_definitions],
+                                    "instances": [instance.model_dump() for instance in project.instances],
+                                    "joints": [joint.model_dump() for joint in project.joints],
+                                    "joint_topology": joint_topology(project.instances, project.joints)})
+            if tool == "inspect_geometry":
+                return read_result(project.geometry)
+            if tool == "run_manufacturing_checks":
+                return read_result(run_checks(project))
+            if tool == "generate_candidate":
+                if actor != "user" and (args.dynamics_run_id or args.static_run_id):
+                    raise DesignError("confirmation_required", "只有用户可以选择分析作为候选硬约束", 403)
+                return project, await self.optimize(project, args.seed, args.count, actor, args)
+            if tool == "compare_candidates":
+                run = self.store.load_run(project_id, args.run_id)
+                if run["design_version"] != expected_version:
+                    raise DesignError("stale_candidates", "候选方案属于旧版本，请重新生成", 409)
+                return read_result(run)
+            if tool == "create_sketch":
+                sketch = args.sketch
+                if any(item.sketch_id == sketch.sketch_id for item in project.sketches):
+                    raise DesignError("sketch_exists", "草图标识已存在", 409)
+                project.sketches.append(sketch)
+            elif tool == "update_sketch":
+                sketch = args.sketch
+                index = next((i for i, item in enumerate(project.sketches) if item.sketch_id == sketch.sketch_id), None)
+                if index is None:
+                    raise DesignError("sketch_not_found", "指定草图不存在", 404)
+                project.sketches[index] = sketch.model_copy(update={"modified_at": now()})
+            if tool in ("create_sketch", "update_sketch"):
+                project = Project.model_validate(project.model_dump())
+                if actor == "user":
+                    project.ai_paused = True
+                result = {"sketch_id": args.sketch.sketch_id, "version": expected_version + 1}
+                commit_context = None if task_context is None else {**task_context, "result": result}
+                project = await self.commit(project, expected_version, set(), tool, actor, args.sketch.name,
+                                            actor_user_id=actor_user_id, task_context=commit_context)
+                return project, result
+            if tool in MECHANISM_WRITES:
+                self._apply_mechanism_change(project, tool, args, actor)
+                project = Project.model_validate(project.model_dump())
+                if actor == "user":
+                    project.ai_paused = True
+                entity_id = (args.datum.datum_id if hasattr(args, "datum") else
+                             args.joint.joint_id if hasattr(args, "joint") else
+                             args.datum_id if hasattr(args, "datum_id") else args.joint_id)
+                result = {"id": entity_id, "version": expected_version + 1}
+                commit_context = None if task_context is None else {**task_context, "result": result}
+                project = await self.commit(project, expected_version, set(), tool, actor, tool.replace("_", " "),
+                                            recompute=False, actor_user_id=actor_user_id,
+                                            task_context=commit_context)
+                return project, result
+            if tool in ("create_part_instance", "update_part_instance_pose", "delete_part_instance"):
+                self._apply_part_instance_change(project, tool, args, actor)
+                if actor == "user":
+                    project.ai_paused = True
+                instance_id = args.instance_id
+                result = {"instance_id": instance_id, "version": expected_version + 1}
+                commit_context = None if task_context is None else {**task_context, "result": result}
+                project = await self.commit(project, expected_version, set(), tool, actor, tool,
+                                            actor_user_id=actor_user_id, task_context=commit_context)
+                return project, result
+            if tool == "update_part_manufacturing":
+                if actor != "user":
+                    raise DesignError("confirmation_required", "零件工艺和材料由用户在目录中选择", 403)
+                definition = self._apply_part_manufacturing(project, args)
+                project.ai_paused = True
+                result = {"definition_id": definition.definition_id,
+                          "process": definition.manufacturing.process if definition.manufacturing else None,
+                          "material_id": definition.manufacturing.material.material_id if definition.manufacturing else None,
+                          "version": expected_version + 1}
+                commit_context = None if task_context is None else {**task_context, "result": result}
+                project = await self.commit(project, expected_version, set(), tool, actor,
+                                            f"更新 {definition.name} 的制造工艺和材料",
+                                            actor_user_id=actor_user_id, task_context=commit_context)
+                return project, result
+            if tool == "export_model":
+                return read_result({"url": f"/api/v1/projects/{project_id}/export/{args.format}?version={expected_version}", "version": expected_version})
+            changed = self._apply_change(project, tool, args, actor)
+            if actor == "user":
+                project.ai_paused = True
+            project = Project.model_validate(project.model_dump())
+            result = {"changed_feature_ids": sorted(changed), "version": expected_version + 1}
+            commit_context = None if task_context is None else {**task_context, "result": result}
+            project = await self.commit(project, expected_version, changed, tool, actor, tool,
+                                        recompute=tool != "update_design_brief",
+                                        actor_user_id=actor_user_id, task_context=commit_context)
+            return project, result
+        except Exception as exc:
+            message = exc.message if isinstance(exc, DesignError) else "参数校验或内部计算失败，当前版本保持不变"
+            self.store.log(project_id, actor, tool, expected_version, "failed", message)
+            raise
+
+    async def restore(self, project_id, expected_version, version, actor_user_id=None):
+        current = self.store.assert_version(project_id, expected_version)
+        restored = self.store.load(project_id, version)
+        restored.history = current.history
+        restored.ai_paused = True
+        return await self.commit(restored, expected_version, [f.feature_id for f in restored.features], "restore_version", "user", f"从 v{version} 恢复为新版本", actor_user_id=actor_user_id)
+
+    def _candidate_analysis_sources(self, project: Project, arguments: CandidateArguments):
+        dynamics_source = dynamics_prepared = static_source = None
+        if arguments.dynamics_run_id:
+            try:
+                dynamics_source = AnalysisRun.model_validate(
+                    self.store.get_analysis_run(project.id, arguments.dynamics_run_id))
+                if (dynamics_source.status != "completed" or dynamics_source.stale
+                        or dynamics_source.design_version != project.current_version):
+                    raise ValueError("所选动力学分析必须已完成且属于当前设计修订")
+                dynamics_prepared = prepare_dynamics(project, dynamics_source.request, dynamics_source.run_id)
+                if (dynamics_source.input_sha256 != dynamics_prepared.input_sha256
+                        or dynamics_source.material_revisions != dynamics_prepared.material_revisions):
+                    raise ValueError("所选动力学分析输入或材料版本已变化")
+            except (DesignError, ValueError, ValidationError) as exc:
+                message = exc.message if isinstance(exc, DesignError) else str(exc)
+                raise DesignError("invalid_analysis_constraint", f"动力学硬约束来源无效：{message}", 409) from None
+        if arguments.static_run_id:
+            try:
+                static_source = StaticAnalysisRun.model_validate(
+                    self.store.get_static_analysis_run(project.id, arguments.static_run_id))
+                if (static_source.status != "completed" or static_source.stale
+                        or static_source.design_version != project.current_version
+                        or static_source.result is None or static_source.input_sha256 is None):
+                    raise ValueError("所选静力分析必须已完成且属于当前设计修订")
+                validate_static_request(project, static_source.request)
+                snapshot = static_source.request.dynamics_snapshot
+                if snapshot is not None and (
+                        dynamics_source is None or snapshot.run_id != dynamics_source.run_id):
+                    raise ValueError("此静力模板引用的动力学分析也必须作为候选硬约束选择")
+                if static_source.result.material_revision != static_source.material_revisions.get(
+                        static_source.request.instance_id):
+                    raise ValueError("所选静力分析的材料版本摘要不匹配")
+            except (DesignError, ValueError, ValidationError) as exc:
+                message = exc.message if isinstance(exc, DesignError) else str(exc)
+                raise DesignError("invalid_analysis_constraint", f"静力硬约束来源无效：{message}", 409) from None
+        return dynamics_source, dynamics_prepared, static_source
+
+    async def _run_candidate_dynamics(self, project: Project, source: AnalysisRun, deadline: float):
+        run_id = str(uuid4())
+        prepared = prepare_dynamics(project, source.request, run_id)
+
+        async def execute():
+            async with self.analysis_slot:
+                result = await run_chrono(self.store.artifacts, prepared.payload)
+                trajectory = await self._check_dynamics_trajectory(
+                    project, project.current_version, run_id, result.samples, prepared.trajectory_options)
+            result = result.model_copy(update={"trajectory": trajectory})
+            run = AnalysisRun(
+                run_id=run_id, project_id=project.id, user_id=source.user_id,
+                design_version=project.current_version, status="completed", request=source.request,
+                input_sha256=prepared.input_sha256, material_revisions=prepared.material_revisions,
+                result=result, created_at=now(), updated_at=now(),
+            )
+            summary = {"source_run_id": source.run_id, "input_sha256": prepared.input_sha256,
+                       "trajectory_status": trajectory.status, "coverage_complete": trajectory.coverage_complete,
+                       "checked_sample_count": trajectory.checked_sample_count,
+                       "final_time_s": trajectory.final_time_s}
+            return run, prepared, summary
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("候选分析超过 300 秒总预算")
+        return await asyncio.wait_for(execute(), timeout=remaining)
+
+    async def _run_candidate_static(self, project: Project, source: StaticAnalysisRun,
+                                    dynamics_run: AnalysisRun | None, dynamics_prepared,
+                                    deadline: float):
+        request = source.request
+        dynamic_snapshot = None
+        if request.dynamics_snapshot is not None:
+            if dynamics_run is None or dynamics_prepared is None:
+                raise ValueError("静力候选缺少同版动力学快照")
+            snapshot = request.dynamics_snapshot.model_copy(update={"run_id": dynamics_run.run_id})
+            request = request.model_copy(update={"dynamics_snapshot": snapshot})
+            dynamic_snapshot = prepare_dynamic_static_loads(project, request, dynamics_run, dynamics_prepared)
+        workdir = Path(tempfile.mkdtemp(prefix=f"candidate-static-{uuid4()}-", dir=self.store.artifacts))
+
+        async def execute():
+            async with self.analysis_slot:
+                future = asyncio.get_running_loop().run_in_executor(
+                    self.executor, cad_task, project.model_dump(mode="json"), str(workdir), None, 1.0, 1.0,
+                    request.instance_id)
+                try:
+                    geometry = await asyncio.shield(future)
+                except asyncio.CancelledError:
+                    try:
+                        await future
+                    except Exception:
+                        pass
+                    raise
+                if (geometry.get("status") != "success"
+                        or geometry.get("design_version") != project.current_version
+                        or not geometry.get("mesh_source")):
+                    raise RuntimeError("候选同版 CAD 未生成静力网格来源")
+                prepared = prepare_static_analysis(project, request, geometry["mesh_source"], dynamic_snapshot)
+                result = await run_calculix(workdir, prepared.payload)
+                if (result.design_version != project.current_version
+                        or result.instance_id != request.instance_id):
+                    raise RuntimeError("CalculiX 结果与候选设计修订或零件不匹配")
+                summary = {"source_run_id": source.run_id, "input_sha256": prepared.input_sha256,
+                           "maximum_von_mises_mpa": result.maximum_von_mises_pa / 1e6,
+                           "limit_mpa": None, "force_balance_relative_error": result.force_balance_relative_error,
+                           "moment_balance_relative_error": result.moment_balance_relative_error}
+                return result, summary
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise TimeoutError("候选分析超过 300 秒总预算")
+        try:
+            return await asyncio.wait_for(execute(), timeout=remaining)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    async def optimize(self, project: Project, seed: int, count: int, actor="user",
+                       arguments: CandidateArguments | None = None):
+        arguments = arguments or CandidateArguments(seed=seed, count=count)
+        if not any(feature.type == "shell" for feature in project.features):
+            raise DesignError("optimization_unsupported", "当前参数优化器只适用于参数化外壳；请先建立壳体实体", 409)
+        if project.step_imports:
+            raise DesignError("optimization_unsupported", "当前参数优化器只适用于规则化参数外壳；导入装配不能套用外壳变量", 409)
+        if project.spec.material.density_g_cm3 is None or project.spec.material.price_per_kg is None:
+            raise DesignError("optimization_unsupported", "优化质量和成本前必须补充材料密度与单价", 409)
+        if (arguments.dynamics_run_id or arguments.static_run_id) and actor != "user":
+            raise DesignError("confirmation_required", "只有用户可以选择分析作为候选硬约束", 403)
+        dynamics_source, dynamics_prepared, static_source = self._candidate_analysis_sources(project, arguments)
+        rng = random.Random(seed)
+        shell = next(f for f in project.features if f.type == "shell")
+        s = shell.parameters
+        variables = {}
+        components = [feature.parameters for feature in project.features if feature.type == "component"]
+        clearance = project.spec.min_clearance + 1
+        minimum_length = max(s["length"] * .95,
+                             max((p["x"] + p["length"] for p in components), default=0)
+                             + s["wall_thickness"] + clearance)
+        minimum_width = max(s["width"] * .95,
+                            max((p["y"] + p["width"] for p in components), default=0)
+                            + s["wall_thickness"] + clearance)
+        minimum_height = max(s["height"] * .85,
+                             max((p["z"] + p["height"] for p in components), default=0) + clearance,
+                             s["floor_thickness"] + 1)
+
+        def add_variable(feature, name, lower, upper):
+            value = feature.parameters[name]
+            bounds = [round(lower, 3), round(upper, 3)]
+            if (math.isfinite(lower) and math.isfinite(upper) and math.isfinite(value)
+                    and lower <= value <= upper and bounds[1] > bounds[0]):
+                variables[f"{feature.feature_id}.{name}"] = bounds
+
+        add_variable(shell, "length", max(minimum_length, 10), project.spec.max_dimensions.length)
+        add_variable(shell, "width", max(minimum_width, 10), project.spec.max_dimensions.width)
+        add_variable(shell, "height", max(minimum_height, 5),
+                     min(s["height"] * 1.08, project.spec.max_dimensions.height))
+        add_variable(shell, "wall_thickness", project.spec.wall_range.min, project.spec.wall_range.max)
+        add_variable(shell, "floor_thickness", max(project.spec.wall_range.min, s["floor_thickness"] * .75),
+                     min(project.spec.wall_range.max, s["floor_thickness"] * 1.25, s["height"] - 1))
+        add_variable(shell, "corner_radius", max(0, s["corner_radius"] * .75),
+                     min(s["corner_radius"] * 1.25, min(s["length"], s["width"]) / 2 - .1))
+        for feature in project.features:
+            parameters = feature.parameters
+            if feature.type == "component":
+                for axis, shell_size, component_size in (("x", s["length"], parameters["length"]),
+                                                         ("y", s["width"], parameters["width"])):
+                    maximum = shell_size - s["wall_thickness"] - component_size - clearance
+                    add_variable(feature, axis, max(s["wall_thickness"] + clearance, parameters[axis] - 5),
+                                 min(maximum, parameters[axis] + 5))
+            elif feature.type == "boss":
+                for axis, shell_size in (("x", s["length"]), ("y", s["width"])):
+                    edge = s["wall_thickness"] + parameters["outer_diameter"] / 2
+                    maximum = shell_size - edge
+                    add_variable(feature, axis, max(edge, parameters[axis] - 5),
+                                 min(maximum, parameters[axis] + 5))
+                add_variable(feature, "height", max(2, parameters["height"] * .85),
+                             min(parameters["height"] * 1.15, s["height"] - s["floor_thickness"] - 1))
+                add_variable(feature, "outer_diameter", max(parameters["hole_diameter"] + .5,
+                                                               parameters["outer_diameter"] * .85),
+                             min(20, parameters["outer_diameter"] * 1.15))
+                add_variable(feature, "hole_diameter", max(.5, parameters["hole_diameter"] * .85),
+                             min(parameters["outer_diameter"] - .5, parameters["hole_diameter"] * 1.15))
+            elif feature.type == "rib":
+                for name, shell_size in (("x", s["length"]), ("y", s["width"])):
+                    add_variable(feature, name, max(s["wall_thickness"], parameters[name] - 5),
+                                 min(shell_size - s["wall_thickness"], parameters[name] + 5))
+                for name, maximum in (("length", s["length"]), ("height", s["height"]), ("thickness", s["wall_thickness"] * 2)):
+                    add_variable(feature, name, parameters[name] * .85, min(maximum, parameters[name] * 1.15))
+            elif feature.type == "opening":
+                add_variable(feature, "x", max(s["wall_thickness"], parameters["x"] - 5),
+                             min(s["length"] - parameters["width"] - s["wall_thickness"], parameters["x"] + 5))
+                add_variable(feature, "z", max(s["floor_thickness"], parameters["z"] - 5),
+                             min(s["height"] - parameters["height"], parameters["z"] + 5))
+                add_variable(feature, "width", parameters["width"] * .85, min(s["length"] * .25, parameters["width"] * 1.15))
+                add_variable(feature, "height", parameters["height"] * .85, min(s["height"] * .5, parameters["height"] * 1.15))
+        if dynamics_source:
+            for joint in project.joints:
+                if joint.drive is None:
+                    continue
+                fallback_span = (0.01 if joint.drive.mode == "torque" else
+                                 1.0 if joint.drive.mode == "force" else
+                                 5.0 if joint.kind == "revolute" else 1.0)
+                span = max(abs(joint.drive.value) * 0.1, fallback_span)
+                lower, upper = joint.drive.value - span, joint.drive.value + span
+                if joint.drive.mode == "position" and joint.limits:
+                    if joint.limits.lower is not None:
+                        lower = max(lower, joint.limits.lower)
+                    if joint.limits.upper is not None:
+                        upper = min(upper, joint.limits.upper)
+                bounds = [round(lower, 3), round(upper, 3)]
+                if bounds[1] > bounds[0]:
+                    variables[f"joint.{joint.joint_id}.drive.value"] = bounds
+        if not variables:
+            raise DesignError("optimization_unsupported", "当前设计没有可搜索的有效数值参数", 409)
+        constraints = ["所有 error 级确定性规则必须通过", "最大装配外尺寸（含盖）",
+                       "OCCT 必须生成有效实体", "同版零件间隙与干涉规则必须通过",
+                       "用户配置壁厚及底板厚度范围", "当前候选不把未运行的动力/静力分析当作通过"]
+        analysis_constraints = {}
+        if dynamics_source:
+            analysis_constraints["dynamics_run_id"] = dynamics_source.run_id
+            constraints.append(f"候选 Chrono 轨迹基于同版分析 {dynamics_source.run_id} 重跑，必须完整采样且无碰撞/近距")
+        if static_source:
+            analysis_constraints.update(static_run_id=static_source.run_id,
+                                        static_max_von_mises_mpa=arguments.static_max_von_mises_mpa)
+            constraints.append(f"候选 CalculiX 最大 von Mises 不得超过 {arguments.static_max_von_mises_mpa:g} MPa")
+        analysis_constraints["budget_s"] = 300 if analysis_constraints else None
+        objective_definitions = {
+            "mass_g": "OCCT 制造零件体积 × 密度 / 1000",
+            "cost": "估计材料质量 kg × 材料单价，不含模具与制造",
+            "space_utilization": "器件包络总体积 / 矩形内腔体积",
+            "complexity": "非 component 参数化特征数量；本轮不搜索特征增删，候选间此项相同，不代表制造难度或关节复杂度",
+            "score": "加权归一化损失（质量/成本/空置空间/特征数量）；越低越好",
+        }
+        source_project = project.model_dump(mode="json")
+        run = {"run_id": str(uuid4()), "project_id": project.id,
+               "design_version": project.current_version,
+               "source_project_sha256": _json_sha256(source_project),
+               "seed": seed, "count": count, "algorithm": "random_sampling", "variables": variables,
+               "constraints": constraints, "objective_definitions": objective_definitions,
+               "objective_weights": project.spec.objectives.model_dump(),
+               "analysis_constraints": analysis_constraints, "candidates": [], "created_at": now()}
+        run["input_sha256"] = _json_sha256({key: run[key] for key in (
+            "project_id", "design_version", "source_project_sha256", "seed", "count", "algorithm",
+            "variables", "constraints", "objective_definitions", "objective_weights", "analysis_constraints")})
+        baseline_volume = project.geometry["exact"]["volume_mm3"]
+        baseline_mass = baseline_volume * project.spec.material.density_g_cm3 / 1000
+        baseline_cost = baseline_mass / 1000 * project.spec.material.price_per_kg
+        analysis_deadline = (time.monotonic() + analysis_constraints["budget_s"]
+                             if analysis_constraints["budget_s"] is not None else None)
+        for index in range(count):
+            candidate = project.model_copy(deep=True)
+            feature = next(f for f in candidate.features if f.type == "shell")
+            variable_values = {}
+            if index:
+                for path, bounds in variables.items():
+                    value = round(rng.uniform(bounds[0], bounds[1]), 3)
+                    parts = path.split(".")
+                    if len(parts) == 4 and parts[0] == "joint" and parts[2:] == ["drive", "value"]:
+                        target = next(item for item in candidate.joints if item.joint_id == parts[1])
+                        target.drive.value = value
+                    else:
+                        feature_id, name = path.rsplit(".", 1)
+                        target = next(item for item in candidate.features if item.feature_id == feature_id)
+                        target.parameters[name] = value
+                    variable_values[path] = value
+            else:
+                for path in variables:
+                    parts = path.split(".")
+                    if len(parts) == 4 and parts[0] == "joint" and parts[2:] == ["drive", "value"]:
+                        joint = next(item for item in candidate.joints if item.joint_id == parts[1])
+                        variable_values[path] = joint.drive.value
+                    else:
+                        feature_id, name = path.rsplit(".", 1)
+                        target = next(item for item in candidate.features if item.feature_id == feature_id)
+                        variable_values[path] = target.parameters[name]
+            parameters = dict(feature.parameters)
+            record = {"candidate_id": f"candidate-{index + 1}", "parameters": parameters,
+                      "variable_values": variable_values, "feasible": False, "failures": [],
+                      "objectives": {}, "score": None, "checks": [], "geometry": None,
+                      "analysis_results": {}}
+            directory = None
+            try:
+                candidate = Project.model_validate(candidate.model_dump())
+                candidate, directory = await self.compute(candidate, [f.feature_id for f in candidate.features])
+                record["geometry"] = {**candidate.geometry, "candidate_id": record["candidate_id"]}
+                record["checks"] = candidate.checks
+                record["failures"] = hard_failures(candidate.checks)
+                record["feasible"] = not record["failures"]
+                if record["feasible"]:
+                    candidate_dynamics = candidate_dynamics_prepared = None
+                    if dynamics_source:
+                        try:
+                            candidate_dynamics, candidate_dynamics_prepared, summary = await self._run_candidate_dynamics(
+                                candidate, dynamics_source, analysis_deadline)
+                            summary["status"] = summary["trajectory_status"]
+                            record["analysis_results"]["dynamics"] = summary
+                            if summary["status"] != "clear" or not summary["coverage_complete"]:
+                                record["failures"].append("Chrono 轨迹碰撞、近距或采样覆盖不完整")
+                                record["feasible"] = False
+                        except asyncio.CancelledError:
+                            raise
+                        except TimeoutError as exc:
+                            record["analysis_results"]["dynamics"] = {
+                                "source_run_id": dynamics_source.run_id, "status": "timed_out",
+                                "error": str(exc)[:300],
+                            }
+                            record["failures"].append("Chrono 候选分析超时或超过总预算")
+                            record["feasible"] = False
+                        except Exception as exc:
+                            record["analysis_results"]["dynamics"] = {
+                                "source_run_id": dynamics_source.run_id, "status": "failed",
+                                "error": str(exc)[:300] or "Chrono 候选分析失败",
+                            }
+                            record["failures"].append("Chrono 候选分析失败")
+                            record["feasible"] = False
+                    if record["feasible"] and static_source:
+                        try:
+                            result, summary = await self._run_candidate_static(
+                                candidate, static_source, candidate_dynamics, candidate_dynamics_prepared,
+                                analysis_deadline)
+                            limit = arguments.static_max_von_mises_mpa
+                            summary.update(status="passed" if summary["maximum_von_mises_mpa"] <= limit else "over_limit",
+                                           limit_mpa=limit)
+                            record["analysis_results"]["static"] = summary
+                            if summary["status"] != "passed":
+                                record["failures"].append(f"CalculiX von Mises 超过 {limit:g} MPa 限值")
+                                record["feasible"] = False
+                        except asyncio.CancelledError:
+                            raise
+                        except TimeoutError as exc:
+                            record["analysis_results"]["static"] = {
+                                "source_run_id": static_source.run_id, "status": "timed_out",
+                                "limit_mpa": arguments.static_max_von_mises_mpa, "error": str(exc)[:300],
+                            }
+                            record["failures"].append("CalculiX 候选分析超时或超过总预算")
+                            record["feasible"] = False
+                        except Exception as exc:
+                            record["analysis_results"]["static"] = {
+                                "source_run_id": static_source.run_id, "status": "failed",
+                                "limit_mpa": arguments.static_max_von_mises_mpa,
+                                "error": str(exc)[:300] or "CalculiX 候选分析失败",
+                            }
+                            record["failures"].append("CalculiX 候选分析失败")
+                            record["feasible"] = False
+                if record["feasible"]:
+                    volume = candidate.geometry["exact"]["volume_mm3"]
+                    mass = volume * candidate.spec.material.density_g_cm3 / 1000
+                    cost = mass / 1000 * candidate.spec.material.price_per_kg
+                    occupied = sum(f.parameters["length"] * f.parameters["width"] * f.parameters["height"] for f in candidate.features if f.type == "component")
+                    interior = (parameters["length"] - 2 * parameters["wall_thickness"]) * (parameters["width"] - 2 * parameters["wall_thickness"]) * (parameters["height"] - parameters["floor_thickness"])
+                    complexity = sum(f.type != "component" for f in candidate.features)
+                    record["objectives"] = {"mass_g": mass, "cost": cost, "space_utilization": occupied / interior, "complexity": complexity}
+                    weights = candidate.spec.objectives
+                    record["score"] = (weights.mass * mass / max(baseline_mass, 1e-6) + weights.cost * cost / max(baseline_cost, 1e-6) + weights.space * (1 - occupied / interior) + weights.complexity * complexity / max(complexity, 1)) / sum(weights.model_dump().values())
+            except (DesignError, ValidationError) as exc:
+                record["failures"] = [str(exc)]
+            finally:
+                if directory:
+                    shutil.rmtree(directory, ignore_errors=True)
+            # Full design inputs make a candidate reproducible without retaining its temporary export files.
+            snapshot = candidate.model_dump(mode="json")
+            snapshot["geometry"] = None
+            record["candidate_sha256"] = _json_sha256(snapshot)
+            record["project"] = snapshot
+            run["candidates"].append(record)
+        self.store.assert_version(project.id, project.current_version)
+        self.store.save_run(project.id, run)
+        self.store.log(project.id, actor, "generate_candidate", project.current_version, "success", f"随机种子 {seed}；生成 {count} 个候选")
+        return run

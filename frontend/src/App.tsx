@@ -1,0 +1,3430 @@
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
+import {
+  Box,
+  Boxes,
+  ChevronDown,
+  ChevronRight,
+  CircleCheck,
+  CircleHelp,
+  CircleX,
+  FileText,
+  Download,
+  Eye,
+  EyeOff,
+  FileJson,
+  FolderOpen,
+  GitBranch,
+  History,
+  Layers3,
+  LoaderCircle,
+  LogOut,
+  Maximize,
+  MessageSquare,
+  Plus,
+  RotateCcw,
+  ScanLine,
+  Send,
+  Settings2,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Terminal,
+  Undo2,
+  Redo2,
+  Trash2,
+  Upload,
+  Move3D,
+  TriangleAlert,
+  UserPlus,
+  X,
+} from "lucide-react";
+import { z } from "zod";
+import Viewport, { initialView, type ViewOptions } from "./Viewport";
+import { useDesign } from "./store";
+import { loadMaterialCatalog, loadProcessCatalog, request } from "./api";
+import { sheetMetalBendDataSchema, type MaterialSnapshot, type ProcessCatalogEntry } from "./materials";
+import { compareProjects, type Difference } from "./compare";
+import {
+  configSchema,
+  parseProject,
+  type Feature,
+  type Check,
+  type Candidate,
+  type Datum,
+  type Joint,
+  type SpringDamper,
+  type PartDefinition,
+  type PartInstance,
+  type Pose,
+  type StaticAnalysisRequest,
+  fdmPrintSettingsSchema,
+} from "./schema";
+import {
+  fields,
+  defaults,
+  featureNames,
+  type ParameterField,
+} from "./parameters";
+function Modal({
+  title,
+  children,
+  onClose,
+  wide = false,
+}: {
+  title: string;
+  children: ReactNode;
+  onClose: () => void;
+  wide?: boolean;
+}) {
+  const dialogRef = useRef<HTMLElement>(null),
+    closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    const focusable = () =>
+      Array.from(
+        dialogRef.current?.querySelectorAll<HTMLElement>(
+          'button:not(:disabled),input:not(:disabled),select:not(:disabled),[tabindex="0"]',
+        ) ?? [],
+      );
+    (
+      dialogRef.current?.querySelector<HTMLElement>("[autofocus]") ??
+      focusable()[0]
+    )?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeRef.current();
+      if (e.key === "Tab") {
+        const all = focusable();
+        const first = all[0],
+          last = all[all.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last?.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first?.focus();
+        }
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      previous?.focus();
+    };
+  }, []);
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <section
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        className={`modal ${wide ? "wide" : ""}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <header>
+          <h2>{title}</h2>
+          <button className="icon-button" onClick={onClose} aria-label="关闭">
+            <X size={18} />
+          </button>
+        </header>
+        {children}
+      </section>
+    </div>
+  );
+}
+function ParameterInputs({
+  descriptors,
+  values,
+  onChange,
+}: {
+  descriptors: ParameterField[];
+  values: Record<string, number | string | boolean | string[]>;
+  onChange: (key: string, value: string | number | boolean | string[]) => void;
+}) {
+  return (
+    <div className="parameter-fields">
+      {descriptors.map((f) => (
+        <label className="parameter-field" key={f.key}>
+          <span>{f.label}</span>
+          <div>
+            {f.options ? (
+              <select
+                value={String(values[f.key])}
+                onChange={(e) => onChange(f.key,
+                  typeof values[f.key] === "boolean" ? e.target.value === "true" : e.target.value)}
+              >
+                {f.options.map((o) => (
+                  <option key={o} value={o}>
+                    {o === "front"
+                      ? "前壁"
+                      : o === "back"
+                        ? "后壁"
+                        : o.toUpperCase()}
+                  </option>
+                ))}
+              </select>
+            ) : f.format === "id-list" ? (
+              <input type="text" aria-label={f.label} value={Array.isArray(values[f.key]) ? (values[f.key] as string[]).join(", ") : ""}
+                onChange={(event) => onChange(f.key, event.target.value.split(",").map((value) => value.trim()).filter(Boolean))} />
+            ) : (
+              <>
+                <input
+                  aria-label={f.label}
+                  required
+                  type="number"
+                  step="any"
+                  value={
+                    Number.isFinite(Number(values[f.key]))
+                      ? String(values[f.key])
+                      : ""
+                  }
+                  onChange={(e) =>
+                    onChange(
+                      f.key,
+                      e.target.value === "" ? "" : Number(e.target.value),
+                    )
+                  }
+                />
+                <em>{f.unit}</em>
+              </>
+            )}
+          </div>
+        </label>
+      ))}
+    </div>
+  );
+}
+function FeatureEditor({ feature }: { feature: Feature }) {
+  const [draft, setDraft] = useState<Record<string, number | string | boolean | string[]>>(feature.parameters);
+  const [confirm, setConfirm] = useState(false);
+  const busy = useDesign((s) => s.busy),
+    tool = useDesign((s) => s.tool),
+    project = useDesign((s) => s.project);
+  useEffect(() => {
+    setDraft(feature.parameters);
+    setConfirm(false);
+  }, [feature]);
+  const dirty = JSON.stringify(draft) !== JSON.stringify(feature.parameters);
+  const parameterNames = Object.keys(feature.parameters);
+  const lockedCount = parameterNames.filter((name) => project?.locked_parameters.includes(`${feature.feature_id}.${name}`)).length;
+  const fullyLocked = parameterNames.length > 0 && lockedCount === parameterNames.length;
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    await tool(
+      "update_feature_parameters",
+      { feature_id: feature.feature_id, parameters: draft },
+      `重算 ${feature.name}`,
+    );
+  }
+  const dependents =
+    project?.features.filter((f) =>
+      f.depends_on.includes(feature.feature_id),
+    ) ?? [];
+  const descriptors = (fields[feature.type] || []).map((descriptor) => ({
+    ...descriptor,
+    options: descriptor.choices === "features"
+      ? project?.features.map((item) => item.feature_id)
+      : descriptor.choices === "sketches" ? project?.sketches.map((item) => item.sketch_id) : descriptor.options,
+  }));
+  return (
+    <>
+      <div className="inspector-feature">
+        <span className="feature-type">
+          {featureNames[feature.type] || feature.type}
+        </span>
+        <h2>{feature.name}</h2>
+        <span className="mono feature-id">{feature.feature_id}</span>
+        {feature.target_definition_id && <p className="muted small">
+          目标零件：{project?.part_definitions.find((part) => part.definition_id === feature.target_definition_id)?.name ?? feature.target_definition_id} · 局部坐标
+        </p>}
+      </div>
+      <form onSubmit={submit}>
+        <div className="section-label">
+          几何参数 <span>毫米 · mm</span>
+        </div>
+        <ParameterInputs
+          descriptors={descriptors}
+          values={draft}
+          onChange={(k, v) => setDraft((d) => ({ ...d, [k]: v }))}
+        />
+        <div className="parameter-action">
+          <button className="primary" disabled={!dirty || !!busy}>
+            <RotateCcw size={14} />
+            应用并重算
+          </button>
+          {dirty && (
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => setDraft(feature.parameters)}
+            >
+              还原
+            </button>
+          )}
+          <button
+            type="button"
+            className="text-button parameter-lock"
+            aria-label={fullyLocked ? `解锁 ${feature.name} 的参数` : `锁定 ${feature.name} 的参数`}
+            disabled={!!busy}
+            aria-pressed={fullyLocked}
+            onClick={() => void tool("set_parameter_locks", {
+              feature_id: feature.feature_id,
+              parameters: parameterNames,
+              locked: !fullyLocked,
+            }, fullyLocked ? "解锁参数" : "锁定参数")}
+          >
+            <ShieldCheck size={13} />
+            {fullyLocked ? "解锁本特征参数" : `锁定本特征参数${lockedCount ? `（${lockedCount}/${parameterNames.length}）` : ""}`}
+          </button>
+        </div>
+      </form>
+      <div className="inspector-section">
+        <div className="section-label">依赖与状态</div>
+        <p className="dependency">
+          <GitBranch size={13} />
+          {feature.depends_on.length
+            ? feature.depends_on
+                .map(
+                  (id) =>
+                    project?.features.find((f) => f.feature_id === id)?.name ||
+                    id,
+                )
+                .join("、")
+            : "基础特征 · 无上游依赖"}
+        </p>
+        <div className="inline-status">
+          <span className="status-dot" />
+          {feature.status === "success" ||
+          feature.status === "valid" ||
+          feature.status === "generated"
+            ? "已生成"
+            : feature.status}{" "}
+          <span>v{project?.current_version}</span>
+        </div>
+        {["boss", "rib", "opening"].includes(feature.type) && (
+          <p className="small muted">
+            已融合或切入下壳，选择时高亮所属实体。显示与隐藏请操作下壳。
+          </p>
+        )}
+        {feature.diagnostics.map((d, i) => (
+          <p className="warning-text" key={i}>
+            {d}
+          </p>
+        ))}
+      </div>
+      <div className="inspector-section">
+        <div className="section-label">关联检查</div>
+        <CheckList
+          checks={
+            project?.checks.filter((c) =>
+              c.feature_ids.includes(feature.feature_id),
+            ) ?? []
+          }
+          compact
+        />
+      </div>
+      {feature.type !== "shell" && (
+        <div className="delete-feature">
+          {confirm ? (
+            <>
+              <p>删除「{feature.name}」将创建一个新版本。</p>
+              <button
+                className="danger"
+                disabled={!!busy}
+                onClick={() =>
+                  void tool(
+                    "delete_feature",
+                    { feature_id: feature.feature_id, confirm: true },
+                    `删除 ${feature.name}`,
+                  )
+                }
+              >
+                确认删除
+              </button>
+              <button className="text-button" onClick={() => setConfirm(false)}>
+                取消
+              </button>
+            </>
+          ) : (
+            <button
+              className="text-button danger-text"
+              disabled={!!busy || dependents.length > 0}
+              title={dependents.length ? "请先删除依赖此特征的结构" : ""}
+              onClick={() => setConfirm(true)}
+            >
+              <Trash2 size={13} />
+              删除特征
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+function CheckList({
+  checks,
+  compact = false,
+}: {
+  checks: Check[];
+  compact?: boolean;
+}) {
+  const select = useDesign((s) => s.select);
+  if (!checks.length)
+    return <p className="muted small">当前没有关联检查记录。</p>;
+  return (
+    <div className={`check-list ${compact ? "compact" : ""}`}>
+      {checks.map((c, i) => (
+        <div className={`check-item ${c.status}`} key={`${c.rule_id}-${i}`}>
+          <div className="check-top">
+            {c.status === "pass" ? (
+              <CircleCheck size={14} />
+            ) : c.status === "fail" ? (
+              <TriangleAlert size={14} />
+            ) : (
+              <CircleHelp size={14} />
+            )}
+            <span>
+              {c.status === "pass"
+                ? "通过"
+                : c.status === "fail"
+                  ? "需修改"
+                  : "未验证"}
+            </span>
+            <em>
+              {c.category === "geometry"
+                ? "几何"
+                : c.category === "empirical_dfm"
+                  ? "经验规则"
+                  : "物理仿真"}
+            </em>
+          </div>
+          <p>{c.message}</p>
+          {!compact && <small className="mono">{c.rule_id}</small>}
+          {c.suggestion && c.status !== "pass" && <small>{c.suggestion}</small>}
+          {c.status === "fail" && c.feature_ids.length > 0 && (
+            <button
+              className="text-button"
+              onClick={() => select(c.feature_ids[0])}
+            >
+              定位相关特征 <ChevronRight size={12} />
+            </button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+function SpecDialog({ onClose }: { onClose: () => void }) {
+  const project = useDesign((s) => s.project)!;
+  const busy = useDesign((s) => s.busy),
+    tool = useDesign((s) => s.tool);
+  const [draft, setDraft] = useState(project.spec);
+  const [bendDataDraft, setBendDataDraft] = useState(() => {
+    const source = project.spec.sheet_metal_bend_data;
+    return {
+      material_grade: source?.material_grade ?? "",
+      thickness_mm: source?.thickness_mm.toString() ?? "",
+      inside_radius_mm: source?.inside_radius_mm.toString() ?? "",
+      k_factor: source?.k_factor.toString() ?? "",
+      source_title: source?.source_title ?? "",
+      source_revision: source?.source_revision ?? "",
+      source_url: source?.source_url ?? "",
+      retrieved_on: source?.retrieved_on ?? "",
+    };
+  });
+  const [bendDataError, setBendDataError] = useState("");
+  const [fdmDraft, setFdmDraft] = useState(() => {
+    const settings = project.spec.fdm_print;
+    return {
+      orientation: settings.orientation,
+      length: settings.build_volume_mm?.length.toString() ?? "",
+      width: settings.build_volume_mm?.width.toString() ?? "",
+      height: settings.build_volume_mm?.height.toString() ?? "",
+      minimum_wall_thickness_mm: settings.minimum_wall_thickness_mm?.toString() ?? "",
+      minimum_feature_size_mm: settings.minimum_feature_size_mm?.toString() ?? "",
+      max_overhang_from_vertical_degrees: settings.max_overhang_from_vertical_degrees?.toString() ?? "",
+    };
+  });
+  const [fdmDataError, setFdmDataError] = useState("");
+  const processOptions = project.features.some((feature) => feature.type === "stock")
+    ? ["cnc"]
+    : project.features.some((feature) => feature.type === "sheet_blank")
+      ? ["sheet_metal"]
+    : project.features.some((feature) => feature.type === "shell")
+      ? ["injection_molding", "fdm", "unspecified"]
+      : project.template_id === "blank" && project.step_imports.length === 0
+        ? ["injection_molding", "cnc", "sheet_metal", "fdm", "unspecified"]
+        : [project.spec.process];
+  const values = {
+    ...draft.max_dimensions,
+    wall_min: draft.wall_range.min,
+    wall_max: draft.wall_range.max,
+    clearance: draft.min_clearance,
+  };
+  const descriptors: ParameterField[] = [
+    { key: "length", label: "最大外部长", unit: "mm" },
+    { key: "width", label: "最大外部宽", unit: "mm" },
+    { key: "height", label: "最大总高度", unit: "mm" },
+    { key: "wall_min", label: "最小壁厚", unit: "mm" },
+    { key: "wall_max", label: "最大壁厚", unit: "mm" },
+    { key: "clearance", label: "最小器件间隙", unit: "mm" },
+  ];
+  function change(key: string, value: string | number | boolean | string[]) {
+    if (typeof value === "boolean" || Array.isArray(value)) return;
+    const n = Number(value);
+    setDraft((d) =>
+      ["length", "width", "height"].includes(key)
+        ? { ...d, max_dimensions: { ...d.max_dimensions, [key]: n } }
+        : key === "wall_min" || key === "wall_max"
+          ? {
+              ...d,
+              wall_range: {
+                ...d.wall_range,
+                [key === "wall_min" ? "min" : "max"]: n,
+              },
+            }
+          : key === "clearance"
+            ? { ...d, min_clearance: n }
+          : { ...d, min_clearance: n },
+    );
+  }
+  return (
+    <Modal title="设计约束与材料" onClose={onClose}>
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          setBendDataError("");
+          setFdmDataError("");
+          let bendData = draft.sheet_metal_bend_data ?? null;
+          if (draft.process === "sheet_metal") {
+            const hasSource = Object.values(bendDataDraft).some((value) => value.trim());
+            if (hasSource) {
+              const parsed = sheetMetalBendDataSchema.safeParse({
+                ...bendDataDraft,
+                thickness_mm: Number(bendDataDraft.thickness_mm),
+                inside_radius_mm: Number(bendDataDraft.inside_radius_mm),
+                k_factor: Number(bendDataDraft.k_factor),
+              });
+              if (!parsed.success) {
+                setBendDataError("请完整填写有效的折弯数据及其来源；K 因子不会自动估算。");
+                return;
+              }
+              bendData = parsed.data;
+            } else {
+              bendData = null;
+            }
+          }
+          let fdmSettings = draft.fdm_print;
+          if (draft.process === "fdm") {
+            const volumeValues = [fdmDraft.length, fdmDraft.width, fdmDraft.height];
+            const hasVolume = volumeValues.some((value) => value.trim());
+            if (hasVolume && volumeValues.some((value) => !value.trim() || !Number.isFinite(Number(value)) || Number(value) <= 0)) {
+              setFdmDataError("设备构建范围请完整填写三个正数，或全部留空。");
+              return;
+            }
+            const parsed = fdmPrintSettingsSchema.safeParse({
+              orientation: fdmDraft.orientation,
+              build_volume_mm: hasVolume ? { length: Number(fdmDraft.length), width: Number(fdmDraft.width), height: Number(fdmDraft.height) } : null,
+              minimum_wall_thickness_mm: fdmDraft.minimum_wall_thickness_mm.trim() ? Number(fdmDraft.minimum_wall_thickness_mm) : null,
+              minimum_feature_size_mm: fdmDraft.minimum_feature_size_mm.trim() ? Number(fdmDraft.minimum_feature_size_mm) : null,
+              max_overhang_from_vertical_degrees: fdmDraft.max_overhang_from_vertical_degrees.trim()
+                ? Number(fdmDraft.max_overhang_from_vertical_degrees) : null,
+            });
+            if (!parsed.success) {
+              setFdmDataError("打印阈值必须是有效的正数，悬垂角范围为 0–90°。");
+              return;
+            }
+            fdmSettings = parsed.data;
+          }
+          const r = await tool(
+            "update_design_spec",
+            { patch: { ...draft, sheet_metal_bend_data: bendData, fdm_print: fdmSettings } },
+            "更新设计约束",
+          );
+          if (r !== undefined) onClose();
+        }}
+      >
+        <div className="modal-content">
+          <p className="muted small">
+            约束修改会生成新版本，并重新执行几何和经验规则检查。
+          </p>
+          <label className="stacked-label">
+            制造工艺
+            <select value={draft.process} onChange={(e) => setDraft((d) => ({ ...d, process: e.target.value as typeof d.process }))}>
+              {processOptions.map((process) => <option key={process} value={process}>
+                {process === "cnc" ? "CNC 三轴铣钻" : process === "sheet_metal" ? "钣金折弯" : process === "fdm" ? "FDM 3D 打印" : process === "injection_molding" ? "注塑" : "未指定"}
+              </option>)}
+            </select>
+          </label>
+          <label className="stacked-label">
+            材料名称
+            <input
+              value={draft.material.name}
+              required
+              onChange={(e) =>
+                setDraft((d) => ({
+                  ...d,
+                  material: { ...d.material, name: e.target.value },
+                }))
+              }
+            />
+          </label>
+          <ParameterInputs
+            descriptors={descriptors}
+            values={values}
+            onChange={change}
+          />
+          <div className="parameter-fields">
+            {([["density_g_cm3", "材料密度", "g/cm³"], ["price_per_kg", "材料单价", "货币/kg"]] as const).map(([key, label, unit]) => (
+              <label className="parameter-field" key={key}>
+                <span>{label}</span>
+                <div>
+                  <input type="number" min="0" step="any" value={draft.material[key] ?? ""}
+                    onChange={(event) => setDraft((current) => ({
+                      ...current,
+                      material: { ...current.material, [key]: event.target.value === "" ? null : Number(event.target.value) },
+                    }))} />
+                  <em>{unit}</em>
+                </div>
+              </label>
+            ))}
+          </div>
+          {draft.process === "sheet_metal" && (
+            <section className="parameter-fields" aria-label="钣金折弯数据来源">
+              <strong>展开所用折弯数据（可选）</strong>
+              <p className="muted small">填写来源中的 K 因子、材料牌号、板厚和内弯半径；缺少或不匹配时不生成可用 DXF。</p>
+              {([
+                ["material_grade", "来源材料牌号", "text", ""],
+                ["thickness_mm", "来源板厚", "number", "mm"],
+                ["inside_radius_mm", "来源内弯半径", "number", "mm"],
+                ["k_factor", "K 因子", "number", ""],
+                ["source_title", "资料名称", "text", ""],
+                ["source_revision", "资料版本", "text", ""],
+                ["source_url", "资料链接", "url", ""],
+                ["retrieved_on", "获取日期", "date", ""],
+              ] as const).map(([key, label, type, unit]) => (
+                <label className="parameter-field" key={key}>
+                  <span>{label}</span>
+                  <div>
+                    <input type={type} min={type === "number" ? "0" : undefined} step={type === "number" ? "any" : undefined}
+                      value={bendDataDraft[key]} onChange={(event) => setBendDataDraft((current) => ({ ...current, [key]: event.target.value }))} />
+                    {unit && <em>{unit}</em>}
+                  </div>
+                </label>
+              ))}
+              {bendDataError && <p role="alert" className="warning-text">{bendDataError}</p>}
+            </section>
+          )}
+          {draft.process === "fdm" && (
+            <section className="parameter-fields" aria-label="FDM 打印设置">
+              <strong>打印设置</strong>
+              <p className="muted small">设备包络和工艺阈值由用户提供；缺少阈值时对应检查显示未检查。</p>
+              <label className="stacked-label">
+                打印姿态
+                <select value={fdmDraft.orientation} onChange={(event) => setFdmDraft((current) => ({
+                  ...current, orientation: event.target.value as typeof current.orientation,
+                }))}>
+                  <option value="z_up">Z 轴朝上</option><option value="x_up">X 轴朝上</option><option value="y_up">Y 轴朝上</option>
+                </select>
+              </label>
+              <div className="parameter-fields">
+                {(["length", "width", "height"] as const).map((axis) => (
+                  <label className="parameter-field" key={axis}>
+                    <span>{axis === "length" ? "设备 X 构建范围" : axis === "width" ? "设备 Y 构建范围" : "设备 Z 构建范围"}</span>
+                    <div><input type="number" min="0" step="any" value={fdmDraft[axis]}
+                      onChange={(event) => setFdmDraft((current) => ({ ...current, [axis]: event.target.value }))} /><em>mm</em></div>
+                  </label>
+                ))}
+                {([
+                  ["minimum_wall_thickness_mm", "最小壁厚阈值", "mm"],
+                  ["minimum_feature_size_mm", "最小细节阈值", "mm"],
+                  ["max_overhang_from_vertical_degrees", "最大悬垂角（相对竖直）", "°"],
+                ] as const).map(([key, label, unit]) => (
+                  <label className="parameter-field" key={key}>
+                    <span>{label}</span>
+                    <div><input type="number" min="0" max={key.includes("degrees") ? "90" : undefined} step="any"
+                      value={fdmDraft[key]}
+                      onChange={(event) => setFdmDraft((current) => ({ ...current, [key]: event.target.value }))} /><em>{unit}</em></div>
+                  </label>
+                ))}
+              </div>
+              {fdmDataError && <p role="alert" className="warning-text">{fdmDataError}</p>}
+            </section>
+          )}
+          <div className="notice">
+            <TriangleAlert size={15} />
+            <span>
+              壁厚范围由用户设定，不能替代脱模、缩水、翘曲或强度验证。
+            </span>
+          </div>
+          {draft.unknowns.length > 0 && (
+            <div className="assumptions">
+              <strong>尚未确认</strong>
+              {draft.unknowns.map((u, i) => (
+                <p key={i}>{u}</p>
+              ))}
+            </div>
+          )}
+        </div>
+        <footer>
+          <button type="button" className="secondary" onClick={onClose}>
+            取消
+          </button>
+          <button className="primary" disabled={!!busy}>
+            保存约束并检查
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  );
+}
+function BriefDialog({ onClose }: { onClose: () => void }) {
+  const project = useDesign((s) => s.project)!;
+  const busy = useDesign((s) => s.busy), tool = useDesign((s) => s.tool);
+  const [requestText, setRequestText] = useState(project.design_brief?.request_text ?? "");
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const brief = project.design_brief;
+  const [confirmed, setConfirmed] = useState(project.spec.confirmed_assumptions.filter((item) => brief?.assumptions.includes(item)));
+  const canWrite = useDesign((s) => s.user?.is_admin) || useDesign((s) => s.projects.find((item) => item.id === project.id)?.role !== "viewer");
+  return (
+    <Modal title="项目需求与澄清" onClose={onClose} wide>
+      <form onSubmit={async (event) => {
+        event.preventDefault();
+        const result = await tool("update_design_brief", {
+          request_text: requestText,
+          answers: Object.fromEntries(Object.entries(answers).filter(([, value]) => value.trim())),
+          confirmed_assumptions: confirmed,
+        }, "更新需求与澄清");
+        if (result !== undefined) onClose();
+      }}>
+        <div className="modal-content">
+          <label className="stacked-label">
+            原始设计需求
+            <textarea rows={5} maxLength={12000} value={requestText} onChange={(event) => setRequestText(event.target.value)}
+              placeholder="按原话记录用途、尺寸、接口、材料、工艺或载荷要求。" />
+          </label>
+          {brief ? <>
+            <section className="assumptions">
+              <strong>已提取条件</strong>
+              {brief.extracted_requirements.length ? brief.extracted_requirements.map((item, index) => (
+                <p key={`${item.category}-${index}`}>{item.category} · {item.value}</p>
+              )) : <p className="muted small">尚未提取到明确条件。</p>}
+            </section>
+            <section className="assumptions">
+              <strong>待确认问题</strong>
+              {brief.clarification_questions.length ? brief.clarification_questions.map((question) => (
+                <label className="stacked-label" key={question}>
+                  {question}
+                  <input value={answers[question] ?? ""} maxLength={1000} onChange={(event) => setAnswers((current) => ({ ...current, [question]: event.target.value }))} />
+                </label>
+              )) : <p className="muted small">当前澄清项已回答。</p>}
+            </section>
+            {brief.assumptions.length > 0 && <section className="assumptions">
+              <strong>模板初始假设</strong>
+              {brief.assumptions.map((assumption) => <div key={assumption}>
+                <label className="check-label"><input type="checkbox" checked={confirmed.includes(assumption)} onChange={(event) => setConfirmed((current) => event.target.checked
+                  ? [...current, assumption] : current.filter((item) => item !== assumption))} />明确确认此假设</label>
+                <p>{assumption}</p>
+              </div>)}
+            </section>}
+          </> : <p className="muted small">此项目还没有需求记录；保存后会生成可回答的关键澄清项。</p>}
+          <p className="muted small">保存会生成一个项目版本，不重算已有 CAD 几何。只有勾选的假设会记为用户已确认。</p>
+        </div>
+        <footer>
+          <button type="button" className="secondary" onClick={onClose}>取消</button>
+          <button className="primary" disabled={!!busy || !canWrite}>保存需求与回答</button>
+        </footer>
+      </form>
+    </Modal>
+  );
+}
+function AddFeature({ onClose }: { onClose: () => void }) {
+  const project = useDesign((s) => s.project)!;
+  const busy = useDesign((s) => s.busy),
+    tool = useDesign((s) => s.tool);
+  const targets = project.part_definitions.filter((part) => part.import_id && part.source_has_geometry);
+  const selected = useDesign((s) => s.selected);
+  const selectedInstanceId = selected?.startsWith("instance:") ? selected.slice(9) : null;
+  const selectedInstance = project.instances.find((instance) => instance.instance_id === selectedInstanceId);
+  const selectedDefinition = selectedInstance && project.part_definitions.find((part) => part.definition_id === selectedInstance.definition_id);
+  const initialTarget = selectedDefinition?.source_has_geometry ? selectedDefinition.definition_id : targets[0]?.definition_id ?? "";
+  const hasShell = project.features.some((feature) => feature.type === "shell");
+  const hasStock = project.features.some((feature) => feature.type === "stock");
+  const hasSheetBlank = project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === null);
+  const blankProject = !hasShell && project.features.length === 0 && project.step_imports.length === 0;
+  const initialType = blankProject ? (project.spec.process === "cnc" ? "stock" : project.spec.process === "sheet_metal" ? "sheet_blank" : "shell")
+    : hasShell ? "component" : hasStock ? "pocket" : hasSheetBlank ? "flange" : "hole";
+  const [type, setType] = useState(initialType);
+  const [name, setName] = useState(blankProject ? (project.spec.process === "cnc" ? "矩形毛坯" : project.spec.process === "sheet_metal" ? "钣金平板" : project.spec.process === "fdm" ? "打印主体" : "外壳主体") : hasShell ? "新器件包络" : "新零件特征");
+  const [params, setParams] = useState<Record<string, number | string | boolean | string[]>>(
+    defaults[initialType],
+  );
+  const [targetDefinitionId, setTargetDefinitionId] = useState(initialTarget);
+  const [profile, setProfile] = useState<"rectangle" | "circle">("rectangle");
+  const [profileData, setProfileData] = useState({ x: 0, y: 0, z: 0, width: 10, height: 10, radius: 3, length: 10 });
+  const targetDefinition = targets.find((part) => part.definition_id === targetDefinitionId);
+  const targetSketchFeature = targetDefinition !== undefined && ["extrude", "cut", "hole"].includes(type);
+  const targetCncFeature = targetDefinition?.manufacturing?.process === "cnc" && ["pocket", "counterbore"].includes(type);
+  const targetSheetBlank = project.features.find((feature) => feature.type === "sheet_blank"
+    && feature.target_definition_id === targetDefinitionId);
+  const targetSheetFeature = targetDefinition?.manufacturing?.process === "sheet_metal"
+    && ["sheet_blank", "flange", "sheet_cutout"].includes(type);
+  const availableTypes = blankProject ? [initialType] : hasStock ? ["pocket", "counterbore"] : hasSheetBlank ? ["flange", "sheet_cutout"] : hasShell ? Object.keys(defaults).filter((item) =>
+    (item !== "lid" || !project.features.some((feature) => feature.type === "lid"))
+    && (!(["locator", "snap_fit"].includes(item)) || project.features.some((feature) => feature.type === "lid")),
+  ).concat(targets.length ? ["extrude", "cut", "hole"] : []) : ["extrude", "cut", "hole"];
+  if (targets.some((part) => part.manufacturing?.process === "cnc")) availableTypes.push("pocket", "counterbore");
+  if (targets.some((part) => part.manufacturing?.process === "sheet_metal"
+    && !project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id)))
+    availableTypes.push("sheet_blank");
+  if (targets.some((part) => part.manufacturing?.process === "sheet_metal"
+    && project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id)))
+    availableTypes.push("flange", "sheet_cutout");
+  return (
+    <Modal title="添加参数化特征" onClose={onClose}>
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          const shell = project.features.find((f) => f.type === "shell");
+          const stock = project.features.find((f) => f.type === "stock");
+          const sheetBlank = project.features.find((f) => f.type === "sheet_blank" && f.target_definition_id === null);
+          const dependencies = shell ? [shell.feature_id] : stock ? [stock.feature_id] : sheetBlank ? [sheetBlank.feature_id] : [];
+          if (["locator", "snap_fit"].includes(type)) {
+            const lid = project.features.find((feature) => feature.type === "lid");
+            if (lid) dependencies.push(lid.feature_id);
+          }
+          if (targetSketchFeature) {
+            const sketchId = `profile-${crypto.randomUUID().replaceAll("-", "")}`;
+            const sketch = {
+              sketch_id: sketchId, name: `${name}轮廓`, plane: "XY", origin: [0, 0, profileData.z],
+              entities: profile === "circle" ? [{ entity_id: "profile-circle", type: "circle", center: [profileData.x, profileData.y], radius: profileData.radius, construction: false }] : [
+                { entity_id: "profile-bottom", type: "line", start: [profileData.x, profileData.y], end: [profileData.x + profileData.width, profileData.y], construction: false },
+                { entity_id: "profile-right", type: "line", start: [profileData.x + profileData.width, profileData.y], end: [profileData.x + profileData.width, profileData.y + profileData.height], construction: false },
+                { entity_id: "profile-top", type: "line", start: [profileData.x + profileData.width, profileData.y + profileData.height], end: [profileData.x, profileData.y + profileData.height], construction: false },
+                { entity_id: "profile-left", type: "line", start: [profileData.x, profileData.y + profileData.height], end: [profileData.x, profileData.y], construction: false },
+              ], constraints: [],
+            };
+            const result = await tool("apply_design_changes", {
+              idempotency_key: crypto.randomUUID(),
+              changes: [
+                { tool: "create_sketch", arguments: { sketch } },
+                { tool: "create_feature", arguments: { feature: {
+                  name, type, parameters: { sketch_id: sketchId, length: profileData.length, reverse: false },
+                  depends_on: [], target_definition_id: targetDefinitionId,
+                } } },
+              ],
+            }, `添加 ${name}`);
+            if (result !== undefined) onClose();
+            return;
+          }
+          const result = await tool(
+            "create_feature",
+            {
+              feature: {
+                name,
+                type,
+                parameters: params,
+                depends_on: targetSheetFeature
+                  ? type === "sheet_blank" ? [] : targetSheetBlank ? [targetSheetBlank.feature_id] : []
+                  : targetCncFeature ? [] : dependencies,
+                ...(targetCncFeature || targetSheetFeature ? { target_definition_id: targetDefinitionId } : {}),
+              },
+            },
+            `添加 ${name}`,
+          );
+          if (result !== undefined) onClose();
+        }}
+      >
+        <div className="modal-content">
+          <label className="stacked-label">
+            特征类型
+            <select
+              value={type}
+              onChange={(e) => {
+                const next = e.target.value;
+                setType(next);
+                if (["pocket", "counterbore"].includes(next) && targetDefinition?.manufacturing?.process !== "cnc")
+                  setTargetDefinitionId(targets.find((part) => part.manufacturing?.process === "cnc")?.definition_id ?? "");
+                if (next === "sheet_blank") {
+                  const eligible = targets.find((part) => part.manufacturing?.process === "sheet_metal"
+                    && !project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id));
+                  if (targetDefinition?.definition_id !== eligible?.definition_id) setTargetDefinitionId(eligible?.definition_id ?? "");
+                }
+                if (["flange", "sheet_cutout"].includes(next)) {
+                  const eligible = targets.find((part) => part.manufacturing?.process === "sheet_metal"
+                    && project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id));
+                  if (targetDefinition?.definition_id !== eligible?.definition_id) setTargetDefinitionId(eligible?.definition_id ?? "");
+                }
+                setParams(defaults[next] || {});
+                setProfile(next === "hole" ? "circle" : "rectangle");
+                setName(`新${featureNames[next] || "特征"}`);
+              }}
+            >
+              {availableTypes
+                .map((t) => (
+                  <option key={t} value={t}>
+                    {featureNames[t]}
+                  </option>
+                ))}
+            </select>
+          </label>
+          {(targetSketchFeature || targetCncFeature || ["pocket", "counterbore"].includes(type)
+            || targetSheetFeature || ["sheet_blank", "flange", "sheet_cutout"].includes(type) && !hasSheetBlank) && <label className="stacked-label">目标 STEP 零件
+            <select value={targetDefinitionId} onChange={(event) => setTargetDefinitionId(event.target.value)}>
+              {targets.filter((part) => ["pocket", "counterbore"].includes(type)
+                ? part.manufacturing?.process === "cnc"
+                : ["sheet_blank", "flange", "sheet_cutout"].includes(type)
+                  ? part.manufacturing?.process === "sheet_metal"
+                    && (type === "sheet_blank"
+                      ? !project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id)
+                      : project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id))
+                  : true)
+                .map((part) => <option key={part.definition_id} value={part.definition_id}>{part.name}</option>)}
+            </select>
+          </label>}
+          {targetSketchFeature && <>
+            <label className="stacked-label">草图轮廓
+              <select value={profile} disabled={type === "hole"} onChange={(event) => setProfile(event.target.value as "rectangle" | "circle")}>
+                <option value="rectangle">矩形</option><option value="circle">圆形</option>
+              </select>
+            </label>
+            <div className="parameter-fields">
+              {(["x", "y", "z"] as const).map((key) => <label className="parameter-field" key={key}><span>{key.toUpperCase()} 位置</span>
+                <div><input type="number" step="any" value={profileData[key]} onChange={(event) => setProfileData((value) => ({ ...value, [key]: Number(event.target.value) }))} /><em>mm</em></div></label>)}
+              {profile === "circle" ? <label className="parameter-field"><span>半径</span><div><input type="number" min="0.01" step="any" value={profileData.radius} onChange={(event) => setProfileData((value) => ({ ...value, radius: Number(event.target.value) }))} /><em>mm</em></div></label> : <>
+                {(["width", "height"] as const).map((key) => <label className="parameter-field" key={key}><span>{key === "width" ? "宽度" : "高度"}</span>
+                  <div><input type="number" min="0.01" step="any" value={profileData[key]} onChange={(event) => setProfileData((value) => ({ ...value, [key]: Number(event.target.value) }))} /><em>mm</em></div></label>)}
+              </>}
+              <label className="parameter-field"><span>拉伸/切除长度</span><div><input type="number" min="0.01" step="any" value={profileData.length} onChange={(event) => setProfileData((value) => ({ ...value, length: Number(event.target.value) }))} /><em>mm</em></div></label>
+            </div>
+          </>}
+          <label className="stacked-label">
+            特征名称
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              required
+              maxLength={100}
+            />
+          </label>
+          {!targetSketchFeature && <ParameterInputs descriptors={fields[type] || []} values={params}
+            onChange={(k, v) => setParams((p) => ({ ...p, [k]: v }))} />}
+          <p className="muted small">
+            {targetSketchFeature ? "草图按所选零件的局部 XY 坐标创建；草图与特征在同一项目修订中验证提交。"
+              : targetCncFeature ? "CNC 坐标以零件包围盒最小 X/Y 和最高 Z 为基准，从 +Z 顶面加工。"
+                : targetSheetFeature && type === "sheet_blank" ? "此特征会用显式输入的平板长、宽、厚度重建选中零件的实体；原始 STEP 文件仍保留为来源记录。"
+                  : targetSheetFeature ? "折弯与孔槽按显式定义的平板局部坐标重建；DXF 需要匹配的折弯资料。"
+                : "坐标原点为外壳左前下角。新增特征必须通过精确几何计算；失败时保留当前版本。"}
+          </p>
+        </div>
+        <footer>
+          <button className="secondary" type="button" onClick={onClose}>
+            取消
+          </button>
+          <button className="primary" disabled={!!busy}>
+            <Plus size={14} />
+            创建并计算
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  );
+}
+function MechanismEditor({ instance, definition }: { instance: PartInstance; definition: PartDefinition }) {
+  const tool = useDesign((s) => s.tool),
+    busy = useDesign((s) => s.busy),
+    runDynamics = useDesign((s) => s.runDynamics),
+    analysisRun = useDesign((s) => s.analysisRun),
+    project = useDesign((s) => s.project)!,
+    user = useDesign((s) => s.user),
+    projects = useDesign((s) => s.projects);
+  const readOnly = !!user && !user.is_admin
+    && !["owner", "editor"].includes(projects.find((item) => item.id === project.id)?.role ?? "");
+  const [datumName, setDatumName] = useState("安装基准");
+  const [datumKind, setDatumKind] = useState<Datum["kind"]>("frame");
+  const [datumPosition, setDatumPosition] = useState<[number, number, number]>([0, 0, 0]);
+  const [datumRotation, setDatumRotation] = useState<[number, number, number]>([0, 0, 0]);
+  const [editingDatumId, setEditingDatumId] = useState<string | null>(null);
+  const [childId, setChildId] = useState("");
+  const [jointKind, setJointKind] = useState<Joint["kind"]>("revolute");
+  const [editingJointId, setEditingJointId] = useState<string | null>(null);
+  const [parentDatumId, setParentDatumId] = useState("");
+  const [childDatumId, setChildDatumId] = useState("");
+  const [jointName, setJointName] = useState("转动关节");
+  const [lower, setLower] = useState("");
+  const [upper, setUpper] = useState("");
+  const [driveMode, setDriveMode] = useState<NonNullable<Joint["drive"]>["mode"]>("position");
+  const [driveValue, setDriveValue] = useState("");
+  const [duration, setDuration] = useState("0.2");
+  const [timeStep, setTimeStep] = useState("0.002");
+  const [clearanceThreshold, setClearanceThreshold] = useState("1");
+  const [maxSurfaceMotion, setMaxSurfaceMotion] = useState("1");
+  const [groundInstanceId, setGroundInstanceId] = useState("");
+  const [springEnabled, setSpringEnabled] = useState(false);
+  const [springKind, setSpringKind] = useState<"linear" | "rotational">("linear");
+  const [springChildId, setSpringChildId] = useState("");
+  const [springParentDatumId, setSpringParentDatumId] = useState("");
+  const [springChildDatumId, setSpringChildDatumId] = useState("");
+  const [springStiffness, setSpringStiffness] = useState("");
+  const [springDamping, setSpringDamping] = useState("");
+  const [springRest, setSpringRest] = useState("0");
+  const [topology, setTopology] = useState<{
+    components: { instance_ids: string[]; joint_ids: string[]; topology: "open" | "closed" }[];
+    unconnected_instance_ids: string[]; invalid_joint_ids: string[];
+  } | null>(null);
+  const physicalInstances = project.instances.filter((part) => {
+    const partDefinition = project.part_definitions.find((item) => item.definition_id === part.definition_id);
+    return partDefinition?.kind !== "reference";
+  });
+  const dynamicInstances = physicalInstances.filter((part) => {
+    const partDefinition = project.part_definitions.find((item) => item.definition_id === part.definition_id);
+    return partDefinition?.kind === "manufactured" && !!partDefinition.manufacturing
+      && project.geometry?.parts.some((geometryPart) => geometryPart.part_id === part.instance_id);
+  });
+  const children = physicalInstances.filter((part) => part.instance_id !== instance.instance_id);
+  const child = children.find((part) => part.instance_id === childId) ?? children[0];
+  const childDefinition = child && project.part_definitions.find((item) => item.definition_id === child.definition_id);
+  const springChild = dynamicInstances.find((part) => part.instance_id === springChildId)
+    ?? dynamicInstances.find((part) => part.instance_id !== instance.instance_id);
+  const springChildDefinition = springChild && project.part_definitions.find((item) => item.definition_id === springChild.definition_id);
+  const allowedDatum = (datum: Datum) => datum.status === "valid"
+    && (jointKind === "fixed" ? datum.kind === "frame" : datum.kind === "axis" || datum.kind === "frame");
+  const parentDatums = definition.datums.filter(allowedDatum);
+  const childDatums = childDefinition?.datums.filter(allowedDatum) ?? [];
+  const springDatumAllowed = (datum: Datum) => datum.status === "valid"
+    && (springKind === "linear" ? datum.kind === "point" || datum.kind === "frame" : datum.kind === "axis" || datum.kind === "frame");
+  const springParentDatums = definition.datums.filter(springDatumAllowed);
+  const springChildDatums = springChildDefinition?.datums.filter(springDatumAllowed) ?? [];
+  const selectedSpringParent = springParentDatums.find((datum) => datum.datum_id === springParentDatumId) ?? springParentDatums[0];
+  const selectedSpringChild = springChildDatums.find((datum) => datum.datum_id === springChildDatumId) ?? springChildDatums[0];
+  const visibleAnalysis = analysisRun?.project_id === project.id ? analysisRun : null;
+  const lastSample = visibleAnalysis?.result?.samples[visibleAnalysis.result.samples.length - 1];
+  const trajectory = visibleAnalysis?.result?.trajectory;
+  const instanceName = (id: string) => project.instances.find((part) => part.instance_id === id)?.name ?? id;
+  const selectedParentDatum = parentDatums.find((datum) => datum.datum_id === parentDatumId) ?? parentDatums[0];
+  const selectedChildDatum = childDatums.find((datum) => datum.datum_id === childDatumId) ?? childDatums[0];
+  const quaternion = (degrees: [number, number, number]) => {
+    const [x, y, z] = degrees.map((angle) => angle * Math.PI / 360);
+    const sx = Math.sin(x), cx = Math.cos(x), sy = Math.sin(y), cy = Math.cos(y), sz = Math.sin(z), cz = Math.cos(z);
+    return [sx * cy * cz - cx * sy * sz, cx * sy * cz + sx * cy * sz,
+      cx * cy * sz - sx * sy * cz, cx * cy * cz + sx * sy * sz] as Pose["rotation_xyzw"];
+  };
+  const eulerDegrees = (rotation: Pose["rotation_xyzw"]): [number, number, number] => {
+    const [x, y, z, w] = rotation;
+    return [Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)),
+      Math.asin(Math.max(-1, Math.min(1, 2 * (w * y - z * x)))),
+      Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))]
+      .map((angle) => angle * 180 / Math.PI) as [number, number, number];
+  };
+  const field = (label: string, value: number, onChange: (value: number) => void, unit = "mm") => (
+    <label className="parameter-field" key={label}><span>{label}</span><div>
+      <input aria-label={label} type="number" step="any" value={value}
+        onChange={(event) => onChange(Number(event.target.value))} /><em>{unit}</em>
+    </div></label>
+  );
+  const optionalField = (label: string, value: string, onChange: (value: string) => void, unit: string) => (
+    <label className="parameter-field" key={label}><span>{label}</span><div>
+      <input aria-label={label} type="number" step="any" value={value}
+        onChange={(event) => onChange(event.target.value)} /><em>{unit}</em>
+    </div></label>
+  );
+  return <div className="inspector-section">
+    <div className="section-label">装配基准与关节 <span>按实例引用命名基准</span></div>
+    {definition.kind === "reference" ? <p className="muted small">参考包络不能作为运动关节的实体。</p> : <>
+      <form onSubmit={(event) => {
+        event.preventDefault();
+        void tool(editingDatumId ? "update_datum" : "create_datum", { definition_id: definition.definition_id, datum: {
+          datum_id: editingDatumId ?? `datum-${crypto.randomUUID()}`, name: datumName, kind: datumKind,
+          pose: { translation_mm: datumPosition, rotation_xyzw: quaternion(datumRotation) }, status: "valid", invalid_reason: null,
+        } }, `${editingDatumId ? "更新" : "添加"} ${instance.name} 的基准`).then((result) => {
+          if (result) setEditingDatumId(null);
+        });
+      }}>
+        <label className="stacked-label">基准名称<input value={datumName} maxLength={100} required
+          onChange={(event) => setDatumName(event.target.value)} /></label>
+        <label className="stacked-label">类型<select value={datumKind} onChange={(event) => setDatumKind(event.target.value as Datum["kind"])}>
+          <option value="frame">坐标系</option><option value="axis">轴（局部 +Z）</option>
+          <option value="plane">平面（局部 XY）</option><option value="point">点</option>
+        </select></label>
+        <div className="parameter-fields">
+          {(["X", "Y", "Z"] as const).map((axis, index) => field(`基准位置 ${axis}`, datumPosition[index], (value) =>
+            setDatumPosition((current) => current.map((item, i) => i === index ? value : item) as typeof datumPosition)))}
+          {(["X", "Y", "Z"] as const).map((axis, index) => field(`基准旋转 ${axis}`, datumRotation[index], (value) =>
+            setDatumRotation((current) => current.map((item, i) => i === index ? value : item) as typeof datumRotation), "°"))}
+        </div>
+        <p className="muted small">坐标和方向相对零件定义局部坐标；轴与平面分别使用局部 +Z 和 XY。</p>
+        <button className="secondary" disabled={!!busy || readOnly}>{editingDatumId ? "保存基准" : "添加基准"}</button>
+        {editingDatumId && <button className="secondary" type="button" disabled={!!busy}
+          onClick={() => setEditingDatumId(null)}>取消编辑</button>}
+      </form>
+      <ul className="operation-list">
+        {definition.datums.map((datum) => <li key={datum.datum_id}>
+          <div><strong>{datum.name}</strong><span>{datum.kind} · {datum.datum_id}{datum.status === "invalid" ? ` · ${datum.invalid_reason}` : ""}</span></div>
+          <button className="icon-button" aria-label={`编辑基准 ${datum.name}`} disabled={!!busy || readOnly}
+            onClick={() => {
+              setEditingDatumId(datum.datum_id); setDatumName(datum.name); setDatumKind(datum.kind);
+              setDatumPosition(datum.pose.translation_mm); setDatumRotation(eulerDegrees(datum.pose.rotation_xyzw));
+            }}>编辑</button>
+          <button className="icon-button" aria-label={`删除基准 ${datum.name}`} disabled={!!busy || readOnly}
+            onClick={() => window.confirm(`删除基准“${datum.name}”？引用它的关节会失效。`)
+              && void tool("delete_datum", { definition_id: definition.definition_id, datum_id: datum.datum_id, confirm: true }, `删除基准 ${datum.name}`)}>
+            <Trash2 size={14} />
+          </button>
+        </li>)}
+      </ul>
+      {children.length > 0 ? <form onSubmit={(event) => {
+        event.preventDefault();
+        if (!child || !childDefinition || !selectedParentDatum || !selectedChildDatum) return;
+        const limits = lower !== "" || upper !== "" ? { lower: lower === "" ? null : Number(lower), upper: upper === "" ? null : Number(upper) } : null;
+        const drive = jointKind !== "fixed" && driveValue !== "" ? { mode: driveMode, value: Number(driveValue) } : null;
+        void tool(editingJointId ? "update_joint" : "create_joint", { joint: {
+          joint_id: editingJointId ?? `joint-${crypto.randomUUID()}`, name: jointName, kind: jointKind,
+          parent_instance_id: instance.instance_id, child_instance_id: child.instance_id,
+          parent_datum_id: selectedParentDatum.datum_id, child_datum_id: selectedChildDatum.datum_id,
+          limits: jointKind === "fixed" ? null : limits, drive,
+          status: "valid", invalid_reason: null,
+        } }, `${editingJointId ? "更新" : "创建"} ${jointName}`).then((result) => {
+          if (result) setEditingJointId(null);
+        });
+      }}>
+        <label className="stacked-label">连接到<select value={child?.instance_id ?? ""}
+          onChange={(event) => setChildId(event.target.value)}>
+          {children.map((part) => <option key={part.instance_id} value={part.instance_id}>{part.name}</option>)}
+        </select></label>
+        <label className="stacked-label">关节类型<select value={jointKind} onChange={(event) => {
+          const next = event.target.value as Joint["kind"];
+          setJointKind(next); setJointName(next === "fixed" ? "固定关节" : next === "revolute" ? "转动关节" : "移动关节");
+          setLower(""); setUpper(""); setDriveMode("position"); setDriveValue("");
+        }}><option value="fixed">固定</option><option value="revolute">转动</option><option value="prismatic">移动</option></select></label>
+        <label className="stacked-label">本零件基准<select value={selectedParentDatum?.datum_id ?? ""}
+          onChange={(event) => setParentDatumId(event.target.value)}>
+          {parentDatums.map((datum) => <option key={datum.datum_id} value={datum.datum_id}>{datum.name}</option>)}
+        </select></label>
+        <label className="stacked-label">对方零件基准<select value={selectedChildDatum?.datum_id ?? ""}
+          onChange={(event) => setChildDatumId(event.target.value)}>
+          {childDatums.map((datum) => <option key={datum.datum_id} value={datum.datum_id}>{datum.name}</option>)}
+        </select></label>
+        <label className="stacked-label">关节名称<input value={jointName} maxLength={100} required
+          onChange={(event) => setJointName(event.target.value)} /></label>
+        {jointKind !== "fixed" && <>
+          <div className="parameter-fields">
+            {optionalField("下限", lower, setLower, jointKind === "revolute" ? "°" : "mm")}
+            {optionalField("上限", upper, setUpper, jointKind === "revolute" ? "°" : "mm")}
+          </div>
+          <label className="stacked-label">驱动类型<select value={driveMode} onChange={(event) => setDriveMode(event.target.value as NonNullable<Joint["drive"]>["mode"])}>
+            <option value="position">位置</option><option value="velocity">速度</option>
+            {jointKind === "revolute" ? <option value="torque">力矩</option> : <option value="force">力</option>}
+          </select></label>
+          {optionalField("驱动值", driveValue, setDriveValue,
+            jointKind === "revolute" ? driveMode === "torque" ? "N·m" : driveMode === "velocity" ? "°/s" : "°"
+              : driveMode === "force" ? "N" : driveMode === "velocity" ? "mm/s" : "mm")}
+          <p className="muted small">限位单位：转动关节为度，移动关节为毫米。驱动值是本阶段的常量设定。</p>
+        </>}
+        {!parentDatums.length || !childDatums.length
+          ? <p className="muted small">两零件需先各自创建有效的坐标系；运动关节也可用轴基准。</p>
+          : <button className="secondary" disabled={!!busy || readOnly || !child}>{editingJointId ? "保存关节" : "创建关节"}</button>}
+        {editingJointId && <button className="secondary" type="button" disabled={!!busy}
+          onClick={() => setEditingJointId(null)}>取消编辑</button>}
+      </form> : <p className="muted small">装配中还没有其他实体零件可连接。</p>}
+    </>}
+    <div className="operation-list">
+      {project.joints.filter((joint) => joint.parent_instance_id === instance.instance_id || joint.child_instance_id === instance.instance_id)
+        .map((joint) => <div key={joint.joint_id} className="operation-row">
+          <div><strong>{joint.name} · {joint.kind}</strong>
+            <span>{joint.parent_instance_id} ↔ {joint.child_instance_id}{joint.status === "invalid" ? ` · ${joint.invalid_reason}` : ""}</span></div>
+          {joint.parent_instance_id === instance.instance_id && <button className="icon-button" aria-label={`编辑关节 ${joint.name}`} disabled={!!busy || readOnly}
+            onClick={() => {
+              setEditingJointId(joint.joint_id); setChildId(joint.child_instance_id); setJointKind(joint.kind);
+              setJointName(joint.name); setParentDatumId(joint.parent_datum_id); setChildDatumId(joint.child_datum_id);
+              setLower(joint.limits?.lower === null || joint.limits?.lower === undefined ? "" : String(joint.limits.lower));
+              setUpper(joint.limits?.upper === null || joint.limits?.upper === undefined ? "" : String(joint.limits.upper));
+              setDriveMode(joint.drive?.mode ?? "position"); setDriveValue(joint.drive ? String(joint.drive.value) : "");
+            }}>编辑</button>}
+          <button className="icon-button" aria-label={`删除关节 ${joint.name}`} disabled={!!busy || readOnly}
+            onClick={() => window.confirm(`删除关节“${joint.name}”？`)
+              && void tool("delete_joint", { joint_id: joint.joint_id, confirm: true }, `删除关节 ${joint.name}`)}>
+            <Trash2 size={14} />
+          </button>
+        </div>)}
+    </div>
+    <button className="secondary" type="button" disabled={!!busy || readOnly} onClick={async () => {
+      const result = await tool("list_assembly", {}, "读取关节拓扑") as { joint_topology?: typeof topology } | undefined;
+      setTopology(result?.joint_topology ?? null);
+    }}>读取开链/闭环关系</button>
+    {topology && <p className="muted small">{topology.components.length
+      ? topology.components.map((component) => `${component.topology === "closed" ? "闭环" : "开链"}：${component.instance_ids.join(" ↔ ")}`).join("；")
+      : "尚无有效关节"}{topology.invalid_joint_ids.length ? `；失效关节：${topology.invalid_joint_ids.join("、")}` : ""}</p>}
+    <p className="muted small">拓扑分类不验证闭环可动性；Chrono 按当前版本计算刚体运动。仿真每步检查关节限位，超限即失败。</p>
+    <div className="analysis-controls">
+      <strong>刚体动力学 · Chrono 10.0.0</strong>
+      <div className="parameter-fields">
+        <label className="stacked-label">时长 (s)<input type="number" min="0.001" max="20" step="0.001" value={duration}
+          onChange={(event) => setDuration(event.target.value)} /></label>
+        <label className="stacked-label">步长 (s)<input type="number" min="0.0001" max="0.02" step="0.0001" value={timeStep}
+          onChange={(event) => setTimeStep(event.target.value)} /></label>
+      </div>
+      <div className="parameter-fields">
+        <label className="stacked-label">近距阈值 (mm)<input type="number" min="0" max="50" step="0.1" value={clearanceThreshold}
+          onChange={(event) => setClearanceThreshold(event.target.value)} /></label>
+        <label className="stacked-label">最大表面采样位移 (mm)<input type="number" min="0.01" max="50" step="0.1" value={maxSurfaceMotion}
+          onChange={(event) => setMaxSurfaceMotion(event.target.value)} /></label>
+      </div>
+      <label className="stacked-label">固定实例<select value={groundInstanceId} onChange={(event) => setGroundInstanceId(event.target.value)}>
+        <option value="">无，整体自由运动</option>
+        {dynamicInstances.map((part) => <option key={part.instance_id} value={part.instance_id}>{part.name}</option>)}
+      </select></label>
+      <label className="check-label"><input type="checkbox" checked={springEnabled} disabled={readOnly}
+        onChange={(event) => setSpringEnabled(event.target.checked)} />加入一个弹簧/阻尼器</label>
+      {springEnabled && springChild && <>
+        <div className="parameter-fields analysis-control-row">
+          <label className="stacked-label">类型<select value={springKind} onChange={(event) => setSpringKind(event.target.value as typeof springKind)}>
+            <option value="linear">线性</option><option value="rotational">转动</option>
+          </select></label>
+          <label className="stacked-label">连接零件<select value={springChild.instance_id} onChange={(event) => setSpringChildId(event.target.value)}>
+            {dynamicInstances.filter((part) => part.instance_id !== instance.instance_id).map((part) =>
+              <option key={part.instance_id} value={part.instance_id}>{part.name}</option>)}
+          </select></label>
+        </div>
+        <div className="parameter-fields analysis-control-row">
+          <label className="stacked-label">本零件基准<select value={selectedSpringParent?.datum_id ?? ""} onChange={(event) => setSpringParentDatumId(event.target.value)}>
+            {springParentDatums.map((datum) => <option key={datum.datum_id} value={datum.datum_id}>{datum.name}</option>)}
+          </select></label>
+          <label className="stacked-label">对方基准<select value={selectedSpringChild?.datum_id ?? ""} onChange={(event) => setSpringChildDatumId(event.target.value)}>
+            {springChildDatums.map((datum) => <option key={datum.datum_id} value={datum.datum_id}>{datum.name}</option>)}
+          </select></label>
+        </div>
+        <div className="parameter-fields analysis-control-row">
+          <label className="stacked-label">刚度 {springKind === "linear" ? "(N/m)" : "(N·m/rad)"}<input type="number" min="0" max="1000000000000" step="any" value={springStiffness} onChange={(event) => setSpringStiffness(event.target.value)} /></label>
+          <label className="stacked-label">阻尼 {springKind === "linear" ? "(N·s/m)" : "(N·m·s/rad)"}<input type="number" min="0" max="1000000000000" step="any" value={springDamping} onChange={(event) => setSpringDamping(event.target.value)} /></label>
+        </div>
+        <label className="stacked-label">静止长度 (m) / 静止角 (rad)<input type="number" min={springKind === "linear" ? "0" : undefined} max="1000000" step="any" value={springRest} onChange={(event) => setSpringRest(event.target.value)} /></label>
+        <p className="muted small">需在两个零件上先创建有效点/坐标系基准；转动弹簧需有效轴/坐标系基准。刚度和阻尼至少有一个大于零。</p>
+      </>}
+      {springEnabled && !springChild && <p className="muted small">添加弹簧/阻尼器至少需要两个有材料快照的制造实例。</p>}
+      <button className="secondary" type="button" disabled={!!busy || readOnly || !dynamicInstances.length || !Number(duration) || !Number(timeStep)
+        || Math.ceil(Number(duration) / Number(timeStep)) > 2000
+        || !Number.isFinite(Number(clearanceThreshold)) || Number(clearanceThreshold) < 0 || Number(clearanceThreshold) > 50
+        || !Number.isFinite(Number(maxSurfaceMotion)) || Number(maxSurfaceMotion) <= 0 || Number(maxSurfaceMotion) > 50
+        || (springEnabled && (!springChild || !selectedSpringParent || !selectedSpringChild
+          || !Number.isFinite(Number(springRest)) || Number(springStiffness) < 0 || Number(springDamping) < 0
+          || Number(springStiffness) === 0 && Number(springDamping) === 0))}
+        onClick={() => void runDynamics({duration_s: Number(duration), time_step_s: Number(timeStep),
+          ground_instance_ids: groundInstanceId ? [groundInstanceId] : [],
+          clearance_threshold_mm: Number(clearanceThreshold), max_surface_motion_mm: Number(maxSurfaceMotion),
+          springs: springEnabled ? [{
+            spring_id: "spring-editor", kind: springKind,
+            parent_instance_id: instance.instance_id, child_instance_id: springChild!.instance_id,
+            parent_datum_id: selectedSpringParent!.datum_id, child_datum_id: selectedSpringChild!.datum_id,
+            ...(springKind === "linear" ? { stiffness_n_m: Number(springStiffness), damping_n_s_m: Number(springDamping), rest_length_m: Number(springRest) }
+              : { stiffness_n_m_rad: Number(springStiffness), damping_n_m_s_rad: Number(springDamping), rest_angle_rad: Number(springRest) }),
+          } as SpringDamper] : []})}>
+        {busy === "运行 Chrono 动力学分析" ? "提交中…" : "运行动力学分析"}
+      </button>
+      {visibleAnalysis?.status === "running" && <button className="text-button" type="button" onClick={() => void useDesign.getState().cancelDynamics()}>取消分析</button>}
+      {visibleAnalysis && <div className="operation-list" role="status" aria-live="polite">
+        <p><strong>{visibleAnalysis.status === "completed" ? "分析完成" : visibleAnalysis.status === "running" ? "分析中" : "分析失败"}</strong>
+          {` · 来源 v${visibleAnalysis.design_version}`}{visibleAnalysis.stale || visibleAnalysis.design_version !== project.current_version ? " · 当前设计已更新" : ""}</p>
+        {visibleAnalysis.error && <p className="muted small">{visibleAnalysis.error.message}</p>}
+        {trajectory && <div className="trajectory-report">
+          <p><strong>{({ clear: "采样未发现干涉", collision: "采样发现干涉", near: "发现近距", inconclusive: "采样覆盖不完整", failed: "B-rep 轨迹检查失败" } as const)[trajectory.status]}</strong>
+            {` · ${trajectory.checked_sample_count}/${trajectory.solver_sample_count + trajectory.interpolated_sample_count} 个检查时刻 · ${trajectory.pair_check_count} 次零件对检查`}</p>
+          <p className="muted small">{`最大相邻表面位移上界 ${trajectory.maximum_surface_motion_mm.toFixed(3)} mm · 目标 ${trajectory.requested_surface_motion_mm.toFixed(3)} mm · 间距阈值 ${trajectory.clearance_threshold_mm.toFixed(3)} mm`}</p>
+          {trajectory.diagnostics.map((diagnostic) => <p className="muted small" key={diagnostic}>{diagnostic}</p>)}
+          {trajectory.collisions.slice(0, 8).map((pair) => <div className="operation-row" key={pair.part_ids.join(":")}>
+            <div><strong>{pair.part_ids.map(instanceName).join(" ↔ ")} · 干涉</strong>
+              <span>{`首次采样于 ${pair.first_sampled_collision_time_s?.toFixed(4) ?? "—"} s · 最大重叠 ${pair.maximum_interference_volume_mm3.toFixed(3)} mm³${pair.initial_interference_volume_mm3 > 0 ? ` · 初始穿透 ${pair.initial_interference_volume_mm3.toFixed(3)} mm³` : ""}`}</span></div>
+          </div>)}
+          {trajectory.collisions.length > 8 && <p className="muted small">另有 {trajectory.collisions.length - 8} 对干涉零件。</p>}
+          {trajectory.near_pairs.slice(0, 8).map((pair) => <div className="operation-row" key={pair.part_ids.join(":")}>
+            <div><strong>{pair.part_ids.map(instanceName).join(" ↔ ")} · 最近间距</strong>
+              <span>{`${pair.minimum_distance_mm?.toFixed(3) ?? "—"} mm · t=${pair.closest_time_s?.toFixed(4) ?? "—"} s`}</span></div>
+          </div>)}
+          {trajectory.near_pairs.length > 8 && <p className="muted small">另有 {trajectory.near_pairs.length - 8} 对零件处于近距阈值内。</p>}
+          <p className="muted small">检查仅覆盖输出时刻与细化后的离散采样；覆盖完整表示达到所设采样位移上界，不构成连续无碰撞证明。</p>
+        </div>}
+        {lastSample?.bodies.map((body) => <div className="operation-row" key={body.instance_id}>
+          <div><strong>{project.instances.find((part) => part.instance_id === body.instance_id)?.name ?? body.instance_id}</strong>
+            <span>质心 {body.position_m.map((value) => (value * 1000).toFixed(2)).join(", ")} mm · 速度 {body.velocity_m_s.map((value) => value.toFixed(3)).join(", ")} m/s</span>
+            <span>加速度 {body.acceleration_m_s2.map((value) => value.toFixed(3)).join(", ")} m/s²</span>
+            <span>相对转角 XYZ {eulerDegrees(body.rotation_xyzw).map((value) => value.toFixed(2)).join(", ")}° · 角速度 {body.angular_velocity_rad_s.map((value) => value.toFixed(3)).join(", ")} rad/s</span>
+            <span>角加速度 {body.angular_acceleration_rad_s2.map((value) => value.toFixed(3)).join(", ")} rad/s²</span></div>
+        </div>)}
+        {lastSample?.joint_reactions.map((reaction) => <div className="operation-row" key={reaction.joint_id}>
+          <div><strong>{project.joints.find((joint) => joint.joint_id === reaction.joint_id)?.name ?? reaction.joint_id} · 关节反力</strong>
+            <span>{reaction.force_n && reaction.torque_nm
+              ? `力 ${reaction.force_n.map((value) => value.toFixed(3)).join(", ")} N · 力矩 ${reaction.torque_nm.map((value) => value.toFixed(3)).join(", ")} N·m`
+              : "初始时刻尚未计算约束反力"}</span></div>
+        </div>)}
+        {lastSample?.spring_reactions.map((reaction) => <div className="operation-row" key={reaction.spring_id}>
+          <div><strong>{reaction.spring_id} · 弹簧/阻尼器响应</strong>
+            <span>{reaction.force_n === null ? "" : `力 ${reaction.force_n.toFixed(3)} N`}{reaction.torque_nm === null ? "" : `力矩 ${reaction.torque_nm.toFixed(3)} N·m`}</span></div>
+        </div>)}
+        <p className="muted small">{lastSample ? `${visibleAnalysis.result?.samples.length} 个输出时刻 · t=${lastSample.time_s.toFixed(4)} s` : "结果与输入版本绑定；输出包含质心轨迹、加速度与关节/弹簧反力。"}</p>
+      </div>}
+    </div>
+  </div>;
+}
+
+function PartInstanceEditor({ instance, definition }: { instance: PartInstance; definition: PartDefinition }) {
+  const tool = useDesign((s) => s.tool),
+    busy = useDesign((s) => s.busy),
+    exportPartFdm = useDesign((s) => s.exportPartFdm),
+    exportPartCnc = useDesign((s) => s.exportPartCnc),
+    exportPartSheet = useDesign((s) => s.exportPartSheet),
+    analysisRun = useDesign((s) => s.analysisRun),
+    staticRun = useDesign((s) => s.staticAnalysisRun), staticField = useDesign((s) => s.staticField),
+    runStaticAnalysis = useDesign((s) => s.runStaticAnalysis), cancelStaticAnalysis = useDesign((s) => s.cancelStaticAnalysis),
+    showStaticField = useDesign((s) => s.showStaticField), clearStaticField = useDesign((s) => s.clearStaticField),
+    project = useDesign((s) => s.project)!, user = useDesign((s) => s.user), projects = useDesign((s) => s.projects);
+  const readOnly = !!user && !user.is_admin
+    && !["owner", "editor"].includes(projects.find((item) => item.id === project.id)?.role ?? "");
+  const [pose, setPose] = useState<Pose>(instance.pose);
+  const [materials, setMaterials] = useState<MaterialSnapshot[]>([]);
+  const [processes, setProcesses] = useState<ProcessCatalogEntry[]>([]);
+  const [materialId, setMaterialId] = useState(definition.manufacturing?.material.material_id ?? "");
+  const [bendForm, setBendForm] = useState({
+    material_grade: definition.manufacturing?.sheet_metal_bend_data?.material_grade ?? "",
+    thickness_mm: definition.manufacturing?.sheet_metal_bend_data ? String(definition.manufacturing.sheet_metal_bend_data.thickness_mm) : "",
+    inside_radius_mm: definition.manufacturing?.sheet_metal_bend_data ? String(definition.manufacturing.sheet_metal_bend_data.inside_radius_mm) : "",
+    k_factor: definition.manufacturing?.sheet_metal_bend_data ? String(definition.manufacturing.sheet_metal_bend_data.k_factor) : "",
+    source_title: definition.manufacturing?.sheet_metal_bend_data?.source_title ?? "",
+    source_revision: definition.manufacturing?.sheet_metal_bend_data?.source_revision ?? "",
+    source_url: definition.manufacturing?.sheet_metal_bend_data?.source_url ?? "",
+    retrieved_on: definition.manufacturing?.sheet_metal_bend_data?.retrieved_on ?? "",
+  });
+  const [catalogError, setCatalogError] = useState("");
+  const [catalogReady, setCatalogReady] = useState(false);
+  const [supportAxis, setSupportAxis] = useState<"x" | "y" | "z">("x");
+  const [loadAxis, setLoadAxis] = useState<"x" | "y" | "z">("x");
+  const [supportSide, setSupportSide] = useState<"min" | "max">("min");
+  const [loadSide, setLoadSide] = useState<"min" | "max">("max");
+  const [supportKind, setSupportKind] = useState<"fixed" | "displacement">("fixed");
+  const [displacement, setDisplacement] = useState<[string, string, string]>(["0", "0", "0"]);
+  const [loadKind, setLoadKind] = useState<"force" | "pressure" | "moment">("force");
+  const [staticLoadMode, setStaticLoadMode] = useState<"manual" | "dynamics">("manual");
+  const [dynamicSampleTime, setDynamicSampleTime] = useState("");
+  const [dynamicBindings, setDynamicBindings] = useState<Record<string, { axis: "x" | "y" | "z"; side: "min" | "max" }>>({});
+  const [targetElementSize, setTargetElementSize] = useState("5");
+  const [force, setForce] = useState<[string, string, string]>(["100", "0", "0"]);
+  const [pressure, setPressure] = useState("100000");
+  const [moment, setMoment] = useState<[string, string, string]>(["0", "0", "1"]);
+  const [isotropicConfirmed, setIsotropicConfirmed] = useState(false);
+  useEffect(() => setPose(instance.pose), [instance]);
+  useEffect(() => {
+    const first = analysisRun?.result?.samples.find((sample) => sample.time_s > 0);
+    setDynamicSampleTime(first ? String(first.time_s) : "");
+    setDynamicBindings({});
+  }, [analysisRun?.run_id, analysisRun?.status]);
+  useEffect(() => setMaterialId(definition.manufacturing?.material.material_id ?? ""), [definition]);
+  useEffect(() => {
+    const bend = definition.manufacturing?.sheet_metal_bend_data;
+    setBendForm({
+      material_grade: bend?.material_grade ?? "", thickness_mm: bend ? String(bend.thickness_mm) : "",
+      inside_radius_mm: bend ? String(bend.inside_radius_mm) : "", k_factor: bend ? String(bend.k_factor) : "",
+      source_title: bend?.source_title ?? "", source_revision: bend?.source_revision ?? "",
+      source_url: bend?.source_url ?? "", retrieved_on: bend?.retrieved_on ?? "",
+    });
+  }, [definition]);
+  useEffect(() => {
+    let active = true;
+    void Promise.all([loadMaterialCatalog(), loadProcessCatalog()])
+      .then(([materialRows, processRows]) => {
+        if (!active) return;
+        setMaterials(materialRows);
+        setProcesses(processRows);
+        setCatalogReady(true);
+      })
+      .catch((error: unknown) => {
+        if (active) setCatalogError(error instanceof Error ? error.message : "无法加载制造目录");
+      });
+    return () => { active = false; };
+  }, []);
+  const dirty = JSON.stringify(pose) !== JSON.stringify(instance.pose);
+  const parent = project.instances.find((item) => item.instance_id === instance.parent_instance_id);
+  const [qx, qy, qz, qw] = pose.rotation_xyzw;
+  const angles = [
+    Math.atan2(2 * (qw * qx + qy * qz), 1 - 2 * (qx * qx + qy * qy)),
+    Math.asin(Math.max(-1, Math.min(1, 2 * (qw * qy - qz * qx)))),
+    Math.atan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz)),
+  ].map((angle) => angle * 180 / Math.PI);
+  const setAngles = (axis: number, degrees: number) => {
+    const euler = angles.map((angle, index) => index === axis ? degrees * Math.PI / 180 : angle * Math.PI / 180);
+    const [x, y, z] = euler.map((angle) => angle / 2);
+    const sx = Math.sin(x), cx = Math.cos(x), sy = Math.sin(y), cy = Math.cos(y), sz = Math.sin(z), cz = Math.cos(z);
+    setPose((current) => ({ ...current, rotation_xyzw: [sx * cy * cz - cx * sy * sz,
+      cx * sy * cz + sx * cy * sz, cx * cy * sz - sx * sy * cz, cx * cy * cz + sx * sy * sz] }));
+  };
+  const field = (label: string, value: number, update: (value: number) => void, unit = "mm") => (
+    <label className="parameter-field" key={label}>
+      <span>{label}</span>
+      <div><input aria-label={label} type="number" step="any" value={value}
+        onChange={(event) => update(Number(event.target.value))} /><em>{unit}</em></div>
+    </label>
+  );
+  const selectedMaterial = materials.find((material) => material.material_id === materialId);
+  const assignedMaterialId = definition.manufacturing?.material.material_id ?? "";
+  const assignedBend = definition.manufacturing?.sheet_metal_bend_data ?? null;
+  const parsedBend = sheetMetalBendDataSchema.safeParse({
+    ...bendForm,
+    thickness_mm: Number(bendForm.thickness_mm), inside_radius_mm: Number(bendForm.inside_radius_mm),
+    k_factor: Number(bendForm.k_factor),
+  });
+  const hasBendValues = Object.entries(bendForm).some(([key, value]) => key !== "material_grade" && value !== "");
+  const bendMatchesMaterial = parsedBend.success && selectedMaterial?.process === "sheet_metal"
+    && parsedBend.data.material_grade.trim().toLowerCase() === selectedMaterial.grade.trim().toLowerCase();
+  const bendIncomplete = hasBendValues && (!bendMatchesMaterial || !parsedBend.success);
+  const savedBend = selectedMaterial?.process === "sheet_metal" && parsedBend.success && bendMatchesMaterial
+    ? parsedBend.data : null;
+  const manufacturingChanged = materialId !== assignedMaterialId || JSON.stringify(savedBend) !== JSON.stringify(assignedBend);
+  const canSetManufacturing = definition.source_part_id !== null || definition.source_has_geometry;
+  const fdmExport = project.geometry?.part_fdm_exports.find((item) => item.instance_id === instance.instance_id);
+  const cncExport = project.geometry?.part_cnc_exports.find((item) => item.instance_id === instance.instance_id);
+  const fdmBuildSize = fdmExport
+    ? ([0, 1, 2] as const).map((axis) => fdmExport.build_bbox.max[axis] - fdmExport.build_bbox.min[axis])
+    : [];
+  const analysisPart = project.geometry?.parts.find((part) => part.part_id === instance.instance_id);
+  const materialSnapshot = definition.manufacturing?.material;
+  const supportsStatic = definition.kind === "manufactured" && !!materialSnapshot
+    && materialSnapshot.young_modulus_mpa !== null && materialSnapshot.poisson_ratio !== null && !!analysisPart;
+  const visibleStaticRun = staticRun?.project_id === project.id && staticRun.request.instance_id === instance.instance_id
+    ? staticRun : null;
+  const faceRegion = (regionId: string, name: string, axis: "x" | "y" | "z", side: "min" | "max") => {
+    if (!analysisPart) return null;
+    const index = axis === "x" ? 0 : axis === "y" ? 1 : 2;
+    const origin = analysisPart.bbox.min.map((value, i) => i === index
+      ? analysisPart.bbox[side][i]
+      : (value + analysisPart.bbox.max[i]) / 2);
+    const normal: [number, number, number] = [0, 0, 0];
+    normal[index] = side === "min" ? -1 : 1;
+    return { region_id: regionId, name, origin_mm: origin as [number, number, number], normal };
+  };
+  const selectedSupport = faceRegion("support", supportKind === "fixed" ? "固定支承" : "指定位移支承", supportAxis, supportSide);
+  const selectedLoad = faceRegion("load", "分布载荷", loadAxis, loadSide);
+  const currentDynamicsRun = analysisRun?.project_id === project.id && analysisRun.status === "completed"
+    && !analysisRun.stale && analysisRun.design_version === project.current_version && analysisRun.result
+    && analysisRun.result.samples.some((sample) => sample.bodies.some((body) => body.instance_id === instance.instance_id))
+    ? analysisRun : null;
+  const selectedDynamicSample = currentDynamicsRun?.result?.samples.find((sample) =>
+    sample.time_s > 0 && Math.abs(sample.time_s - Number(dynamicSampleTime)) <= 1e-9);
+  type DynamicSource = { source_type: "joint_reaction" | "joint_actuator" | "spring"; source_id: string;
+    key: string; label: string; support: boolean };
+  const dynamicSources: DynamicSource[] = currentDynamicsRun ? [
+    ...project.joints.filter((joint) => joint.parent_instance_id === instance.instance_id
+      || joint.child_instance_id === instance.instance_id).flatMap((joint) => {
+      const other = joint.parent_instance_id === instance.instance_id ? joint.child_instance_id : joint.parent_instance_id;
+      const sources: DynamicSource[] = [{ source_type: "joint_reaction", source_id: joint.joint_id,
+        key: `joint_reaction:${joint.joint_id}`, label: `关节反力 · ${joint.name}`,
+        support: currentDynamicsRun.request.ground_instance_ids.includes(other) }];
+      if (joint.drive && ["force", "torque"].includes(joint.drive.mode)) sources.push({
+        source_type: "joint_actuator" as const, source_id: joint.joint_id,
+        key: `joint_actuator:${joint.joint_id}`, label: `关节驱动 · ${joint.name}`, support: false,
+      });
+      return sources;
+    }),
+    ...currentDynamicsRun.request.springs.filter((spring) => spring.parent_instance_id === instance.instance_id
+      || spring.child_instance_id === instance.instance_id).map((spring) => ({
+      source_type: "spring" as const, source_id: spring.spring_id, key: `spring:${spring.spring_id}`,
+      label: `弹簧 · ${spring.spring_id}`, support: false,
+    })),
+  ] : [];
+  const numericForce = force.map(Number) as [number, number, number];
+  const validForce = numericForce.every(Number.isFinite) && numericForce.some((value) => value !== 0);
+  const numericDisplacement = displacement.map((value) => value.trim() === "" ? null : Number(value)) as [number | null, number | null, number | null];
+  const validDisplacement = numericDisplacement.some((value) => value !== null)
+    && numericDisplacement.every((value) => value === null || Number.isFinite(value));
+  const numericPressure = Number(pressure);
+  const validPressure = Number.isFinite(numericPressure) && numericPressure !== 0 && Math.abs(numericPressure) <= 1e12;
+  const numericMoment = moment.map(Number) as [number, number, number];
+  const validMoment = numericMoment.every(Number.isFinite) && numericMoment.some((value) => value !== 0);
+  const validLoad = loadKind === "force" ? validForce : loadKind === "pressure" ? validPressure : validMoment;
+  const dynamicBindingsValid = dynamicSources.every((source) => {
+    if (source.support) return true;
+    const plane = dynamicBindings[source.key] ?? { axis: loadAxis, side: loadSide };
+    return plane.axis !== supportAxis || plane.side !== supportSide;
+  });
+  const validDynamicSnapshot = !!currentDynamicsRun && !!selectedDynamicSample && !!selectedSupport && dynamicBindingsValid;
+  const selectedRegion = (regionId: string, name: string, axis: "x" | "y" | "z", side: "min" | "max") =>
+    faceRegion(regionId, name, axis, side)!;
+  const dynamicAnalysisOptions = (): Omit<StaticAnalysisRequest, "expected_version"> | null => {
+    if (!currentDynamicsRun || !selectedDynamicSample || !selectedSupport || !dynamicBindingsValid) return null;
+    const bindings = dynamicSources.map((source) => {
+      if (source.support) return { source_type: source.source_type, source_id: source.source_id, region_id: "support" };
+      const plane = dynamicBindings[source.key] ?? { axis: loadAxis, side: loadSide };
+      return { source_type: source.source_type, source_id: source.source_id,
+        region_id: `dynamic-${plane.axis}-${plane.side}` };
+    });
+    const selectedPlanes = new Map<string, ReturnType<typeof faceRegion>>();
+    for (const source of dynamicSources.filter((item) => !item.support)) {
+      const plane = dynamicBindings[source.key] ?? { axis: loadAxis, side: loadSide };
+      const regionId = `dynamic-${plane.axis}-${plane.side}`;
+      if (!selectedPlanes.has(regionId))
+        selectedPlanes.set(regionId, selectedRegion(regionId, `动态连接面 ${plane.axis.toUpperCase()} ${plane.side === "min" ? "最小" : "最大"}`, plane.axis, plane.side));
+    }
+    const connectionRegions = [...selectedPlanes.values()].filter((region): region is NonNullable<typeof region> => region !== null);
+    return {
+      instance_id: instance.instance_id,
+      regions: [selectedSupport, ...connectionRegions],
+      boundaries: [
+        { boundary_id: "support-condition", region_id: "support", kind: supportKind,
+          displacement_mm: supportKind === "displacement" ? numericDisplacement : null,
+          pressure_pa: null, force_n: null, moment_nm: null },
+        ...connectionRegions.map((region) => ({ boundary_id: `boundary-${region.region_id}`, region_id: region.region_id,
+          kind: "dynamic_wrench" as const, displacement_mm: null, pressure_pa: null, force_n: null, moment_nm: null })),
+      ],
+      target_element_size_mm: Number(targetElementSize), minimum_thickness_mm: null, thickness_axis: null,
+      elements_through_thickness: 3, isotropic_assumption_confirmed: isotropicConfirmed,
+      dynamics_snapshot: { run_id: currentDynamicsRun.run_id, sample_time_s: selectedDynamicSample.time_s, bindings },
+    };
+  };
+  const runStatic = () => {
+    if (supportKind === "displacement" && !validDisplacement) return;
+    if (staticLoadMode === "dynamics") {
+      const options = dynamicAnalysisOptions();
+      if (options) void runStaticAnalysis(options);
+      return;
+    }
+    if (!selectedSupport || !selectedLoad || !validLoad) return;
+    void runStaticAnalysis({
+      instance_id: instance.instance_id, regions: [selectedSupport, selectedLoad],
+      boundaries: [
+        { boundary_id: "support-condition", region_id: "support", kind: supportKind,
+          displacement_mm: supportKind === "displacement" ? numericDisplacement : null,
+          pressure_pa: null, force_n: null, moment_nm: null },
+        { boundary_id: "applied-load", region_id: "load", kind: loadKind,
+          displacement_mm: null, pressure_pa: loadKind === "pressure" ? numericPressure : null,
+          force_n: loadKind === "force" ? numericForce : null,
+          moment_nm: loadKind === "moment" ? numericMoment : null },
+      ],
+      target_element_size_mm: Number(targetElementSize), minimum_thickness_mm: null, thickness_axis: null,
+      elements_through_thickness: 3, isotropic_assumption_confirmed: isotropicConfirmed,
+    });
+  };
+  return <>
+    <div className="inspector-feature">
+      <span className="feature-type">{definition.kind === "purchased" ? "STEP 采购实体" : definition.kind === "reference" ? "装配节点" : "零件实例"}</span>
+      <h2>{instance.name}</h2>
+      <span className="mono feature-id">{instance.instance_id}</span>
+    </div>
+    {canSetManufacturing && <div className="inspector-section">
+      <div className="section-label">制造工艺与材料 <span>按零件定义冻结</span></div>
+      <label className="stacked-label">
+        材料目录
+        <select aria-label="制造工艺与材料" value={materialId} disabled={!catalogReady || !!busy}
+          onChange={(event) => {
+            const nextId = event.target.value;
+            const nextMaterial = materials.find((item) => item.material_id === nextId);
+            setMaterialId(nextId);
+            setBendForm({ material_grade: nextMaterial?.process === "sheet_metal" ? nextMaterial.grade : "",
+              thickness_mm: "", inside_radius_mm: "", k_factor: "", source_title: "", source_revision: "",
+              source_url: "", retrieved_on: "" });
+          }}>
+          <option value="">未指定</option>
+          {processes.map((process) => <optgroup key={process.process} label={`${process.name} · ${process.scope}`}>
+            {materials.filter((material) => material.process === process.process).map((material) =>
+              <option key={material.material_id} value={material.material_id}>{material.family} / {material.grade} · {material.revision}</option>)}
+          </optgroup>)}
+        </select>
+      </label>
+      {selectedMaterial && <p className="muted small">{processes.find((process) => process.process === selectedMaterial.process)?.scope}；来源：{selectedMaterial.source.title}（{selectedMaterial.source.revision}）。</p>}
+      {selectedMaterial?.process === "sheet_metal" && <>
+        <p className="muted small">创建平板/折弯特征时，请填写与该材料牌号匹配的折弯来源；系统不会推测板厚、半径或 K 因子。</p>
+        <div className="parameter-fields">
+          {([
+            ["material_grade", "折弯资料牌号", "text"], ["thickness_mm", "板厚", "number"],
+            ["inside_radius_mm", "内弯半径", "number"], ["k_factor", "K 因子", "number"],
+            ["source_title", "资料名称", "text"], ["source_revision", "资料版本", "text"],
+            ["source_url", "资料 URL", "url"], ["retrieved_on", "获取日期", "date"],
+          ] as const).map(([key, label, type]) => <label className="parameter-field" key={key}>
+            <span>{label}</span><div><input aria-label={label} type={type} step={type === "number" ? "any" : undefined}
+              value={bendForm[key]} onChange={(event) => setBendForm((current) => ({ ...current, [key]: event.target.value }))} /></div>
+          </label>)}
+        </div>
+        {bendIncomplete && <p className="muted small" role="alert">折弯资料需要完整填写，牌号必须匹配所选材料。</p>}
+      </>}
+      {catalogError && <p className="muted small" role="alert">{catalogError}</p>}
+      <p className="muted small">导入 STEP 零件没有该工艺的参数化特征时，仍有工艺规则无法验证。</p>
+      <button className="secondary" type="button" disabled={!catalogReady || !!busy || !manufacturingChanged || bendIncomplete}
+        onClick={() => void tool("update_part_manufacturing", {
+          definition_id: definition.definition_id, material_id: materialId || null,
+          sheet_metal_bend_data: savedBend,
+        }, `设置 ${instance.name} 的制造工艺和材料`)}>
+        {materialId ? "保存制造设置" : "清除制造设置"}
+      </button>
+      {definition.manufacturing?.process === "fdm" && (fdmExport ? <>
+        <p className="muted small">独立 STL：{fdmExport.orientation}，包围盒 {fdmBuildSize.map((value) => value.toFixed(2)).join(" × ")} mm。</p>
+        <button className="secondary" type="button" disabled={!!busy}
+          onClick={() => void exportPartFdm(instance.instance_id)}>下载该零件的 FDM STL</button>
+      </> : <p className="muted small">当前修订没有该零件的独立 FDM STL；重新计算后生成。</p>)}
+      {definition.manufacturing?.process === "cnc" && (cncExport ? <>
+        <p className="muted small">独立 STEP：{(cncExport.size / 1024).toFixed(1)} KiB，已绑定当前修订。</p>
+        <button className="secondary" type="button" disabled={!!busy}
+          onClick={() => void exportPartCnc(instance.instance_id)}>下载该零件的 CNC STEP</button>
+      </> : <p className="muted small">当前修订没有该零件的独立 CNC STEP；重新计算后生成。</p>)}
+      {definition.manufacturing?.process === "sheet_metal" && (() => {
+        const output = project.geometry?.part_sheet_exports.find((item) => item.instance_id === instance.instance_id)?.flat_pattern;
+        return output?.status === "available" ? <>
+          <p className="muted small">钣金展开 DXF：已绑定当前修订与折弯来源。</p>
+          <button className="secondary" type="button" disabled={!!busy}
+            onClick={() => void exportPartSheet(instance.instance_id)}>下载该零件的 DXF</button>
+        </> : <p className="muted small">该零件当前没有可下载 DXF：{output?.status === "invalid_data" ? "折弯资料与参数不匹配" : output?.status === "overlap" ? "法兰区间重叠" : "尚无需要展开的折弯或缺少折弯来源"}。</p>;
+      })()}
+    </div>}
+    <div className="inspector-section">
+      <div className="section-label">线弹性静力 · C3D10 <span>CalculiX 2.23</span></div>
+      {supportsStatic && analysisPart ? <>
+        <label className="stacked-label">载荷来源<select value={staticLoadMode}
+          onChange={(event) => setStaticLoadMode(event.target.value as typeof staticLoadMode)}>
+          <option value="manual">手动静载</option>
+          <option value="dynamics" disabled={!currentDynamicsRun}>Chrono 关键时刻</option>
+        </select></label>
+        <div className="parameter-fields">
+          <label className="stacked-label">固定面法向<select value={supportAxis} onChange={(event) => setSupportAxis(event.target.value as typeof supportAxis)}>
+            <option value="x">X</option><option value="y">Y</option><option value="z">Z</option>
+          </select></label>
+          <label className="stacked-label">固定面位置<select value={supportSide} onChange={(event) => setSupportSide(event.target.value as typeof supportSide)}>
+            <option value="min">包围盒最小面</option><option value="max">包围盒最大面</option>
+          </select></label>
+          <label className="stacked-label">支承条件<select value={supportKind} onChange={(event) => setSupportKind(event.target.value as typeof supportKind)}>
+            <option value="fixed">固定</option><option value="displacement">分量位移</option>
+          </select></label>
+        </div>
+        {supportKind === "displacement" && <>
+          <div className="parameter-fields">
+            {(["X", "Y", "Z"] as const).map((axis, index) => <label className="stacked-label" key={axis}>
+              位移 {axis} (mm)<input aria-label={`位移 ${axis}`} type="number" step="any" value={displacement[index]}
+                onChange={(event) => setDisplacement((current) => current.map((value, item) => item === index ? event.target.value : value) as [string, string, string])} />
+            </label>)}
+          </div>
+          <p className="muted small">清空某个分量表示该方向自由；至少指定一个分量。</p>
+        </>}
+        {staticLoadMode === "manual" ? <>
+          <div className="parameter-fields">
+            <label className="stacked-label">加载面法向<select value={loadAxis} onChange={(event) => setLoadAxis(event.target.value as typeof loadAxis)}>
+              <option value="x">X</option><option value="y">Y</option><option value="z">Z</option>
+            </select></label>
+            <label className="stacked-label">加载面位置<select value={loadSide} onChange={(event) => setLoadSide(event.target.value as typeof loadSide)}>
+              <option value="min">包围盒最小面</option><option value="max">包围盒最大面</option>
+            </select></label>
+            <label className="stacked-label">载荷类型<select value={loadKind} onChange={(event) => setLoadKind(event.target.value as typeof loadKind)}>
+              <option value="force">分布力</option><option value="pressure">压力</option><option value="moment">力矩</option>
+            </select></label>
+          </div>
+          {loadKind === "force" && <div className="parameter-fields">
+            {(["X", "Y", "Z"] as const).map((axis, index) => <label className="stacked-label" key={axis}>
+              力 {axis} (N)<input type="number" step="any" value={force[index]}
+                onChange={(event) => setForce((current) => current.map((value, item) => item === index ? event.target.value : value) as [string, string, string])} />
+            </label>)}
+          </div>}
+          {loadKind === "pressure" && <>
+            <label className="stacked-label">压力 (Pa)<input type="number" step="any" value={pressure}
+              onChange={(event) => setPressure(event.target.value)} /></label>
+            <p className="muted small">正压力沿所选面的法向向内。</p>
+          </>}
+          {loadKind === "moment" && <div className="parameter-fields">
+            {(["X", "Y", "Z"] as const).map((axis, index) => <label className="stacked-label" key={axis}>
+              力矩 {axis} (N·m)<input type="number" step="any" value={moment[index]}
+                onChange={(event) => setMoment((current) => current.map((value, item) => item === index ? event.target.value : value) as [string, string, string])} />
+            </label>)}
+          </div>}
+        </> : <>
+          <label className="stacked-label">Chrono 关键时刻<select aria-label="Chrono 关键时刻" value={dynamicSampleTime}
+            onChange={(event) => setDynamicSampleTime(event.target.value)}>
+            <option value="">选择输出时刻</option>
+            {currentDynamicsRun?.result?.samples.filter((sample) => sample.time_s > 0
+              && sample.bodies.some((body) => body.instance_id === instance.instance_id)).map((sample) =>
+              <option key={sample.time_s} value={String(sample.time_s)}>{sample.time_s.toFixed(6)} s</option>)}
+          </select></label>
+          {currentDynamicsRun && <>
+            <p className="muted small">来源动力学 v{currentDynamicsRun.design_version}；每次提交保存一个独立时刻快照。选定零件的惯性力/力矩自动分布到体网格。</p>
+            {dynamicSources.filter((source) => !source.support).map((source) => {
+              const plane = dynamicBindings[source.key] ?? { axis: loadAxis, side: loadSide };
+              return <div className="parameter-fields" key={source.key}>
+                <span className="muted small">{source.label}</span>
+                <label className="stacked-label">连接面法向<select aria-label={`${source.label}面法向`} value={plane.axis}
+                  onChange={(event) => setDynamicBindings((current) => ({ ...current,
+                    [source.key]: { ...plane, axis: event.target.value as typeof plane.axis } }))}>
+                  <option value="x">X</option><option value="y">Y</option><option value="z">Z</option>
+                </select></label>
+                <label className="stacked-label">连接面位置<select aria-label={`${source.label}面位置`} value={plane.side}
+                  onChange={(event) => setDynamicBindings((current) => ({ ...current,
+                    [source.key]: { ...plane, side: event.target.value as typeof plane.side } }))}>
+                  <option value="min" disabled={plane.axis === supportAxis && supportSide === "min"}>包围盒最小面</option>
+                  <option value="max" disabled={plane.axis === supportAxis && supportSide === "max"}>包围盒最大面</option>
+                </select></label>
+              </div>;
+            })}
+            {dynamicSources.some((source) => source.support) && <p className="muted small">接地关节反力不会重复施加；由当前支承面在 CalculiX 中重新求得。</p>}
+            {dynamicSources.length === 0 && <p className="muted small">该零件没有关节或弹簧连接；此快照只使用惯性项。</p>}
+          </>}
+          {!currentDynamicsRun && <p className="muted small">先在同一设计修订运行 Chrono，完成后才能选择关键时刻。</p>}
+        </>}
+        <label className="stacked-label">目标单元尺寸 (mm)<input type="number" min="0.01" max="1000" step="any"
+          value={targetElementSize} onChange={(event) => setTargetElementSize(event.target.value)} /></label>
+        {materialSnapshot?.data_scope !== "bulk" && <label className="check-label">
+          <input type="checkbox" checked={isotropicConfirmed} onChange={(event) => setIsotropicConfirmed(event.target.checked)} />
+          确认按各向同性计算该材料数据
+        </label>}
+        <button className="secondary" type="button" disabled={!!busy || readOnly
+          || !Number.isFinite(Number(targetElementSize)) || Number(targetElementSize) <= 0
+          || supportKind === "displacement" && !validDisplacement || !selectedSupport
+          || staticLoadMode === "manual" && (!validLoad || !selectedLoad
+            || selectedSupport.origin_mm.every((value, axis) => value === selectedLoad.origin_mm[axis]))
+          || staticLoadMode === "dynamics" && !validDynamicSnapshot
+          || materialSnapshot?.data_scope !== "bulk" && !isotropicConfirmed}
+          onClick={runStatic}>{busy === "运行线弹性静力分析" ? "提交中…" : "运行线弹性静力分析"}</button>
+      </> : <p className="muted small">当前零件缺少有来源的弹性模量、泊松比或精确几何，不能静力求解。</p>}
+      {visibleStaticRun && <div className="operation-list" role="status" aria-live="polite">
+        <p><strong>{visibleStaticRun.status === "completed" ? "静力分析完成" : visibleStaticRun.status === "running" ? "静力分析中" : "静力分析失败"}</strong>
+          {` · 来源 v${visibleStaticRun.design_version}`}{visibleStaticRun.stale || visibleStaticRun.design_version !== project.current_version ? " · 当前设计已更新" : ""}</p>
+        {visibleStaticRun.error && <p className="muted small">{visibleStaticRun.error.message}</p>}
+        {visibleStaticRun.status === "running" && <button className="text-button" type="button" onClick={() => void cancelStaticAnalysis()}>取消静力分析</button>}
+        {visibleStaticRun.result && <>
+          <div className="operation-row"><div><strong>最大 von Mises 应力</strong>
+            <span>{visibleStaticRun.result.maximum_von_mises_pa.toExponential(4)} Pa · 积分点峰值</span></div></div>
+          <div className="operation-row"><div><strong>最大位移</strong>
+            <span>{(visibleStaticRun.result.maximum_displacement_m * 1000).toFixed(6)} mm · {visibleStaticRun.result.increments} 个收敛增量</span></div></div>
+          <div className="operation-row"><div><strong>反力平衡</strong>
+            <span>{`力 ${(visibleStaticRun.result.force_balance_relative_error * 100).toExponential(2)}% · 力矩 ${(visibleStaticRun.result.moment_balance_relative_error * 100).toExponential(2)}%`}</span></div></div>
+          {visibleStaticRun.result.reactions.map((reaction) => <div className="operation-row" key={reaction.region_id}>
+            <div><strong>{reaction.region_id} · 支承反力</strong>
+              <span>{`力 ${reaction.force_n.map((value) => value.toFixed(3)).join(", ")} N · 力矩 ${reaction.moment_nm.map((value) => value.toFixed(3)).join(", ")} N·m`}</span></div>
+          </div>)}
+          {visibleStaticRun.result.dynamics_snapshot && <div className="operation-row">
+            <div><strong>动力载荷快照</strong>
+              <span>{`Chrono ${visibleStaticRun.result.dynamics_snapshot.run_id.slice(0, 8)} · t=${visibleStaticRun.result.dynamics_snapshot.sample_time_s.toFixed(6)} s · ${visibleStaticRun.result.dynamics_snapshot.connections.length} 个连接载荷 · 体惯性力 ${visibleStaticRun.result.dynamics_snapshot.body_force_n.map((value) => value.toFixed(3)).join(", ")} N`}</span>
+            </div>
+          </div>}
+          {visibleStaticRun.result.safety_factor === null
+            ? <p className="muted small">材料快照没有来源明确的设计允许应力；未计算安全系数。</p>
+            : <p className="muted small">安全系数 {visibleStaticRun.result.safety_factor.toFixed(3)}，依据 {visibleStaticRun.result.allowable_source?.title}</p>}
+          {visibleStaticRun.result.diagnostics.map((diagnostic) => <p className="muted small" key={diagnostic}>{diagnostic}</p>)}
+          <div className="analysis-control-row">
+            {staticField?.instance_id === instance.instance_id
+              ? <button className="secondary" type="button" onClick={clearStaticField}>隐藏应力云图</button>
+              : <button className="secondary" type="button" disabled={visibleStaticRun.design_version !== project.current_version || visibleStaticRun.stale}
+                onClick={() => void showStaticField()}>显示 von Mises 应力云图</button>}
+            <span className="muted small">蓝色低 · 红色高；图层覆盖当前零件外表面。</span>
+          </div>
+        </>}
+      </div>}
+      <p className="muted small">边界按当前零件包围盒外侧面选取；支承支持固定/分量位移，载荷支持全局分布力/压力/力矩。求解收敛不代表强度合格，未给设计允许应力时不显示安全系数。</p>
+    </div>
+    <div className="inspector-section">
+      <div className="section-label">局部位姿 <span>相对父装配节点</span></div>
+      {parent && <p className="dependency"><GitBranch size={13} />父级：{parent.name}</p>}
+      <form onSubmit={(event) => {
+        event.preventDefault();
+        void tool("update_part_instance_pose", { instance_id: instance.instance_id, pose }, `定位 ${instance.name}`);
+      }}>
+        <div className="parameter-fields">
+          {(["x", "y", "z"] as const).map((axis, index) =>
+            field(`平移 ${axis.toUpperCase()}`, pose.translation_mm[index], (value) =>
+              setPose((current) => ({ ...current,
+                translation_mm: current.translation_mm.map((v, i) => i === index ? value : v) as Pose["translation_mm"] }))))}
+          {(["X", "Y", "Z"] as const).map((axis, index) =>
+            field(`旋转 ${axis}`, angles[index], (value) => setAngles(index, value), "°"))}
+        </div>
+        <p className="muted small">角度按 XYZ 欧拉角输入，保存时转为单位四元数。拖动视口中的选中零件可预览平移。</p>
+        <button className="primary" disabled={!dirty || !!busy}>应用位姿并重建</button>
+      </form>
+    </div>
+    {definition.import_id && <div className="inspector-section">
+      <div className="section-label">STEP 来源</div>
+      <p className="dependency">{project.step_imports.find((source) => source.import_id === definition.import_id)?.original_name ?? definition.import_id}</p>
+      <p className="muted small">未选择零件级材料时，不继承项目默认材料。</p>
+    </div>}
+    <MechanismEditor key={`mechanism-${instance.instance_id}`} instance={instance} definition={definition} />
+  </>;
+}
+function StepImportDialog({ onClose }: { onClose: () => void }) {
+  const project = useDesign((s) => s.project),
+    busy = useDesign((s) => s.busy),
+    importStep = useDesign((s) => s.importStep);
+  const [file, setFile] = useState<File | null>(null),
+    [unit, setUnit] = useState("MM"),
+    [append, setAppend] = useState(!!project);
+  return (
+    <Modal title="导入 STEP 装配" onClose={onClose}>
+      <form onSubmit={async (event) => {
+        event.preventDefault();
+        if (!file) return;
+        await importStep(file, file.name, unit, append);
+        if (!useDesign.getState().error) onClose();
+      }}>
+        <div className="modal-content">
+          <label className="stacked-label">
+            STEP 文件
+            <input type="file" accept=".step,.stp,application/step,application/octet-stream"
+              onChange={(event) => setFile(event.target.files?.[0] ?? null)} required />
+          </label>
+          <label className="stacked-label">
+            未声明长度单位时按此单位解释
+            <select value={unit} onChange={(event) => setUnit(event.target.value)}>
+              {[["MM", "毫米 (mm)"], ["CM", "厘米 (cm)"], ["M", "米 (m)"], ["INCH", "英寸 (in)"], ["FT", "英尺 (ft)"]].map(([value, label]) =>
+                <option key={value} value={value}>{label}</option>)}
+            </select>
+          </label>
+          {project && <label className="check-label">
+            <input type="checkbox" checked={append} onChange={(event) => setAppend(event.target.checked)} />
+            加入当前项目（v{project.current_version}）
+          </label>}
+          <p className="muted small">原文件会随项目修订保存。单个 STEP 不超过 50 MiB；声明单位优先于此假设。</p>
+        </div>
+        <footer>
+          <button className="secondary" type="button" onClick={onClose}>取消</button>
+          <button className="primary" disabled={!file || !!busy}>
+            <Upload size={14} />
+            {append ? "导入并加入装配" : "从 STEP 新建项目"}
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  );
+}
+function HistoryDialog({ onClose }: { onClose: () => void }) {
+  const versions = useDesign((s) => s.versions),
+    project = useDesign((s) => s.project)!,
+    busy = useDesign((s) => s.busy),
+    restore = useDesign((s) => s.restore);
+  const [chosen, setChosen] = useState<number | null>(null);
+  const [against, setAgainst] = useState(project.current_version),
+    [differences, setDifferences] = useState<Difference[] | null>(null),
+    [comparing, setComparing] = useState(false),
+    [error, setError] = useState("");
+  async function compare() {
+    if (!chosen) return;
+    setComparing(true);
+    setError("");
+    try {
+      const [a, b] = await Promise.all([
+        request(`/projects/${project.id}/versions/${chosen}`),
+        request(`/projects/${project.id}/versions/${against}`),
+      ]);
+      setDifferences(compareProjects(parseProject(a), parseProject(b)));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "无法比较版本");
+    } finally {
+      setComparing(false);
+    }
+  }
+  return (
+    <Modal title="版本历史与比较" wide onClose={onClose}>
+      <div className="modal-content history-content">
+        <div>
+          <p className="muted small">
+            每次有效修改自动保存。恢复历史会创建新版本，现有记录始终保留。
+          </p>
+          <div className="version-list">
+            {[...versions]
+              .sort((a, b) => b.version - a.version)
+              .map((v) => (
+                <button
+                  key={v.version}
+                  className={`version-row ${chosen === v.version ? "selected" : ""}`}
+                  onClick={() => {
+                    setChosen(v.version);
+                    setDifferences(null);
+                  }}
+                >
+                  <span className="version-number">v{v.version}</span>
+                  <span>
+                    <strong>{v.message}</strong>
+                    <small>
+                      {new Date(v.created_at).toLocaleString("zh-CN")}
+                    </small>
+                  </span>
+                  {v.version === project.current_version && <em>当前</em>}
+                </button>
+              ))}
+          </div>
+        </div>
+        <div className="version-comparison">
+          <div className="version-compare-controls">
+            <span>选中版本 →</span>
+            <select
+              aria-label="比较目标版本"
+              value={against}
+              onChange={(e) => {
+                setAgainst(Number(e.target.value));
+                setDifferences(null);
+              }}
+            >
+              {versions.map((v) => (
+                <option value={v.version} key={v.version}>
+                  v{v.version}
+                </option>
+              ))}
+            </select>
+            <button
+              className="secondary"
+              disabled={!chosen || comparing}
+              onClick={() => void compare()}
+            >
+              比较参数
+            </button>
+          </div>
+          {error && <p className="warning-text">{error}</p>}
+          {differences ? (
+            <>
+              {!differences.length ? (
+                <p className="muted small">设计参数、依赖和需求没有变化。</p>
+              ) : (
+                <div className="table-scroll">
+                  <table className="difference-table">
+                    <thead>
+                      <tr>
+                        <th>参数路径</th>
+                        <th>v{chosen}</th>
+                        <th>v{against}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {differences.map((d) => (
+                        <tr key={d.path}>
+                          <td>{d.path}</td>
+                          <td>{d.before}</td>
+                          <td>{d.after}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          ) : (
+            <p className="muted small">
+              选择左侧历史版本，再选择目标版本，查看实际参数、特征依赖和需求差异。
+            </p>
+          )}
+        </div>
+      </div>
+      <footer>
+        <span className="muted small">恢复后可再次恢复任意历史版本</span>
+        <button
+          className="primary"
+          disabled={!chosen || chosen === project.current_version || !!busy}
+          onClick={async () => {
+            if (chosen) {
+              await restore(chosen);
+              if (!useDesign.getState().error) onClose();
+            }
+          }}
+        >
+          <History size={14} />
+          恢复选中版本
+        </button>
+      </footer>
+    </Modal>
+  );
+}
+const comparisonView: ViewOptions = {
+  ...initialView,
+  dimensions: true,
+  axes: false,
+};
+function Candidates({ onClose }: { onClose: () => void }) {
+  const run = useDesign((s) => s.optimization),
+    project = useDesign((s) => s.project)!,
+    busy = useDesign((s) => s.busy),
+    tool = useDesign((s) => s.tool),
+    analysisRun = useDesign((s) => s.analysisRun),
+    staticRun = useDesign((s) => s.staticAnalysisRun);
+  const [seed, setSeed] = useState(42),
+    [count, setCount] = useState(6),
+    [constrainDynamics, setConstrainDynamics] = useState(false),
+    [constrainStatic, setConstrainStatic] = useState(false),
+    [staticLimit, setStaticLimit] = useState(10),
+    [selected, setSelected] = useState<Candidate | null>(null);
+  const stale = !!run && run.design_version !== project.current_version;
+  const currentFeatures = new Map(project.features.map((feature) => [feature.feature_id, feature]));
+  const currentJoints = new Map(project.joints.map((joint) => [joint.joint_id, joint]));
+  const currentDynamicsRun = analysisRun?.project_id === project.id && analysisRun.status === "completed"
+    && !analysisRun.stale && analysisRun.design_version === project.current_version && analysisRun.result
+    ? analysisRun : null;
+  const currentStaticRun = staticRun?.project_id === project.id && staticRun.status === "completed"
+    && !staticRun.stale && staticRun.design_version === project.current_version && staticRun.result
+    ? staticRun : null;
+  const staticNeedsDynamics = !!currentStaticRun?.request.dynamics_snapshot;
+  const staticMatchesDynamics = !staticNeedsDynamics
+    || currentDynamicsRun?.run_id === currentStaticRun?.request.dynamics_snapshot?.run_id;
+  const candidateDynamicsRunId = (constrainDynamics || (constrainStatic && staticNeedsDynamics))
+    ? currentDynamicsRun?.run_id : undefined;
+  const selectedChangesDesign = !!selected && Object.entries(selected.variable_values).some(([path, value]) => {
+    const parts = path.split(".");
+    if (parts.length === 4 && parts[0] === "joint" && parts[2] === "drive" && parts[3] === "value")
+      return currentJoints.get(parts[1])?.drive?.value !== value;
+    const separator = path.lastIndexOf(".");
+    const feature = currentFeatures.get(path.slice(0, separator));
+    return !!feature && feature.parameters[path.slice(separator + 1)] !== value;
+  });
+  const solverConstrained = !!candidateDynamicsRunId || constrainStatic;
+  return (
+    <Modal title="参数方案探索" wide onClose={onClose}>
+      <div className="modal-content">
+        <div className="candidate-intro">
+          <div>
+            <span className="tiny-label">EXPLAINABLE SEARCH</span>
+            <h3>先满足约束，再比较目标。</h3>
+            <p>随机采样 {run ? Object.keys(run.variables).length : "当前"} 个尺寸、布局、柱筋与开孔参数。每个方案都执行实体生成和硬约束过滤。</p>
+          </div>
+          <div className="candidate-controls">
+            <label>
+              随机种子
+              <input
+                type="number"
+                value={seed}
+                onChange={(e) => setSeed(Number(e.target.value))}
+              />
+            </label>
+            <label>
+              方案数量
+              <input
+                type="number"
+                min={2}
+                max={solverConstrained ? 2 : 12}
+                value={count}
+                onChange={(e) => setCount(Number(e.target.value))}
+              />
+            </label>
+            <button
+              className="primary"
+              disabled={
+                !!busy ||
+                !Number.isInteger(count) ||
+                count < 2 ||
+                count > (solverConstrained ? 2 : 12) ||
+                !Number.isInteger(seed) ||
+                (constrainStatic && (!Number.isFinite(staticLimit) || staticLimit <= 0))
+              }
+              onClick={() => {
+                setSelected(null);
+                void tool(
+                  "generate_candidate",
+                  {
+                    seed,
+                    count,
+                    ...(candidateDynamicsRunId ? { dynamics_run_id: candidateDynamicsRunId } : {}),
+                    ...(constrainStatic && currentStaticRun ? {
+                      static_run_id: currentStaticRun.run_id,
+                      static_max_von_mises_mpa: staticLimit,
+                    } : {}),
+                  },
+                  "探索参数方案",
+                );
+              }}
+            >
+              <GitBranch size={14} />
+              {busy ? "计算中…" : "生成方案"}
+            </button>
+          </div>
+        </div>
+        <div className="candidate-analysis-constraints">
+          <label>
+            <input type="checkbox" checked={constrainDynamics || (constrainStatic && staticNeedsDynamics)}
+              disabled={!currentDynamicsRun || (constrainStatic && staticNeedsDynamics)}
+              onChange={(event) => {
+                setConstrainDynamics(event.target.checked);
+                if (event.target.checked) setCount(2);
+              }} />
+            动力学硬约束：基于当前完成的 run 重跑候选，轨迹必须完整且无碰撞/近距
+          </label>
+          <label>
+            <input type="checkbox" checked={constrainStatic} disabled={!currentStaticRun || !staticMatchesDynamics}
+              onChange={(event) => {
+                setConstrainStatic(event.target.checked);
+                if (event.target.checked) {
+                  setCount(2);
+                  if (staticNeedsDynamics) setConstrainDynamics(true);
+                } else if (staticNeedsDynamics) setConstrainDynamics(false);
+              }} />
+            静力硬约束：基于当前完成的 CalculiX run 重跑候选，最大 von Mises 不超过
+            <input aria-label="静力最大 von Mises 限值（MPa）" type="number" min="0.001" step="0.1"
+              value={staticLimit} disabled={!constrainStatic}
+              onChange={(event) => setStaticLimit(Number(event.target.value))} /> MPa
+          </label>
+          {staticNeedsDynamics && (
+            <p className="muted small">此静力 run 使用动力快照；选择它会同时要求对应动力轨迹通过约束。</p>
+          )}
+          {!currentDynamicsRun && !currentStaticRun && (
+            <p className="muted small">需要仿真约束时，先完成当前设计修订的动力或静力分析，再勾选对应约束。</p>
+          )}
+          {solverConstrained && <p className="muted small">仿真约束最多搜索 2 个候选，共享 300 秒分析预算。</p>}
+        </div>
+        {stale && (
+          <div className="notice">
+            <TriangleAlert size={14} />
+            当前设计已变化，请重新探索后再应用方案。
+          </div>
+        )}
+        {run ? (
+          <>
+            <details className="candidate-method">
+              <summary>评分权重与指标口径</summary>
+              <p>
+                权重：质量 {Math.round(run.objective_weights.mass * 100)}%、材料成本 {Math.round(run.objective_weights.cost * 100)}%、
+                空间利用率 {Math.round(run.objective_weights.space * 100)}%、复杂度 {Math.round(run.objective_weights.complexity * 100)}%。
+                评分越低越好；每项定义见下表。
+              </p>
+              <ul>
+                {Object.entries(run.objective_definitions).map(([key, definition]) => (
+                  <li key={key}><strong>{{
+                    mass_g: "估算质量", cost: "材料成本", space_utilization: "空间利用率",
+                    complexity: "特征复杂度", score: "综合评分",
+                  }[key] ?? key}</strong>：{definition}</li>
+                ))}
+              </ul>
+              <p>硬约束：{run.constraints.join("；")}</p>
+            </details>
+            <div className="table-scroll">
+              <table className="candidate-table">
+                <thead>
+                  <tr>
+                    <th>候选方案</th>
+                    <th>外壳 L × W × H</th>
+                    <th>壁厚</th>
+                    <th>质量估算</th>
+                    <th>材料成本</th>
+                    <th>空间利用率</th>
+                    <th>非器件特征数</th>
+                    <th>评分 ↓</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {run.candidates.map((c, i) => (
+                    <tr
+                      key={c.candidate_id}
+                      className={`${selected?.candidate_id === c.candidate_id ? "selected" : ""} ${!c.feasible ? "infeasible" : ""}`}
+                      onClick={() => setSelected(c)}
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") setSelected(c);
+                      }}
+                    >
+                      <td>
+                        <span
+                          className={`candidate-dot ${c.feasible ? "" : "failed"}`}
+                        />
+                        方案 {String(i + 1).padStart(2, "0")}
+                        <small>{c.feasible ? "约束通过" : "未通过"}</small>
+                      </td>
+                      <td className="mono">
+                        {["length", "width", "height"]
+                          .map((k) => c.parameters[k]?.toFixed(1))
+                          .join(" × ")}
+                      </td>
+                      <td className="mono">
+                        {c.parameters.wall_thickness?.toFixed(2)}
+                      </td>
+                      <td>
+                        {c.objectives.mass_g != null
+                          ? `${c.objectives.mass_g.toFixed(1)} g`
+                          : "—"}
+                      </td>
+                      <td>{c.objectives.cost?.toFixed(3) ?? "—"}</td>
+                      <td>
+                        {c.objectives.space_utilization != null
+                          ? `${(c.objectives.space_utilization * 100).toFixed(1)}%`
+                          : "—"}
+                      </td>
+                      <td>{c.objectives?.complexity ?? "—"}</td>
+                      <td className="mono">
+                        {c.feasible && c.score != null
+                          ? c.score.toFixed(3)
+                          : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="candidate-details">
+              {selected?.geometry && project.geometry && (
+                <div className="candidate-viewports">
+                  <Viewport
+                    view={comparisonView}
+                    preview={{
+                      geometry: project.geometry,
+                      features: project.features,
+                      name: `当前模型 · v${project.current_version}`,
+                    }}
+                  />
+                  <Viewport
+                    view={comparisonView}
+                    preview={{
+                      geometry: selected.geometry,
+                      features: project.features,
+                      name: `选中方案 · ${selected.candidate_id}`,
+                    }}
+                  />
+                </div>
+              )}
+              {selected ? (
+                <>
+                  <div className="section-label">
+                    选中方案检查 <span>{selected.candidate_id}</span>
+                  </div>
+                  {selected.failures.map((f, i) => (
+                    <p className="warning-text" key={i}>
+                      {f}
+                    </p>
+                  ))}
+                  <div className="candidate-parameter-diff">
+                    {Object.entries(selected.variable_values).map(([path, value]) => {
+                      const parts = path.split(".");
+                      const joint = parts.length === 4 && parts[0] === "joint"
+                        && parts[2] === "drive" && parts[3] === "value" ? currentJoints.get(parts[1]) : null;
+                      const separator = path.lastIndexOf(".");
+                      const feature = currentFeatures.get(path.slice(0, separator));
+                      const name = path.slice(separator + 1);
+                      const currentValue = joint ? joint.drive?.value : feature?.parameters[name];
+                      if (currentValue === value) return null;
+                      return (
+                        <span className="mono" key={path}>
+                          {joint ? `关节 ${joint.name} 驱动值` : path}: {String(currentValue)} → {value.toFixed(3)}
+                        </span>
+                      );
+                    })}
+                  </div>
+                  {(selected.analysis_results.dynamics || selected.analysis_results.static) && (
+                    <div className="candidate-analysis-results">
+                      {selected.analysis_results.dynamics && (
+                        <p>Chrono：{selected.analysis_results.dynamics.status}
+                          {selected.analysis_results.dynamics.checked_sample_count != null
+                            ? ` · 已检查 ${selected.analysis_results.dynamics.checked_sample_count} 个采样点` : ""}
+                          {selected.analysis_results.dynamics.error ? ` · ${selected.analysis_results.dynamics.error}` : ""}
+                        </p>
+                      )}
+                      {selected.analysis_results.static && (
+                        <p>CalculiX：{selected.analysis_results.static.status}
+                          {selected.analysis_results.static.maximum_von_mises_mpa != null
+                            ? ` · ${selected.analysis_results.static.maximum_von_mises_mpa.toFixed(3)} / ${selected.analysis_results.static.limit_mpa} MPa` : ""}
+                          {selected.analysis_results.static.error ? ` · ${selected.analysis_results.static.error}` : ""}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  <CheckList
+                    checks={selected.checks.filter((c) => c.status !== "pass")}
+                    compact
+                  />
+                </>
+              ) : (
+                <p className="muted small">
+                  选择一行查看约束与诊断；各项估算可独立比较。
+                </p>
+              )}
+            </div>
+            <p className="muted small">
+              v{run.design_version} · 种子 {run.seed} ·
+              随机采样。成本单位随材料单价设置；未优化强度、翘曲或热性能。
+            </p>
+          </>
+        ) : (
+          <div className="candidate-empty">
+            <GitBranch size={30} />
+            <p>选择随机种子，生成可复现的设计方案。</p>
+            <small>当前参数作为基准；不可行方案不参与评分。</small>
+          </div>
+        )}
+      </div>
+      <footer>
+        <span className="muted small">应用后重新计算并保存为新版本</span>
+        <button
+          className="primary"
+          disabled={!selected?.feasible || !selectedChangesDesign || stale || !!busy}
+          onClick={async () => {
+            if (selected && run) {
+              await tool(
+                "apply_candidate",
+                {
+                  run_id: run.run_id,
+                  candidate_id: selected.candidate_id,
+                },
+                "应用候选方案",
+              );
+              if (!useDesign.getState().error) onClose();
+            }
+          }}
+        >
+          应用选中方案
+        </button>
+      </footer>
+    </Modal>
+  );
+}
+function AgentConfig({
+  onClose,
+  onMode,
+}: {
+  onClose: () => void;
+  onMode: (mode: string) => void;
+}) {
+  const [draft, setDraft] = useState({
+    mode: "local",
+    base_url: "https://api.openai.com/v1",
+    model: "",
+    temperature: 0.2,
+    api_key: "",
+  });
+  const [error, setError] = useState(""),
+    [busy, setBusy] = useState(false),
+    [hasKey, setHasKey] = useState(false);
+  useEffect(() => {
+    void request("/agent/config")
+      .then((raw) => {
+        const c = configSchema.parse(raw);
+        setDraft((d) => ({
+          ...d,
+          mode: c.mode || "local",
+          temperature: c.temperature,
+          base_url: c.base_url || "",
+          model: c.model || "",
+        }));
+        setHasKey(c.api_key_configured);
+      })
+      .catch((e) => setError(e instanceof Error ? e.message : "配置加载失败"));
+  }, []);
+  return (
+    <Modal title="设计助手设置" onClose={onClose}>
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          setBusy(true);
+          setError("");
+          try {
+            const payload = { ...draft };
+            if (!payload.api_key)
+              delete (payload as Partial<typeof payload>).api_key;
+            await request("/agent/config", {
+              method: "PUT",
+              body: JSON.stringify(payload),
+            });
+            onMode(draft.mode);
+            onClose();
+          } catch (e) {
+            setError(e instanceof Error ? e.message : "配置保存失败");
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        <div className="modal-content">
+          <label className="stacked-label">
+            执行模式
+            <select
+              value={draft.mode}
+              onChange={(e) =>
+                setDraft((d) => ({ ...d, mode: e.target.value }))
+              }
+            >
+              <option value="local">本地命令解析 · 非大模型</option>
+              <option value="openai_compatible">OpenAI 兼容工具调用模型</option>
+            </select>
+          </label>
+          {draft.mode !== "local" && (
+            <>
+              <label className="stacked-label">
+                API Base URL
+                <input
+                  type="url"
+                  required
+                  placeholder="https://api.example.com/v1"
+                  value={draft.base_url}
+                  onChange={(e) =>
+                    setDraft((d) => ({ ...d, base_url: e.target.value }))
+                  }
+                />
+              </label>
+              <label className="stacked-label">
+                模型名称
+                <input
+                  required
+                  value={draft.model}
+                  onChange={(e) =>
+                    setDraft((d) => ({ ...d, model: e.target.value }))
+                  }
+                />
+              </label>
+              <label className="stacked-label">
+                Temperature
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="2"
+                  value={draft.temperature}
+                  onChange={(e) =>
+                    setDraft((d) => ({
+                      ...d,
+                      temperature: Number(e.target.value),
+                    }))
+                  }
+                />
+              </label>
+              <label className="stacked-label">
+                API 密钥
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder={
+                    hasKey ? "已保存凭据；留空保留" : "仅保存到本机服务端"
+                  }
+                  value={draft.api_key}
+                  onChange={(e) =>
+                    setDraft((d) => ({ ...d, api_key: e.target.value }))
+                  }
+                />
+              </label>
+              <p className="muted small">
+                模型将收到设计上下文。请使用可信端点；凭据不写入项目和操作日志。
+              </p>
+            </>
+          )}
+          <div className="notice">
+            <ShieldCheck size={15} />
+            <span>
+              设计修改仍通过同一套受控工具，执行参数、权限和版本检查。
+            </span>
+          </div>
+          {error && (
+            <p role="alert" className="warning-text">
+              {error}
+            </p>
+          )}
+        </div>
+        <footer>
+          <button className="secondary" type="button" onClick={onClose}>
+            取消
+          </button>
+          <button className="primary" disabled={busy}>
+            保存设置
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  );
+}
+
+function AuthGate({
+  setupRequired,
+  connected,
+  busy,
+  error,
+  onSubmit,
+}: {
+  setupRequired: boolean;
+  connected: boolean;
+  busy: boolean;
+  error: string | null;
+  onSubmit: (username: string, password: string) => Promise<void>;
+}) {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  return (
+    <main className="auth-gate">
+      <form className="auth-card" onSubmit={(event) => {
+        event.preventDefault();
+        void onSubmit(username, password);
+      }}>
+        <span className="brand-mark"><Box size={25} strokeWidth={1.6} /></span>
+        <strong>{setupRequired ? "创建项目管理员" : "登录结构设计平台"}</strong>
+        <p>{setupRequired ? "首次启动先创建管理员账户。密码至少 12 位。" : "使用管理员分配的账户登录。"}</p>
+        <label className="stacked-label">
+          用户名
+          <input required minLength={3} maxLength={32} autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value)} />
+        </label>
+        <label className="stacked-label">
+          密码
+          <input required minLength={setupRequired ? 12 : 1} maxLength={256} type="password" autoComplete={setupRequired ? "new-password" : "current-password"} value={password} onChange={(event) => setPassword(event.target.value)} />
+        </label>
+        {error && <p className="warning-text" role="alert">{error}</p>}
+        {!connected && <p className="warning-text" role="status">无法连接本机设计服务。</p>}
+        <button className="primary" disabled={busy || !connected}>
+          {busy ? <LoaderCircle size={15} className="spin" /> : <ShieldCheck size={15} />}
+          {setupRequired ? "创建管理员并登录" : "登录"}
+        </button>
+      </form>
+    </main>
+  );
+}
+
+function AccessManager({ onClose }: { onClose: () => void }) {
+  const state = useDesign();
+  const { project, user } = state;
+  const role = state.projects.find((item) => item.id === project?.id)?.role;
+  const canManageProject = !!user?.is_admin || role === "owner";
+  const [members, setMembers] = useState<{ id: string; username: string; role: "owner" | "editor" | "viewer" }[]>([]);
+  const [accounts, setAccounts] = useState<{ id: string; username: string; is_admin: boolean }[]>([]);
+  const [accountUsername, setAccountUsername] = useState("");
+  const [accountPassword, setAccountPassword] = useState("");
+  const [memberUsername, setMemberUsername] = useState("");
+  const [memberRole, setMemberRole] = useState<"editor" | "viewer">("editor");
+  const [error, setError] = useState("");
+  const memberSchema = z.array(z.object({ id: z.string(), username: z.string(), role: z.enum(["owner", "editor", "viewer"]) }));
+  const accountSchema = z.array(z.object({ id: z.string(), username: z.string(), is_admin: z.boolean() }).passthrough());
+  async function reload() {
+    try {
+      if (user?.is_admin) setAccounts(accountSchema.parse(await request("/admin/users")));
+      if (project && canManageProject)
+        setMembers(memberSchema.parse(await request(`/projects/${encodeURIComponent(project.id)}/members`)));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "无法读取权限信息");
+    }
+  }
+  useEffect(() => { void reload(); }, [project?.id, user?.id, canManageProject]);
+  async function createAccount(event: FormEvent) {
+    event.preventDefault();
+    try {
+      await request("/admin/users", { method: "POST", body: JSON.stringify({ username: accountUsername, password: accountPassword }) });
+      setAccountUsername(""); setAccountPassword(""); setError(""); await reload();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "创建账户失败"); }
+  }
+  async function saveMember(event: FormEvent) {
+    event.preventDefault();
+    if (!project) return;
+    try {
+      await request(`/projects/${encodeURIComponent(project.id)}/members`, { method: "PUT", body: JSON.stringify({ username: memberUsername, role: memberRole }) });
+      setMemberUsername(""); setError(""); await reload();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "更新成员失败"); }
+  }
+  return (
+    <Modal title="账号与项目成员" onClose={onClose}>
+      <div className="modal-content access-manager">
+        {user?.is_admin && (
+          <>
+            <div className="section-label">管理员创建账户</div>
+            <form className="access-form" onSubmit={createAccount}>
+              <input required minLength={3} maxLength={32} aria-label="新用户名" placeholder="用户名" value={accountUsername} onChange={(event) => setAccountUsername(event.target.value)} />
+              <input required minLength={12} maxLength={256} type="password" autoComplete="new-password" aria-label="初始密码" placeholder="初始密码（至少 12 位）" value={accountPassword} onChange={(event) => setAccountPassword(event.target.value)} />
+              <button className="primary" disabled={!!state.busy}><UserPlus size={14} />创建账户</button>
+            </form>
+            <ul className="access-list">
+              {accounts.map((account) => <li key={account.id}><span>{account.username}</span><small>{account.is_admin ? "管理员" : "普通账户"}</small></li>)}
+            </ul>
+          </>
+        )}
+        {project && canManageProject && (
+          <>
+            <div className="section-label">{project.name} · 项目成员</div>
+            <form className="access-form" onSubmit={saveMember}>
+              <input required minLength={3} maxLength={32} aria-label="成员用户名" placeholder="已创建的用户名" value={memberUsername} onChange={(event) => setMemberUsername(event.target.value)} />
+              <select aria-label="项目角色" value={memberRole} onChange={(event) => setMemberRole(event.target.value as "editor" | "viewer")}>
+                <option value="editor">编辑者</option><option value="viewer">查看者</option>
+              </select>
+              <button className="primary" disabled={!!state.busy}><UserPlus size={14} />添加或更新</button>
+            </form>
+            <ul className="access-list">
+              {members.map((member) => <li key={member.id}>
+                <span>{member.username}</span><small>{member.role === "owner" ? "所有者" : member.role === "editor" ? "编辑者" : "查看者"}</small>
+                {member.role !== "owner" && <button className="text-button" aria-label={`移除 ${member.username}`} onClick={async () => {
+                  try { await request(`/projects/${encodeURIComponent(project.id)}/members/${encodeURIComponent(member.username)}`, { method: "DELETE" }); await reload(); }
+                  catch (cause) { setError(cause instanceof Error ? cause.message : "移除成员失败"); }
+                }}>移除</button>}
+              </li>)}
+            </ul>
+          </>
+        )}
+        {error && <p className="warning-text" role="alert">{error}</p>}
+      </div>
+      <footer><button className="secondary" onClick={onClose}>完成</button></footer>
+    </Modal>
+  );
+}
+export default function App() {
+  const state = useDesign();
+  const { project, busy, selected, hidden } = state;
+  const [view, setView] = useState<ViewOptions>(initialView),
+    [inspector, setInspector] = useState<"parameters" | "checks">("parameters"),
+    [dock, setDock] = useState<"assistant" | "logs">("assistant"),
+    [transformMode, setTransformMode] = useState<"select" | "translate">("select");
+  const [dialog, setDialog] = useState<
+      "new" | "add" | "step" | "history" | "candidates" | "spec" | "brief" | "agent" | "access" | null
+    >(null),
+    [exportOpen, setExportOpen] = useState(false),
+    [drawingTolerance, setDrawingTolerance] = useState(""),
+    [displayOpen, setDisplayOpen] = useState(false),
+    [newName, setNewName] = useState("工业控制器外壳"),
+    [newTemplate, setNewTemplate] = useState<"blank" | "enclosure">("enclosure"),
+    [newRequest, setNewRequest] = useState(""),
+    [message, setMessage] = useState(""),
+    [agentMode, setAgentMode] = useState("local");
+  useEffect(() => { void state.init(); }, []);
+  useEffect(() => {
+    if (!state.user?.is_admin) return;
+    void request("/agent/config")
+      .then((r) => {
+        const c = configSchema.parse(r);
+        setAgentMode(c.mode || "local");
+      })
+      .catch(() => {});
+  }, [state.user?.id]);
+  const selectedInstanceId = selected?.startsWith("instance:") ? selected.slice(9) : null;
+  const drawingToleranceMm = drawingTolerance.trim() ? Number(drawingTolerance) : undefined;
+  const invalidDrawingTolerance = drawingToleranceMm !== undefined
+    && (!Number.isFinite(drawingToleranceMm) || drawingToleranceMm <= 0 || drawingToleranceMm > 100);
+  const feature = selectedInstanceId ? undefined : project?.features.find((f) => f.feature_id === selected);
+  const selectedInstance = selectedInstanceId ? project?.instances.find((instance) => instance.instance_id === selectedInstanceId) : undefined;
+  const selectedDefinition = selectedInstance && project?.part_definitions.find((part) => part.definition_id === selectedInstance.definition_id);
+  const failCount =
+      project?.checks.filter((c) => c.status === "fail").length ?? 0,
+    passCount = project?.checks.filter((c) => c.status === "pass").length ?? 0,
+    unchecked =
+      project?.checks.filter((c) => c.status === "not_checked").length ?? 0;
+  const weight = project?.geometry && project.spec.material.density_g_cm3 !== null
+    ? (project.geometry.exact.volume_mm3 / 1000) *
+      project.spec.material.density_g_cm3
+    : null;
+  function toggle(
+    key: "grid" | "axes" | "clip" | "explode" | "bbox" | "dimensions",
+  ) {
+    setView((v) => ({ ...v, [key]: !v[key] }));
+  }
+  async function send(e: FormEvent) {
+    e.preventDefault();
+    if (!message.trim()) return;
+    const value = message;
+    setMessage("");
+    await state.agent(value, !!project?.ai_paused);
+  }
+  const currentRole = state.projects.find((item) => item.id === project?.id)?.role;
+  const canManageProject = !!state.user?.is_admin || currentRole === "owner";
+  const activeTaskHere = !!state.activeTaskId && state.activeTaskProjectId === project?.id;
+  const taskStatusLabel = state.taskStatus === "queued" ? "排队中"
+    : state.taskStatus === "running" ? "执行中"
+      : state.taskStatus === "paused" ? "已暂停" : "";
+  const taskStageLabel = state.taskStage?.startsWith("tool:")
+    ? `调用 ${state.taskStage.slice(5)}`
+    : state.taskStage === "waiting_for_model" ? "等待模型回复"
+      : state.taskStage === "planning" ? "整理任务"
+        : "";
+  const drawInstance = (instanceId: string, depth: number): ReactNode => {
+    const instance = project?.instances.find((item) => item.instance_id === instanceId);
+    if (!instance || !project) return null;
+    const definition = project.part_definitions.find((item) => item.definition_id === instance.definition_id);
+    const children = project.instances.filter((item) => item.parent_instance_id === instance.instance_id);
+    return <div key={instance.instance_id}>
+      <div className={`feature-row ${selectedInstanceId === instance.instance_id ? "selected" : ""} ${hidden.includes(instance.instance_id) ? "hidden-feature" : ""}`}
+        style={{ paddingLeft: 12 + depth * 14 }}>
+        <button className="feature-select" onClick={() => { state.select(`instance:${instance.instance_id}`); setInspector("parameters"); }}>
+          <span className={`feature-icon ${definition?.kind === "purchased" ? "purchased" : ""}`}>
+            {children.length ? <Boxes size={14} /> : <Box size={14} />}
+          </span>
+          <span>{instance.name}</span>
+          {definition?.kind === "purchased" && <em>STEP</em>}
+        </button>
+        <button className="visibility" title={hidden.includes(instance.instance_id) ? "显示零件" : "隐藏零件"}
+          aria-label={`${hidden.includes(instance.instance_id) ? "显示" : "隐藏"}${instance.name}`}
+          onClick={() => state.toggleHidden(instance.instance_id)}>
+          {hidden.includes(instance.instance_id) ? <EyeOff size={13} /> : <Eye size={13} />}
+        </button>
+      </div>
+      {children.map((child) => drawInstance(child.instance_id, depth + 1))}
+    </div>;
+  };
+  if (!state.authReady)
+    return <main className="auth-gate"><LoaderCircle className="spin" /><span>连接设计服务…</span></main>;
+  if (!state.user)
+    return <AuthGate setupRequired={state.setupRequired} connected={state.connected} busy={!!busy}
+      error={state.error} onSubmit={state.authenticate} />;
+  return (
+    <div className="app-shell">
+      <header className="app-header">
+        <a className="brand" href="/" aria-label="构形设计工作台">
+          <span className="brand-mark">
+            <Box size={25} strokeWidth={1.6} />
+          </span>
+          <strong>
+            构形<span>FORM / ENGINEERING</span>
+          </strong>
+        </a>
+        <div className="project-switcher">
+          <FolderOpen size={15} />
+          <select
+            aria-label="切换项目"
+            value={project?.id || ""}
+            disabled={!!busy || !state.projects.length}
+            onChange={(e) => void state.load(e.target.value)}
+          >
+            {!project && <option value="">选择设计项目</option>}
+            {state.projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+          <ChevronDown size={12} />
+          {project && (
+            <span className="version-chip">v{project.current_version}</span>
+          )}
+        </div>
+        <div className="header-actions">
+          <span className="save-state">
+            <span className={busy ? "status-dot idle" : "status-dot"} />
+            {busy
+              ? "计算中"
+              : project
+                ? currentRole === "viewer" && !state.user.is_admin ? "只读查看" : "已自动保存"
+                : state.connected
+                  ? "服务已连接"
+                  : "服务离线"}
+          </span>
+          <button
+            aria-label="新建项目"
+            title="新建项目"
+            className="header-button"
+            disabled={!!busy || !state.connected}
+            onClick={() => { setNewTemplate("enclosure"); setNewRequest(""); setDialog("new"); }}
+          >
+            <Plus size={15} />
+            新建项目
+          </button>
+          <button className="header-button" disabled={!!busy || !state.connected || (currentRole === "viewer" && !state.user.is_admin)}
+            onClick={() => setDialog("step")}>
+            <Upload size={14} />导入 STEP
+          </button>
+          {canManageProject && (
+            <button className="header-button" disabled={!!busy} onClick={() => setDialog("access")}>
+              <UserPlus size={14} />权限
+            </button>
+          )}
+          <span className="user-chip">{state.user.username}</span>
+          <button className="icon-button" title="退出登录" aria-label="退出登录" disabled={!!busy} onClick={() => void state.logout()}>
+            <LogOut size={15} />
+          </button>
+          <div className="menu-anchor">
+            <button
+              aria-label="导出设计文件"
+              title="导出设计文件"
+              className="header-export"
+              disabled={!project || !!busy}
+              onClick={() => setExportOpen(!exportOpen)}
+            >
+              <Download size={14} />
+              导出
+              <ChevronDown size={12} />
+            </button>
+            {exportOpen && (
+              <div className="popover export-menu">
+                <label className="export-tolerance">
+                  PDF 一般公差（mm，可留空）
+                  <input aria-label="PDF 一般公差（mm）" type="number" min="0.001" max="100" step="0.01"
+                    value={drawingTolerance} onChange={(event) => setDrawingTolerance(event.target.value)} />
+                </label>
+                {[
+                  ["step", "STEP 精确实体"],
+                  ["stl", "STL 三角网格"],
+                  ...(project?.geometry ? [["pdf", "工程图 PDF"]] : []),
+                  ["json", "完整项目 JSON"],
+                  ["bom", "BOM 零件清单"],
+                  ...(project?.geometry?.flat_pattern?.status === "available" ? [["dxf", "钣金展开 DXF"]] : []),
+                ].map(([format, label]) => (
+                  <button
+                    key={format}
+                    disabled={format === "pdf" && invalidDrawingTolerance}
+                    onClick={() => {
+                      setExportOpen(false);
+                      void state.export(format, format === "pdf" ? drawingToleranceMm : undefined);
+                    }}
+                  >
+                    {format === "json" ? (
+                      <FileJson size={14} />
+                    ) : (
+                      <Download size={14} />
+                    )}
+                    <span>{label}</span>
+                  </button>
+                ))}
+                <p>制造零件导出不含器件包络</p>
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+      <nav className="workspace-toolbar" aria-label="设计工具">
+        <div className="workbench-label">
+          <Layers3 size={15} />
+          <strong>结构设计</strong>
+          <span>WORKBENCH</span>
+        </div>
+        <div className="tool-group">
+          <button disabled={!project || !!busy} onClick={() => setDialog("brief")} aria-label="项目需求与澄清">
+            <FileText size={14} />
+            需求{project?.design_brief?.clarification_questions.length ? ` · ${project.design_brief.clarification_questions.length}` : ""}
+          </button>
+          <button disabled={!state.connected || !!busy || (currentRole === "viewer" && !state.user.is_admin)} onClick={() => setDialog("step")}>
+            <Upload size={14} />
+            导入 STEP
+          </button>
+          <button
+            disabled={!project || !!busy}
+            onClick={() => setDialog("add")}
+          >
+            <Plus size={15} />
+            添加特征
+          </button>
+          <button
+            disabled={!project || !!busy}
+            onClick={() =>
+              void state.tool("recompute_model", {}, "重算精确模型")
+            }
+          >
+            <RotateCcw size={14} />
+            重算
+          </button>
+          <i />
+          <button
+            disabled={!project || !!busy}
+            onClick={() => {
+              setInspector("checks");
+              void state.tool("run_manufacturing_checks", {}, "执行结构检查");
+            }}
+          >
+            <ShieldCheck size={15} />
+            结构检查
+            {failCount > 0 && <span className="count-badge">{failCount}</span>}
+          </button>
+          <button
+            disabled={!project || !!busy}
+            onClick={() => setDialog("candidates")}
+          >
+            <GitBranch size={15} />
+            方案探索
+          </button>
+        </div>
+        <div className="toolbar-end">
+          <button
+            className="icon-button"
+            title="撤销（恢复为新版本）"
+            aria-label="撤销"
+            disabled={!state.undoStack.length || !!busy}
+            onClick={() => void state.undo()}
+          >
+            <Undo2 size={15} />
+          </button>
+          <button
+            className="icon-button"
+            title="重做（恢复为新版本）"
+            aria-label="重做"
+            disabled={!state.redoStack.length || !!busy}
+            onClick={() => void state.redo()}
+          >
+            <Redo2 size={15} />
+          </button>
+          <button
+            aria-label="版本历史"
+            title="版本历史"
+            disabled={!project || !!busy}
+            onClick={() => setDialog("history")}
+          >
+            <History size={15} />
+            <span>版本历史</span>
+          </button>
+          <button
+            className="icon-button"
+            title="设计约束与材料"
+            aria-label="设计约束与材料"
+            disabled={!project}
+            onClick={() => setDialog("spec")}
+          >
+            <Settings2 size={16} />
+          </button>
+        </div>
+      </nav>
+      {state.error && (
+        <div className="error-banner" role="alert">
+          <TriangleAlert size={16} />
+          <span>{state.error}</span>
+          <button
+            onClick={() =>
+              project ? void state.load(project.id) : void state.init()
+            }
+          >
+            重新加载
+          </button>
+          <button aria-label="关闭错误" onClick={state.dismiss}>
+            <X size={15} />
+          </button>
+        </div>
+      )}
+      <main className="editor-grid">
+        <aside className="structure-panel">
+          <div className="panel-title">
+            <span>项目结构</span>
+            <span className="mono">
+              {project?.features.length ?? 0} FEATURES
+            </span>
+          </div>
+          <div className="tree-root">
+            <ChevronDown size={13} />
+            <Boxes size={16} />
+            <strong>{project?.name || "尚未创建项目"}</strong>
+            <span className="mono">{project?.instances.length ?? 0}</span>
+          </div>
+          <div className="feature-tree">
+            {project?.instances.filter((instance) => instance.parent_instance_id === null)
+              .map((instance) => drawInstance(instance.instance_id, 0))}
+            {!!project?.features.length && <div className="tree-section-label">参数化特征</div>}
+            {project?.features.map((f) => (
+              <div
+                className={`feature-row ${selected === f.feature_id ? "selected" : ""} ${hidden.includes(f.feature_id) ? "hidden-feature" : ""} ${f.type === "shell" ? "root-feature" : ""}`}
+                key={f.feature_id}
+              >
+                <button
+                  className="feature-select"
+                  onClick={() => {
+                    state.select(f.feature_id);
+                    setInspector("parameters");
+                  }}
+                >
+                  <span className={`feature-icon ${f.type}`}>
+                    <Box size={14} />
+                  </span>
+                  <span>{f.name}</span>
+                  {f.type === "component" && <em>包络</em>}
+                </button>
+                {["shell", "lid", "component"].includes(f.type) && (
+                  <button
+                    className="visibility"
+                    title={
+                      hidden.includes(f.feature_id)
+                        ? "显示特征"
+                        : "隐藏关联零件"
+                    }
+                    aria-label={`${hidden.includes(f.feature_id) ? "显示" : "隐藏"}${f.name}`}
+                    onClick={() => state.toggleHidden(f.feature_id)}
+                  >
+                    {hidden.includes(f.feature_id) ? (
+                      <EyeOff size={13} />
+                    ) : (
+                      <Eye size={13} />
+                    )}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+          {project && (
+            <button
+              className="add-feature-link"
+              disabled={!!busy}
+              onClick={() => setDialog("add")}
+            >
+              <Plus size={13} />
+              添加特征
+            </button>
+          )}
+          <div className="structure-bottom">
+            <button
+              className="constraint-button"
+              disabled={!project}
+              onClick={() => setDialog("spec")}
+            >
+              <SlidersHorizontal size={15} />
+              <span>
+                设计约束
+                <small>
+                  {project
+                    ? `${project.spec.max_dimensions.length} × ${project.spec.max_dimensions.width} × ${project.spec.max_dimensions.height} mm`
+                    : "最大尺寸 · 材料 · 间隙"}
+                </small>
+              </span>
+              <ChevronRight size={13} />
+            </button>
+            <div className="material-summary">
+              <span className="material-swatch" />
+              <div>
+                <strong>{project?.spec.material.name || "ABS"}</strong>
+                <small>注塑塑料 / 参数化实体</small>
+              </div>
+            </div>
+            <div className="project-measures">
+              <div>
+                <span>材料体积</span>
+                <strong>
+                  {project?.geometry
+                    ? (project.geometry.exact.volume_mm3 / 1000).toFixed(1)
+                    : "—"}
+                  <small>cm³</small>
+                </strong>
+              </div>
+              <div>
+                <span>估算质量</span>
+                <strong>
+                  {weight === null ? "—" : weight.toFixed(1)}
+                  <small>g</small>
+                </strong>
+              </div>
+            </div>
+            <p className="scope-note">
+              工程预览
+              <br />
+              尚未完成制造验证
+            </p>
+          </div>
+        </aside>
+        <section className="viewport-panel">
+          <div className="view-toolbar">
+            <div className="segmented">
+              {(
+                [
+                  ["iso", "等轴"],
+                  ["top", "顶"],
+                  ["front", "前"],
+                  ["right", "右"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  className={view.preset === key ? "active" : ""}
+                  onClick={() =>
+                    setView((v) => ({ ...v, preset: key, reset: v.reset + 1 }))
+                  }
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="view-tools">
+              <button aria-label="切换零件拖动" title="选择零件后拖动预览平移"
+                disabled={!selectedInstance || !!busy || (currentRole === "viewer" && !state.user.is_admin)}
+                className={transformMode === "translate" ? "active" : ""}
+                onClick={() => setTransformMode((mode) => mode === "translate" ? "select" : "translate")}>
+                <Move3D size={15} /><span>拖动定位</span>
+              </button>
+              <button
+                aria-label="切换剖切视图"
+                className={view.clip ? "active" : ""}
+                title="剖切视图（不生成截面封口）"
+                onClick={() => toggle("clip")}
+              >
+                <ScanLine size={15} />
+                <span>剖切</span>
+              </button>
+              <button
+                aria-label="切换爆炸视图"
+                title="切换爆炸视图"
+                className={view.explode ? "active" : ""}
+                onClick={() => toggle("explode")}
+              >
+                <Layers3 size={15} />
+                <span>爆炸</span>
+              </button>
+              <i />
+              <button
+                aria-label="切换正交或透视投影"
+                title="切换投影"
+                onClick={() =>
+                  setView((v) => ({
+                    ...v,
+                    projection:
+                      v.projection === "orthographic"
+                        ? "perspective"
+                        : "orthographic",
+                  }))
+                }
+              >
+                <Box size={14} />
+                <span>
+                  {view.projection === "orthographic" ? "正交" : "透视"}
+                </span>
+              </button>
+              <button
+                className="icon-button"
+                title="适配视图"
+                aria-label="适配视图"
+                onClick={() => setView((v) => ({ ...v, reset: v.reset + 1 }))}
+              >
+                <Maximize size={15} />
+              </button>
+              <div className="menu-anchor">
+                <button
+                  className={`icon-button ${displayOpen ? "active" : ""}`}
+                  aria-label="显示设置"
+                  title="显示设置"
+                  onClick={() => setDisplayOpen(!displayOpen)}
+                >
+                  <SlidersHorizontal size={15} />
+                </button>
+                {displayOpen && (
+                  <div className="popover display-menu">
+                    <strong>视口显示</strong>
+                    {(
+                      [
+                        ["grid", "网格"],
+                        ["axes", "坐标轴"],
+                        ["bbox", "包围盒"],
+                        ["dimensions", "总尺寸"],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <label key={key}>
+                        <span>{label}</span>
+                        <input
+                          type="checkbox"
+                          checked={view[key]}
+                          onChange={() => toggle(key)}
+                        />
+                      </label>
+                    ))}
+                    <label className="opacity-label">
+                      <span>实体不透明度</span>
+                      <input
+                        type="range"
+                        min={0.15}
+                        max={1}
+                        step={0.05}
+                        value={view.opacity}
+                        onChange={(e) =>
+                          setView((v) => ({
+                            ...v,
+                            opacity: Number(e.target.value),
+                          }))
+                        }
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+          <Viewport view={view} transformMode={transformMode} />
+        </section>
+        <aside className="inspector-panel">
+          <div className="panel-tabs">
+            <button
+              className={inspector === "parameters" ? "active" : ""}
+              onClick={() => setInspector("parameters")}
+            >
+              特征参数
+            </button>
+            <button
+              className={inspector === "checks" ? "active" : ""}
+              onClick={() => setInspector("checks")}
+            >
+              检查报告{failCount > 0 && <span>{failCount}</span>}
+            </button>
+          </div>
+          <div className="inspector-content">
+            {inspector === "parameters" ? (
+              feature ? (
+                <FeatureEditor feature={feature} />
+              ) : selectedInstance && selectedDefinition ? (
+                <PartInstanceEditor key={selectedInstance.instance_id} instance={selectedInstance} definition={selectedDefinition} />
+              ) : (
+                <div className="inspector-empty">
+                  <SlidersHorizontal size={24} />
+                  <p>
+                    在视口或特征树中选择结构
+                    <br />
+                    查看并编辑参数
+                  </p>
+                </div>
+              )
+            ) : (
+              <>
+                <div className="checks-summary">
+                  <div>
+                    <CircleCheck size={15} />
+                    <strong>{passCount}</strong>
+                    <span>通过</span>
+                  </div>
+                  <div>
+                    <TriangleAlert size={15} />
+                    <strong>{failCount}</strong>
+                    <span>需修改</span>
+                  </div>
+                  <div>
+                    <CircleHelp size={15} />
+                    <strong>{unchecked}</strong>
+                    <span>未验证</span>
+                  </div>
+                </div>
+                <p className="check-version">
+                  当前设计 v{project?.current_version ?? "—"} · 几何与经验性 DFM
+                </p>
+                <CheckList checks={project?.checks ?? []} />
+                <p className="scope-note">
+                  通过基础检查不代表可以生产。
+                  <br />
+                  专业注塑评估与物理仿真尚未执行。
+                </p>
+              </>
+            )}
+          </div>
+        </aside>
+        <section className="bottom-dock">
+          <div className="dock-header">
+            <div>
+              <button
+                className={dock === "assistant" ? "active" : ""}
+                onClick={() => setDock("assistant")}
+              >
+                <Sparkles size={13} />
+                设计助手
+              </button>
+              <button
+                className={dock === "logs" ? "active" : ""}
+                onClick={() => setDock("logs")}
+              >
+                <Terminal size={13} />
+                操作日志<span>{state.logs.length}</span>
+              </button>
+            </div>
+            {dock === "assistant" && state.user.is_admin ? (
+              <button className="agent-mode" onClick={() => setDialog("agent")}>
+                {agentMode === "local"
+                  ? "本地命令解析 · 非大模型"
+                  : "远程工具调用模型"}
+                <Settings2 size={12} />
+              </button>
+            ) : dock === "logs" ? (
+              <span className="dock-meta">含服务端持久操作记录</span>
+            ) : (
+              <span className="dock-meta">AI 设置由管理员管理</span>
+            )}
+          </div>
+          {dock === "assistant" ? (
+            <div className="assistant-body">
+              <div className="conversation" aria-live="polite">
+                {state.chat.length ? (
+                  state.chat.map((c, i) => (
+                    <div className={`chat-line ${c.role}`} key={i}>
+                      <span>{c.role === "user" ? "你" : "构形"}</span>
+                      <p>{c.text}</p>
+                    </div>
+                  ))
+                ) : (
+                  <div className="assistant-welcome">
+                    <span className="assistant-spark">
+                      <Sparkles size={16} />
+                    </span>
+                    <div>
+                      <strong>把设计意图变成可追踪的结构修改。</strong>
+                      <p>
+                        输入明确的参数修改，助手将调用建模工具并检查结果。
+                        <button onClick={() => setMessage("壁厚改为 2.4 mm")}>
+                          试试：壁厚改为 2.4 mm <ChevronRight size={11} />
+                        </button>
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+              {activeTaskHere && (
+                <div className="task-banner" role="status" aria-live="polite">
+                  <span>
+                    设计任务{taskStatusLabel ? ` · ${taskStatusLabel}` : ""}
+                    {taskStageLabel && taskStageLabel !== taskStatusLabel ? ` · ${taskStageLabel}` : ""}
+                    {state.taskPauseRequested ? " · 等待安全暂停点" : ""}
+                    {state.taskCancelRequested ? " · 等待当前计算结束" : ""}
+                  </span>
+                  {(state.taskStatus === "queued" || state.taskStatus === "running") && (
+                    <>
+                      <button type="button" className="text-button" disabled={state.taskPauseRequested || state.taskCancelRequested} onClick={() => void state.pauseAgent()}>
+                        暂停任务
+                      </button>
+                      <button type="button" className="text-button" disabled={state.taskCancelRequested} onClick={() => void state.cancelAgent()}>
+                        取消任务
+                      </button>
+                    </>
+                  )}
+                  {state.taskStatus === "paused" && (
+                    <>
+                      <button type="button" className="text-button" disabled={!!busy} onClick={() => void state.resumeAgent()}>
+                        从当前版本继续
+                      </button>
+                      <button type="button" className="text-button" onClick={() => void state.cancelAgent()}>
+                        结束任务
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+              {project?.ai_paused && !activeTaskHere && (
+              <div className="handover-banner" role="status">
+                  人工接管中，AI 已暂停。{activeTaskHere ? "当前任务可从最新版本继续。" : "发送新指令或点击继续，将从当前最新版本恢复。"}
+                  <button type="button" className="text-button" disabled={!!busy}
+                    onClick={() => activeTaskHere && state.taskStatus === "paused"
+                      ? void state.resumeAgent()
+                      : void state.agent("请从当前最新版本继续设计。", true)}>
+                    从当前版本继续
+                  </button>
+                </div>
+              )}
+              <form className="chat-input" onSubmit={send}>
+                <MessageSquare size={15} />
+                <input
+                  aria-label="设计助手指令"
+                  placeholder={
+                    project
+                      ? "描述参数修改，例如：壁厚改为 2.4 mm"
+                      : "请先创建或加载设计项目"
+                  }
+                  value={message}
+                  onChange={(e) => setMessage(e.target.value)}
+                  disabled={!project || !!busy || !!state.activeTaskId}
+                />
+                <button
+                  title="执行指令"
+                  aria-label="执行设计指令"
+                  disabled={!message.trim() || !project || !!busy || !!state.activeTaskId}
+                >
+                  {busy ? (
+                    <LoaderCircle className="spin" size={16} />
+                  ) : (
+                    <Send size={16} />
+                  )}
+                </button>
+              </form>
+            </div>
+          ) : (
+            <div className="log-list" aria-live="polite">
+              {state.operations.length > 0 && (
+                <>
+                  <div className="log-section-label">项目操作记录 · 服务端</div>
+                  {state.operations.map((o) => (
+                    <div
+                      className={`log-row ${o.status === "failed" ? "error" : "info"}`}
+                      key={o.id}
+                    >
+                      <time>
+                        {new Date(o.created_at).toLocaleTimeString("zh-CN", {
+                          hour12: false,
+                        })}
+                      </time>
+                      {o.status === "failed" ? (
+                        <CircleX size={12} />
+                      ) : (
+                        <CircleCheck size={12} />
+                      )}
+                      <span>
+                        {o.actor === "user" ? "用户" : "AI"} · {o.tool} · v
+                        {o.version} · {o.message}
+                      </span>
+                    </div>
+                  ))}
+                  <div className="log-section-label">本次会话</div>
+                </>
+              )}
+              {state.logs.length ? (
+                state.logs.map((l) => (
+                  <div className={`log-row ${l.level}`} key={l.id}>
+                    <time>{l.time}</time>
+                    {l.level === "error" ? (
+                      <CircleX size={12} />
+                    ) : (
+                      <CircleCheck size={12} />
+                    )}
+                    <span>{l.text}</span>
+                  </div>
+                ))
+              ) : (
+                <p className="muted small">
+                  执行项目操作后，计算结果将显示在此。
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+      </main>
+      <footer className="status-bar">
+        <span>
+          <i className={state.connected ? "online" : "offline"} />
+          {state.connected ? "本机 CAD 服务已连接" : "本机 CAD 服务未连接"}
+        </span>
+        <span className="status-middle">
+          {project?.geometry
+            ? `OCCT · ${project.geometry.exact.solid_count} 个制造实体 · 几何 v${project.geometry.design_version}`
+            : "等待设计任务"}
+        </span>
+        <span>
+          mm <i /> {project ? "版本一致" : "—"} <i /> 工程预览
+        </span>
+      </footer>
+      {dialog === "new" && (
+        <Modal title="新建结构设计项目" onClose={() => setDialog(null)}>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await state.newProject(newName, newTemplate, newRequest);
+              if (!useDesign.getState().error) setDialog(null);
+            }}
+          >
+            <div className="modal-content">
+              <label className="stacked-label">
+                项目名称
+                <input
+                  autoFocus
+                  required
+                  maxLength={100}
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                />
+              </label>
+              <label className="stacked-label">
+                起始项目
+                <select value={newTemplate} onChange={(event) => setNewTemplate(event.target.value as "blank" | "enclosure")}>
+                  <option value="blank">空白机械项目</option>
+                  <option value="enclosure">电子设备外壳模板</option>
+                </select>
+              </label>
+              <label className="stacked-label">
+                设计需求（可选）
+                <textarea rows={4} maxLength={12000} value={newRequest} onChange={(event) => setNewRequest(event.target.value)}
+                  placeholder="描述用途、外形尺寸、接口、材料或制造工艺；系统只提取明确写出的条件。" />
+              </label>
+              <p className="muted small">
+                {newTemplate === "blank"
+                  ? "空白项目先保存需求与澄清项；添加外壳主体后才会生成 CAD 实体。"
+                  : "模板会立即通过 OCCT 生成精确实体；其 ABS 与外壳尺寸只是未确认的起始假设。"}
+              </p>
+            </div>
+            <footer>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setDialog(null)}
+              >
+                取消
+              </button>
+              <button className="primary" disabled={!!busy}>
+                {busy ? (
+                  <LoaderCircle size={14} className="spin" />
+                ) : (
+                  <Plus size={14} />
+                )}
+                {newTemplate === "blank" ? "创建空白项目" : "创建并生成实体"}
+              </button>
+            </footer>
+          </form>
+        </Modal>
+      )}
+      {dialog === "add" && project && (
+        <AddFeature onClose={() => setDialog(null)} />
+      )}
+      {dialog === "step" && <StepImportDialog onClose={() => setDialog(null)} />}
+      {dialog === "spec" && project && (
+        <SpecDialog onClose={() => setDialog(null)} />
+      )}
+      {dialog === "brief" && project && (
+        <BriefDialog onClose={() => setDialog(null)} />
+      )}
+      {dialog === "history" && project && (
+        <HistoryDialog onClose={() => setDialog(null)} />
+      )}
+      {dialog === "candidates" && project && (
+        <Candidates onClose={() => setDialog(null)} />
+      )}
+      {dialog === "agent" && (
+        <AgentConfig onClose={() => setDialog(null)} onMode={setAgentMode} />
+      )}
+      {dialog === "access" && <AccessManager onClose={() => setDialog(null)} />}
+    </div>
+  );
+}

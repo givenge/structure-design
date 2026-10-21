@@ -1,0 +1,526 @@
+"""Real STEP import, hierarchy, unit and versioned-source regressions."""
+
+import asyncio
+import csv
+import io
+import math
+from pathlib import Path
+
+import cadquery as cq
+import ezdxf
+import pytest
+from fastapi.testclient import TestClient
+
+from app.cad import GeometryFailure, _step_nodes, build_geometry
+from app.domain import MAX_STEP_IMPORT_BYTES
+from app.main import create_app
+from app.service import _write_step_upload
+from app.store import DesignError, Store
+from auth_helpers import login
+from scripts import project_backup
+from test_requirements import _closed_binary_stl_bounds
+
+
+def _assembly_file(path: Path, *, unit="MM", names=("Top", "Subassembly", "Part A", "Part B")) -> bytes:
+    subassembly = cq.Assembly(name=names[1])
+    subassembly.add(cq.Workplane("XY").box(10, 20, 30).val(), name=names[2], loc=cq.Location(cq.Vector(5, 0, 0)))
+    assembly = cq.Assembly(name=names[0])
+    assembly.add(subassembly, name=names[1], loc=cq.Location(cq.Vector(100, 0, 0)))
+    assembly.add(cq.Workplane("XY").box(2, 2, 2).val(), name=names[3], loc=cq.Location(cq.Vector(0, 50, 0)))
+    assembly.export(str(path), exportType="STEP", unit=unit)
+    return path.read_bytes()
+
+
+def _four_process_step(path: Path) -> bytes:
+    assembly = cq.Assembly(name="Four process components")
+    for name, size, x in (("CNC Part", (12, 16, 10), 180),
+                          ("FDM Part", (2, 2, 2), 220),
+                          ("Sheet Part", (5, 5, 2), 260)):
+        assembly.add(cq.Workplane("XY").box(*size).val(), name=name,
+                     loc=cq.Location(cq.Vector(x, 0, 0)))
+    assembly.export(str(path), exportType="STEP", unit="MM")
+    return path.read_bytes()
+
+
+def _upload(client, contents: bytes, filename="fixture.step", unit="MM"):
+    return client.post("/api/v1/projects/imports/step", params={"filename": filename, "unit": unit},
+                       content=contents, headers={"Content-Type": "application/step"})
+
+
+def _tool(client, project_id, name, version, arguments):
+    return client.post(f"/api/v1/projects/{project_id}/tools", json={
+        "tool": name, "expected_version": version, "arguments": arguments,
+    })
+
+
+def test_import_preserves_step_tree_geometry_name_and_original_file(tmp_path):
+    source = _assembly_file(tmp_path / "names.step", names=("总装", "传动组件", "齿轮", "轴"))
+    with TestClient(create_app(tmp_path / "data", build=build_geometry)) as client:
+        login(client)
+        response = _upload(client, source, "传动.step")
+        assert response.status_code == 200, response.text
+        project = response.json()
+        assert project["spec"]["product_category"] == "mechanical_assembly"
+        assert project["spec"]["process"] == "unspecified"
+        assert len(project["step_imports"]) == 1
+        imported = project["step_imports"][0]
+        assert imported["original_name"] == "传动.step"
+        assert imported["source_units"] == ["millimetre"]
+        assert imported["unit_assumed"] is False
+        assert imported["source_version"] == project["current_version"] == 1
+
+        instances = {item["name"]: item for item in project["instances"]}
+        assert set(instances) == {"总装", "传动组件", "齿轮", "轴"}
+        assert instances["总装"]["parent_instance_id"] is None
+        assert instances["传动组件"]["parent_instance_id"] == instances["总装"]["instance_id"]
+        assert instances["齿轮"]["parent_instance_id"] == instances["传动组件"]["instance_id"]
+        assert instances["齿轮"]["pose"]["translation_mm"] == pytest.approx([5, 0, 0])
+        assert instances["轴"]["parent_instance_id"] == instances["总装"]["instance_id"]
+
+        parts = {item["name"]: item for item in project["geometry"]["parts"]}
+        assert set(parts) == {"齿轮", "轴"}
+        assert parts["齿轮"]["bbox"]["min"] == pytest.approx([100, -10, -15])
+        assert parts["齿轮"]["bbox"]["max"] == pytest.approx([110, 10, 15])
+        assert project["geometry"]["exact"]["solid_count"] == 2
+
+        store = client.app.state.service.store
+        source_path = store.artifact_dir(project["id"], 1) / imported["file_name"]
+        assert source_path.read_bytes() == source
+        download = client.get(f"/api/v1/projects/{project['id']}/imports/{imported['import_id']}?version=1")
+        assert download.status_code == 200
+        assert download.content == source
+        bom = client.get(f"/api/v1/projects/{project['id']}/export/bom?version=1")
+        rows = list(csv.DictReader(io.StringIO(bom.content.decode("utf-8-sig"))))
+        assert {row["kind"] for row in rows} == {"purchased"}
+        assert {row["process"] for row in rows} == {"未指定"}
+        assert {row["material"] for row in rows} == {"未指定"}
+
+        saved = project_backup.backup_project(store.directory, tmp_path / "verified-backup")
+        restored = project_backup.restore_project(saved, tmp_path / "restored-data")
+        restored_store = Store(restored)
+        restored_project = restored_store.load(project["id"])
+        assert (restored_store.artifact_dir(project["id"], 1) / imported["file_name"]).read_bytes() == source
+        assert restored_project.step_imports[0].sha256 == imported["sha256"]
+
+
+@pytest.mark.integration
+def test_real_mixed_process_step_assembly_keeps_per_part_snapshots_and_unchecked_rules(tmp_path):
+    source = _assembly_file(tmp_path / "mixed.step")
+    with TestClient(create_app(tmp_path / "data", build=build_geometry)) as client:
+        login(client)
+        uploaded = _upload(client, source, "mixed.step")
+        assert uploaded.status_code == 200, uploaded.text
+        project = uploaded.json()
+        definitions = [item for item in project["part_definitions"] if item["source_has_geometry"]]
+        assert len(definitions) == 2
+        catalog = client.get("/api/v1/catalog/materials").json()
+        process_materials = [next(item for item in catalog if item["process"] == process)
+                             for process in ("cnc", "fdm")]
+        for index, (definition, material) in enumerate(zip(definitions, process_materials), start=1):
+            response = _tool(client, project["id"], "update_part_manufacturing", index, {
+                "definition_id": definition["definition_id"], "material_id": material["material_id"],
+            })
+            assert response.status_code == 200, response.text
+            project = response.json()["project"]
+        assert project["current_version"] == 3
+        metadata = _tool(client, project["id"], "update_design_brief", 3,
+                         {"request_text": "装配中的CNC零件需要加工"})
+        assert metadata.status_code == 200, metadata.text
+        project = metadata.json()["project"]
+        assert project["current_version"] == 4
+        cnc_metadata_export = next(item for item in project["geometry"]["part_cnc_exports"]
+                                   if item["definition_id"] in {
+                                       definition["definition_id"] for definition in project["part_definitions"]
+                                       if definition["manufacturing"] is not None
+                                       and definition["manufacturing"]["process"] == "cnc"})
+        assert cnc_metadata_export["design_version"] == 4
+        cnc_part = next(item for item in project["part_definitions"]
+                        if item["manufacturing"] is not None and item["manufacturing"]["process"] == "cnc")
+        cnc_instance = next(item for item in project["instances"] if item["definition_id"] == cnc_part["definition_id"])
+        before_cnc = next(item for item in project["geometry"]["parts"]
+                          if item["part_id"] == cnc_instance["instance_id"])["volume_mm3"]
+        machined = _tool(client, project["id"], "create_feature", 4, {"feature": {
+            "feature_id": "cnc-part-pocket", "name": "CNC 零件腔槽", "type": "pocket",
+            "parameters": {"x": 1, "y": 2, "length": 8, "width": 12, "depth": 3,
+                           "corner_radius": 2, "tool_diameter": 4, "tool_length": 5,
+                           "min_wall_thickness": 1},
+            "depends_on": [], "target_definition_id": cnc_part["definition_id"],
+        }})
+        assert machined.status_code == 200, machined.text
+        project = machined.json()["project"]
+        assert project["current_version"] == 5
+        after_cnc = next(item for item in project["geometry"]["parts"]
+                         if item["part_id"] == cnc_instance["instance_id"])["volume_mm3"]
+        assert after_cnc < before_cnc
+        assigned = [item for item in project["part_definitions"] if item["source_has_geometry"]]
+        assert {item["manufacturing"]["process"] for item in assigned} == {"cnc", "fdm"}
+        assert {item["kind"] for item in assigned} == {"manufactured"}
+        scope_checks = [item for item in project["checks"] if item["rule_id"] == "manufacturing.part_process_scope"]
+        assert len(scope_checks) == 1 and {item["status"] for item in scope_checks} == {"not_checked"}
+        generic_checks = {item["rule_id"]: item["status"] for item in project["checks"]}
+        assert generic_checks["geometry.exact_solid"] == "pass"
+        assert generic_checks["material.imported_properties"] == "not_checked"
+        cnc_checks = {item["rule_id"]: item["status"] for item in project["checks"]
+                      if item["rule_id"].startswith("cnc.part_")}
+        assert cnc_checks["cnc.part_pocket_tool_reach"] == "pass"
+        assert cnc_checks["cnc.part_pocket_internal_corner"] == "pass"
+        assert cnc_checks["cnc.part_pocket_tool_fit"] == "pass"
+        assert cnc_checks["cnc.part_pocket_edge_stock"] == "not_checked"
+        assert cnc_checks["cnc.part_process_limits"] == "not_checked"
+        reviewed = _tool(client, project["id"], "update_feature_parameters", 5, {
+            "feature_id": "cnc-part-pocket", "parameters": {"tool_diameter": 10, "tool_length": 1},
+        })
+        assert reviewed.status_code == 200, reviewed.text
+        project = reviewed.json()["project"]
+        assert project["current_version"] == 6
+        failed_cnc = {item["rule_id"]: item["status"] for item in project["checks"]
+                      if item["rule_id"].startswith("cnc.part_")}
+        assert failed_cnc["cnc.part_pocket_tool_reach"] == "fail"
+        assert failed_cnc["cnc.part_pocket_internal_corner"] == "fail"
+        assert failed_cnc["cnc.part_pocket_tool_fit"] == "fail"
+        fdm_part = next(item for item in assigned if item["manufacturing"]["process"] == "fdm")
+        fdm_instance = next(item for item in project["instances"] if item["definition_id"] == fdm_part["definition_id"])
+        fdm_export = next(item for item in project["geometry"]["part_fdm_exports"]
+                          if item["instance_id"] == fdm_instance["instance_id"])
+        assert fdm_export["design_version"] == project["current_version"] == 6
+        assert fdm_export["file_name"] == f"part-fdm-{fdm_instance['instance_id']}.stl"
+        assert next(item for item in project["checks"] if item["rule_id"] == "fdm.part_process_limits" and item["feature_ids"] == [fdm_instance["instance_id"]])["status"] == "not_checked"
+        part_checks = {(item["rule_id"], item["feature_ids"][0]): item["status"] for item in project["checks"]
+                       if item["rule_id"].startswith("fdm.part_")}
+        assert part_checks[("fdm.part_build_envelope", fdm_instance["instance_id"])] == "not_checked"
+        assert part_checks[("fdm.part_support_requirement", fdm_instance["instance_id"])] == "not_checked"
+        assert project["geometry"].get("fdm_print") is None
+
+        bom = client.get(f"/api/v1/projects/{project['id']}/bom?version=6")
+        assert bom.status_code == 200
+        assert {row["process"] for row in bom.json()["rows"]} == {"cnc", "fdm"}
+        assert bom.json()["mass_complete"]
+        exported = client.get(f"/api/v1/projects/{project['id']}/export/step?version=6")
+        assert exported.status_code == 200
+        step = tmp_path / "mixed-readback.step"
+        step.write_bytes(exported.content)
+        solid = cq.importers.importStep(str(step)).val()
+        assert solid.isValid() and len(solid.Solids()) == 2
+        cnc_export = next(item for item in project["geometry"]["part_cnc_exports"]
+                          if item["instance_id"] == cnc_instance["instance_id"])
+        assert cnc_export["design_version"] == project["current_version"] == 6
+        assert client.get(f"/api/v1/projects/{project['id']}/parts/{cnc_instance['instance_id']}/export/cnc-step?version=1").status_code == 409
+        part_step = client.get(f"/api/v1/projects/{project['id']}/parts/{cnc_instance['instance_id']}/export/cnc-step?version=6")
+        assert part_step.status_code == 200
+        cnc_step = tmp_path / "part-cnc.step"
+        cnc_step.write_bytes(part_step.content)
+        cnc_shape = cq.importers.importStep(str(cnc_step)).val()
+        cnc_part_geometry = next(item for item in project["geometry"]["parts"]
+                                 if item["part_id"] == cnc_instance["instance_id"])
+        assert cnc_shape.isValid() and len(cnc_shape.Solids()) == 1
+        assert cnc_shape.Volume() == pytest.approx(cnc_part_geometry["volume_mm3"], rel=1e-7)
+        assert client.get(f"/api/v1/projects/{project['id']}/parts/{fdm_instance['instance_id']}/export/fdm-stl?version=2").status_code == 409
+        part_export = client.get(f"/api/v1/projects/{project['id']}/parts/{fdm_instance['instance_id']}/export/fdm-stl?version=6")
+        assert part_export.status_code == 200
+        stl = tmp_path / "part-fdm.stl"
+        stl.write_bytes(part_export.content)
+        bounds = _closed_binary_stl_bounds(stl)
+        assert bounds[0] == pytest.approx([0, 0, 0], abs=1e-5)
+        assert bounds[1] == pytest.approx([2, 2, 2], abs=1e-5)
+        saved = project_backup.backup_project(client.app.state.service.store.directory, tmp_path / "mixed-backup")
+        restored = Store(project_backup.restore_project(saved, tmp_path / "mixed-restored"))
+        restored_project = restored.load(project["id"], 6)
+        restored_export = next(item for item in restored_project.geometry["part_fdm_exports"]
+                               if item["instance_id"] == fdm_instance["instance_id"])
+        assert (restored.artifact_dir(project["id"], 6) / restored_export["file_name"]).read_bytes() == stl.read_bytes()
+        restored_cnc = next(item for item in restored_project.geometry["part_cnc_exports"]
+                            if item["instance_id"] == cnc_instance["instance_id"])
+        assert (restored.artifact_dir(project["id"], 6) / restored_cnc["file_name"]).read_bytes() == part_step.content
+
+
+@pytest.mark.integration
+def test_step_sheet_part_uses_explicit_blank_bend_source_and_versioned_dxf(tmp_path):
+    source = _assembly_file(tmp_path / "sheet-assembly.step")
+    bend_data = {
+        "material_grade": "JIS G 3141 SPCC-SD", "thickness_mm": 2, "inside_radius_mm": 2,
+        "k_factor": 0.33, "source_title": "Test bend table", "source_revision": "R1",
+        "source_url": "https://example.invalid/bends", "retrieved_on": "2026-10-20",
+    }
+    with TestClient(create_app(tmp_path / "data", build=build_geometry)) as client:
+        login(client)
+        project = _upload(client, source, "sheet-assembly.step").json()
+        sheet_part = next(item for item in project["part_definitions"] if item["source_has_geometry"])
+        material = next(item for item in client.get("/api/v1/catalog/materials").json()
+                        if item["process"] == "sheet_metal" and item["material_id"] == "sheet_metal-spcc")
+        assigned = _tool(client, project["id"], "update_part_manufacturing", 1, {
+            "definition_id": sheet_part["definition_id"], "material_id": material["material_id"],
+        })
+        assert assigned.status_code == 200, assigned.text
+        project = assigned.json()["project"]
+        instance = next(item for item in project["instances"] if item["definition_id"] == sheet_part["definition_id"])
+        blank = _tool(client, project["id"], "create_feature", 2, {"feature": {
+            "feature_id": "step-sheet-blank", "name": "显式钣金平板", "type": "sheet_blank",
+            "parameters": {"length": 100, "width": 60, "thickness": 2},
+            "depends_on": [], "target_definition_id": sheet_part["definition_id"],
+        }})
+        assert blank.status_code == 200, blank.text
+        project = blank.json()["project"]
+        flange = _tool(client, project["id"], "create_feature", 3, {"feature": {
+            "feature_id": "step-sheet-flange", "name": "前侧法兰", "type": "flange",
+            "parameters": {"side": "front", "direction": "up", "position": 4, "length": 92,
+                           "height": 15, "inside_radius": 2, "corner_relief": 4},
+            "depends_on": ["step-sheet-blank"], "target_definition_id": sheet_part["definition_id"],
+        }})
+        assert flange.status_code == 200, flange.text
+        project = flange.json()["project"]
+        assert project["current_version"] == 4
+        instance = next(item for item in project["instances"] if item["definition_id"] == sheet_part["definition_id"])
+        output = next(item for item in project["geometry"]["part_sheet_exports"]
+                      if item["instance_id"] == instance["instance_id"])
+        assert output["flat_pattern"]["status"] == "not_checked"
+        assert next(item for item in project["checks"] if item["rule_id"] == "sheet.part_flat_pattern")["status"] == "not_checked"
+        assert client.get(f"/api/v1/projects/{project['id']}/parts/{instance['instance_id']}/export/sheet-dxf?version=4").status_code == 409
+        source_assigned = _tool(client, project["id"], "update_part_manufacturing", 4, {
+            "definition_id": sheet_part["definition_id"], "material_id": material["material_id"],
+            "sheet_metal_bend_data": bend_data,
+        })
+        assert source_assigned.status_code == 200, source_assigned.text
+        project = source_assigned.json()["project"]
+        assert project["current_version"] == 5
+        instance = next(item for item in project["instances"] if item["definition_id"] == sheet_part["definition_id"])
+        output = next(item for item in project["geometry"]["part_sheet_exports"]
+                      if item["instance_id"] == instance["instance_id"])
+        assert output["flat_pattern"]["status"] == "available"
+        assert output["flat_pattern"]["source"] == bend_data
+        assert output["flat_pattern"]["bend_allowances"][0]["allowance_mm"] == pytest.approx(
+            math.pi / 2 * (2 + 0.33 * 2))
+        checks = {item["rule_id"]: item["status"] for item in project["checks"]}
+        assert checks["sheet.part_flat_pattern"] == "pass"
+        metadata = _tool(client, project["id"], "update_design_brief", 5,
+                         {"request_text": "钣金平板需要保留原始折弯资料"})
+        assert metadata.status_code == 200, metadata.text
+        project = metadata.json()["project"]
+        assert project["current_version"] == 6
+        rebound = next(item for item in project["geometry"]["part_sheet_exports"]
+                       if item["instance_id"] == instance["instance_id"])
+        assert rebound["design_version"] == rebound["flat_pattern"]["design_version"] == 6
+        dxf = client.get(f"/api/v1/projects/{project['id']}/parts/{instance['instance_id']}/export/sheet-dxf?version=6")
+        assert dxf.status_code == 200
+        dxf_path = tmp_path / "part-sheet.dxf"
+        dxf_path.write_bytes(dxf.content)
+        document = ezdxf.readfile(dxf_path)
+        assert document.header["$INSUNITS"] == 4
+        assert {layer.dxf.name for layer in document.layers} >= {"CUT", "BEND_UP", "BEND_DOWN"}
+        assert len([entity for entity in document.modelspace() if entity.dxf.layer == "BEND_UP"]) == 1
+        assert client.get(f"/api/v1/projects/{project['id']}/parts/{instance['instance_id']}/export/sheet-dxf?version=2").status_code == 409
+
+        mismatched = {**bend_data, "inside_radius_mm": 3}
+        changed = _tool(client, project["id"], "update_part_manufacturing", 6, {
+            "definition_id": sheet_part["definition_id"], "material_id": material["material_id"],
+            "sheet_metal_bend_data": mismatched,
+        })
+        assert changed.status_code == 200, changed.text
+        project = changed.json()["project"]
+        output = next(item for item in project["geometry"]["part_sheet_exports"]
+                      if item["instance_id"] == instance["instance_id"])
+        assert output["flat_pattern"]["status"] == "invalid_data"
+        assert client.get(f"/api/v1/projects/{project['id']}/parts/{instance['instance_id']}/export/sheet-dxf?version=7").status_code == 409
+
+        saved = project_backup.backup_project(client.app.state.service.store.directory, tmp_path / "sheet-backup")
+        restored = Store(project_backup.restore_project(saved, tmp_path / "sheet-restored"))
+        restored_v6 = restored.load(project["id"], 6)
+        restored_pattern = next(item for item in restored_v6.geometry["part_sheet_exports"]
+                                if item["instance_id"] == instance["instance_id"])["flat_pattern"]
+        assert (restored.artifact_dir(project["id"], 6) / restored_pattern["file_name"]).read_bytes() == dxf.content
+
+
+@pytest.mark.integration
+def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_path):
+    source = _four_process_step(tmp_path / "four-process.step")
+    bend_data = {
+        "material_grade": "JIS G 3141 SPCC-SD", "thickness_mm": 2, "inside_radius_mm": 2,
+        "k_factor": 0.33, "source_title": "Test bend table", "source_revision": "R1",
+        "source_url": "https://example.invalid/bends", "retrieved_on": "2026-10-20",
+    }
+    with TestClient(create_app(tmp_path / "data", build=build_geometry)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
+        assert {item["manufacturing"]["process"] for item in project["part_definitions"]
+                if item["manufacturing"]} == {"injection_molding"}
+        imported = client.post(f"/api/v1/projects/{project['id']}/imports/step?expected_version=1&filename=four-process.step",
+                               content=source, headers={"Content-Type": "application/step"})
+        assert imported.status_code == 200, imported.text
+        project = imported.json()["project"]
+        catalog = client.get("/api/v1/catalog/materials").json()
+        materials = {process: next(item for item in catalog if item["process"] == process)
+                     for process in ("cnc", "fdm")}
+        materials["sheet_metal"] = next(item for item in catalog if item["material_id"] == "sheet_metal-spcc")
+        parts = {item["name"]: item for item in project["part_definitions"] if item["source_has_geometry"]}
+        assert set(parts) == {"CNC Part", "FDM Part", "Sheet Part"}
+        for version, (name, process) in enumerate((
+                ("CNC Part", "cnc"), ("FDM Part", "fdm"), ("Sheet Part", "sheet_metal")), start=2):
+            part = parts[name]
+            result = _tool(client, project["id"], "update_part_manufacturing", version, {
+                "definition_id": part["definition_id"], "material_id": materials[process]["material_id"],
+            })
+            assert result.status_code == 200, result.text
+            project = result.json()["project"]
+
+        parts = {item["name"]: item for item in project["part_definitions"] if item["source_has_geometry"]}
+        cnc, fdm, sheet = (parts[name] for name in ("CNC Part", "FDM Part", "Sheet Part"))
+        assert {item["manufacturing"]["process"] for item in parts.values()} == {"cnc", "fdm", "sheet_metal"}
+        cnc_instance = next(item for item in project["instances"] if item["definition_id"] == cnc["definition_id"])
+        fdm_instance = next(item for item in project["instances"] if item["definition_id"] == fdm["definition_id"])
+        sheet_instance = next(item for item in project["instances"] if item["definition_id"] == sheet["definition_id"])
+
+        version = project["current_version"]
+        pocket = _tool(client, project["id"], "create_feature", version, {"feature": {
+            "feature_id": "four-cnc-pocket", "name": "CNC 顶面腔槽", "type": "pocket",
+            "parameters": {"x": 1, "y": 2, "length": 8, "width": 10, "depth": 3,
+                           "corner_radius": 2, "tool_diameter": 4, "tool_length": 5,
+                           "min_wall_thickness": 1},
+            "depends_on": [], "target_definition_id": cnc["definition_id"],
+        }})
+        assert pocket.status_code == 200, pocket.text
+        project = pocket.json()["project"]
+        version = project["current_version"]
+        blank = _tool(client, project["id"], "create_feature", version, {"feature": {
+            "feature_id": "four-sheet-blank", "name": "显式钣金平板", "type": "sheet_blank",
+            "parameters": {"length": 100, "width": 60, "thickness": 2},
+            "depends_on": [], "target_definition_id": sheet["definition_id"],
+        }})
+        assert blank.status_code == 200, blank.text
+        project = blank.json()["project"]
+        flange = _tool(client, project["id"], "create_feature", project["current_version"], {"feature": {
+            "feature_id": "four-sheet-flange", "name": "钣金法兰", "type": "flange",
+            "parameters": {"side": "front", "direction": "up", "position": 4, "length": 92,
+                           "height": 15, "inside_radius": 2, "corner_relief": 4},
+            "depends_on": ["four-sheet-blank"], "target_definition_id": sheet["definition_id"],
+        }})
+        assert flange.status_code == 200, flange.text
+        project = flange.json()["project"]
+        sheet_material = materials["sheet_metal"]
+        bend = _tool(client, project["id"], "update_part_manufacturing", project["current_version"], {
+            "definition_id": sheet["definition_id"], "material_id": sheet_material["material_id"],
+            "sheet_metal_bend_data": bend_data,
+        })
+        assert bend.status_code == 200, bend.text
+        project = bend.json()["project"]
+
+        processes = {row["process"] for row in client.get(
+            f"/api/v1/projects/{project['id']}/bom?version={project['current_version']}"
+        ).json()["rows"]}
+        assert processes == {"injection_molding", "cnc", "fdm", "sheet_metal"}
+        assert {item["rule_id"]: item["status"] for item in project["checks"]}["molding.draft_angle"] == "pass"
+        assert project["geometry"]["exact"]["valid"] is True
+        exports = {
+            "cnc": client.get(f"/api/v1/projects/{project['id']}/parts/{cnc_instance['instance_id']}/export/cnc-step?version={project['current_version']}"),
+            "fdm": client.get(f"/api/v1/projects/{project['id']}/parts/{fdm_instance['instance_id']}/export/fdm-stl?version={project['current_version']}"),
+            "sheet": client.get(f"/api/v1/projects/{project['id']}/parts/{sheet_instance['instance_id']}/export/sheet-dxf?version={project['current_version']}"),
+        }
+        assert {name for name, response in exports.items() if response.status_code == 200} == {"cnc", "fdm", "sheet"}
+        step_response = client.get(f"/api/v1/projects/{project['id']}/export/step?version={project['current_version']}")
+        assert step_response.status_code == 200
+        step_path = tmp_path / "four-process-readback.step"
+        step_path.write_bytes(step_response.content)
+        readback = cq.importers.importStep(str(step_path)).val()
+        assert readback.isValid() and len(readback.Solids()) == 5
+
+
+def test_declared_units_override_assumption_and_imported_parts_accept_real_cut_features(tmp_path):
+    source_path = tmp_path / "inch.step"
+    cq.exporters.export(cq.Workplane("XY").box(25.4, 25.4, 25.4).val(), str(source_path),
+                        exportType="STEP", unit="INCH")
+    source = source_path.read_bytes()
+
+    with TestClient(create_app(tmp_path / "data", build=build_geometry)) as client:
+        login(client)
+        response = _upload(client, source, "inch.step", unit="FT")
+        assert response.status_code == 200, response.text
+        project = response.json()
+        imported = project["step_imports"][0]
+        assert imported["assumed_unit"] == "FT"
+        assert imported["source_units"] == ["INCH"]
+        assert imported["unit_assumed"] is False
+        part = next(item for item in project["part_definitions"] if item["source_has_geometry"])
+        box = project["geometry"]["parts"][0]["bbox"]
+        assert box["min"] == pytest.approx([-12.7, -12.7, -12.7])
+        assert box["max"] == pytest.approx([12.7, 12.7, 12.7])
+
+        sketch = {
+            "sketch_id": "through-hole", "name": "通孔", "plane": "XY", "origin": [0, 0, -12.7],
+            "entities": [{"entity_id": "circle", "type": "circle", "center": [0, 0], "radius": 2,
+                          "construction": False}], "constraints": [],
+        }
+        created = _tool(client, project["id"], "apply_design_changes", 1, {
+            "idempotency_key": "add-imported-through-hole",
+            "changes": [
+                {"tool": "create_sketch", "arguments": {"sketch": sketch}},
+                {"tool": "create_feature", "arguments": {"feature": {
+                    "feature_id": "through-cut", "name": "贯穿切除", "type": "cut",
+                    "parameters": {"sketch_id": "through-hole", "length": 25.4, "reverse": False},
+                    "depends_on": [], "target_definition_id": part["definition_id"],
+                }}},
+            ],
+        })
+        assert created.status_code == 200, created.text
+        updated = created.json()["project"]
+        assert updated["current_version"] == 2
+        assert updated["geometry"]["exact"]["volume_mm3"] == pytest.approx(
+            project["geometry"]["exact"]["volume_mm3"] - 3.141592653589793 * 4 * 25.4, rel=1e-7
+        )
+        imported_part = next(item for item in updated["geometry"]["parts"] if item["kind"] == "purchased")
+        assert "through-cut" in imported_part["feature_ids"]
+
+
+def test_appending_step_creates_one_revision_and_bad_input_keeps_current_version(tmp_path):
+    source = _assembly_file(tmp_path / "append.step")
+    with TestClient(create_app(tmp_path / "data", build=build_geometry)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={}).json()
+        store = client.app.state.service.store
+        previous_step = (store.artifact_dir(project["id"], 1) / "model.step").read_bytes()
+
+        response = client.post(f"/api/v1/projects/{project['id']}/imports/step?expected_version=1&filename=append.step",
+                               content=source, headers={"Content-Type": "application/step"})
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        assert project["current_version"] == 2
+        assert project["step_imports"][0]["source_version"] == 2
+        assert len(project["geometry"]["parts"]) == 6
+        assert (store.artifact_dir(project["id"], 1) / "model.step").read_bytes() == previous_step
+        assert (store.artifact_dir(project["id"], 2) / project["step_imports"][0]["file_name"]).read_bytes() == source
+
+        failed = client.post(f"/api/v1/projects/{project['id']}/imports/step?expected_version=2&filename=broken.step",
+                            content=b"not a STEP file", headers={"Content-Type": "application/step"})
+        assert failed.status_code == 422
+        assert client.get(f"/api/v1/projects/{project['id']}").json()["current_version"] == 2
+        assert (store.artifact_dir(project["id"], 2) / "model.step").read_bytes() != previous_step
+
+
+def test_step_upload_and_assembly_resource_limits_are_enforced(tmp_path, monkeypatch):
+    async def too_large():
+        block = b"x" * (1024 * 1024)
+        for _ in range(MAX_STEP_IMPORT_BYTES // len(block) + 1):
+            yield block
+
+    with pytest.raises(DesignError, match="最多 50 MB"):
+        asyncio.run(_write_step_upload("large.step", too_large(), tmp_path))
+
+    assembly = cq.Assembly(name="Large assembly")
+    for index in range(129):
+        assembly.add(cq.Workplane("XY").box(1, 1, 1).val(), name=f"Part {index}",
+                     loc=cq.Location(cq.Vector(index * 2, 0, 0)))
+    with pytest.raises(GeometryFailure, match="at most 128 nodes"):
+        _step_nodes(assembly, "too-many")
+
+    monkeypatch.setattr("app.cad._STEP_MAX_FACES", 5)
+    one_box = cq.Assembly(name="One box")
+    one_box.add(cq.Workplane("XY").box(1, 1, 1).val(), name="Box")
+    with pytest.raises(GeometryFailure, match="face count exceeds"):
+        _step_nodes(one_box, "too-many-faces")
+
+    root = cq.Assembly(name="Deep leaf")
+    root.add(cq.Workplane("XY").box(1, 1, 1).val(), name="Deep part")
+    for index in range(33):
+        parent = cq.Assembly(name=f"Level {index}")
+        parent.add(root)
+        root = parent
+    with pytest.raises(GeometryFailure, match="nesting exceeds 32 levels"):
+        _step_nodes(root, "too-deep")
+

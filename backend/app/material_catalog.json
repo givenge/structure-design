@@ -1,0 +1,541 @@
+[
+  {
+    "material_id": "cnc-304",
+    "revision": "2026-10-19.1",
+    "family": "304",
+    "grade": "Outokumpu Core 304/4301 / ASTM Type 304 / UNS S30400 / EN 1.4301",
+    "condition": "quarto plate stock for machining; a separate heat-treatment condition is not specified in the cited physical-property table",
+    "process": "cnc",
+    "data_scope": "bulk",
+    "density_g_cm3": 7.9,
+    "young_modulus_mpa": 200000.0,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "Stainless steels for corrosive environments — Outokumpu Core range datasheet",
+      "publisher": "Outokumpu Oyj",
+      "revision": "1560EN:4. November, 2022.",
+      "retrieved_on": "2026-10-19",
+      "url": "https://www.outokumpu.com/-/media/files/products/core/outokumpu-core-range-datasheet.pdf?revision=025e9931-a1d5-4c8f-8ff5-f881d38916da&modified=20251117111909",
+      "sha256": "91d2f4b1340562b0d692a3921a5b0ea2518ddcb6cbdcc9ec97a3d7ad886d7ad9"
+    },
+    "test_conditions": "quarto plate stock for machining; a separate heat-treatment condition is not specified in the cited physical-property table",
+    "notes": [
+      "Use manufacturer metric table: 1 kg/dm3 = 1 g/cm3; 200 GPa = 200000 MPa. Elastic modulus is specified at 20°C.",
+      "This is Type 304; the neighboring 304L/4307 row is not substituted.",
+      "Published strength minima are not project-specific design allowables and were not imported.",
+      "CNC stock is expressly listed quarto plate; this record does not claim round-bar stock or Prodec improved-machinability variant."
+    ],
+    "price": null
+  },
+  {
+    "material_id": "cnc-45",
+    "revision": "2026-10-19.1",
+    "family": "45钢",
+    "grade": "GB/T 699-2015 45",
+    "condition": "Research-paper model input for grade 45 shaft; delivery and heat-treatment condition unspecified",
+    "process": "cnc",
+    "data_scope": "bulk",
+    "density_g_cm3": 7.8,
+    "young_modulus_mpa": 206000.0,
+    "poisson_ratio": 0.3,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "reference",
+      "title": "Materials 2020, 13(24), 5818: grade 45 model inputs",
+      "publisher": "Materials (MDPI)",
+      "revision": "2020, 13(24), 5818",
+      "retrieved_on": "2026-10-19",
+      "url": "https://mdpi-res.com/d_attachment/materials/materials-13-05818/article_deploy/materials-13-05818-v2.pdf?version=1608630913",
+      "sha256": "25702ab97cd1d9b64477cd1065bd3f4aa16406288184615f3498adafc8b41828"
+    },
+    "test_conditions": "The cited study reports model inputs for GB/T 699-2015 grade 45; it does not identify a delivery or heat-treatment condition",
+    "notes": [
+      "Density 7800 kg/m³, Young's modulus 206 GPa, and Poisson ratio 0.3 are the study's model inputs, not a manufacturer-certified material test.",
+      "No design allowable is provided; verify the supplied grade, condition, and values before structural analysis."
+    ],
+    "price": null
+  },
+  {
+    "material_id": "cnc-6061-t6",
+    "revision": "2026-10-19.1",
+    "family": "6061-T6",
+    "grade": "AA 6061",
+    "condition": "T6; wrought sheet/coil/plate",
+    "process": "cnc",
+    "data_scope": "bulk",
+    "density_g_cm3": 2.7,
+    "young_modulus_mpa": 68300.0,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "Sheet Coil & Plate Alloy 6061 — Technical Data",
+      "publisher": "Kaiser Aluminum",
+      "revision": "Rev. 05/06",
+      "retrieved_on": "2026-10-19",
+      "url": "https://online.kaiseraluminum.com/depot/PublicProductInformation/Document/1015/Kaiser_Aluminum_6061_Sheet_Coil_and_Plate.pdf",
+      "sha256": "93bf49f80542098953171c9fb72e4af72505aa8204ae39a4afb97102a69eec05"
+    },
+    "test_conditions": "T6; wrought sheet/coil/plate",
+    "notes": [
+      "Use published metric values: 1 Mg/m3 = 1 g/cm3; 68.3 GPa = 68300 MPa.",
+      "Density is nominal at 20°C. Modulus is a typical mechanical property.",
+      "Typical ultimate/yield/fatigue values are not design allowables and were not imported."
+    ],
+    "price": null
+  },
+  {
+    "material_id": "cnc-7075-t6",
+    "revision": "2026-10-19.1",
+    "family": "7075-T6",
+    "grade": "AA 7075",
+    "condition": "T6; wrought rod/bar (cold-finished or extruded)",
+    "process": "cnc",
+    "data_scope": "bulk",
+    "density_g_cm3": 2.8,
+    "young_modulus_mpa": 71000.0,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "Rod & Bar Alloy 7075 — Technical Data",
+      "publisher": "Kaiser Aluminum",
+      "revision": "KA-RBH-7075-8.10",
+      "retrieved_on": "2026-10-19",
+      "url": "https://online.kaiseraluminum.com/depot/PublicProductInformation/Document/1028/Kaiser_Aluminum_7075_Rod_and_Bar.pdf",
+      "sha256": "2ddcf0676cea2bbbe05e20c69895b4bb82a2e41f09a5ab1300474aae5162e795"
+    },
+    "test_conditions": "T6; wrought rod/bar (cold-finished or extruded)",
+    "notes": [
+      "T6 is expressly included in the rod/bar table. The separate plate table only listed T651 and was not used for the T6 modulus.",
+      "Density is nominal at 20°C. Modulus is typical; no design allowables imported."
+    ],
+    "price": null
+  },
+  {
+    "material_id": "cnc-pom",
+    "revision": "2026-10-19.1",
+    "family": "POM",
+    "grade": "TECAFORM AH natural / POM-C unfilled",
+    "condition": "white opaque; extruded stock shapes (rods, plates, tubes), subsequently machined",
+    "process": "cnc",
+    "data_scope": "bulk",
+    "density_g_cm3": 1.41,
+    "young_modulus_mpa": 2800.0,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "TECAFORM AH natural - Stock Shapes (rods, plates, tubes)",
+      "publisher": "Ensinger GmbH",
+      "revision": "Date: 2023/07/19; Version: AF",
+      "retrieved_on": "2026-10-19",
+      "url": "https://www.ensinger-online.com/modules/public/sheet/createsheet.php?SID=1344&FL=0&FILENAME=TECAFORM_AH_natural_0.PDF&ZOOM=1.2",
+      "sha256": "4eeb4c618d0743028fa58895180d1c6fb36e94d765a7aa7563a36b12e9c0a6e7"
+    },
+    "test_conditions": "white opaque; extruded stock shapes (rods, plates, tubes), subsequently machined",
+    "notes": [
+      "Manufacturer guideline values, not guaranteed or specification values.",
+      "Unless otherwise stated, tests are on extruded and machined specimens, typically rods 40–60 mm diameter according to DIN EN 15860.",
+      "Tensile modulus only; the 2600 MPa flexural modulus was not substituted.",
+      "Do not reuse this stock-shape record for injection-molded POM resin."
+    ],
+    "price": null
+  },
+  {
+    "material_id": "fdm-abs",
+    "revision": "2026-10-19.1",
+    "family": "ABS",
+    "grade": "Bambu ABS",
+    "condition": "1.75mm丝材；机械数据对应100%填充打印标准试样，喷嘴260°C、热床80°C、200mm/s；测试前80°C退火干燥12h；X-Y和Z方向分别报告",
+    "process": "fdm",
+    "data_scope": "bulk",
+    "density_g_cm3": 1.05,
+    "young_modulus_mpa": null,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "Bambu Filament Technical Data Sheet V3.0: ABS",
+      "publisher": "Bambu Lab",
+      "revision": "V3.0",
+      "retrieved_on": "2026-10-19",
+      "url": "https://store.bblcdn.com/s6/default/49606bd647224a42a7f4e699602c5ced/Bambu_ABS_Technical_Data_Sheet_V3.pdf",
+      "sha256": "371323063447db7c7c390bdcf66ef6e902a680bafa0f757b75c417c26cae3fb5"
+    },
+    "test_conditions": "1.75mm丝材；机械数据对应100%填充打印标准试样，喷嘴260°C、热床80°C、200mm/s；测试前80°C退火干燥12h；X-Y和Z方向分别报告",
+    "notes": [
+      "ISO 1183材料密度1.05 g/cm³；不是含孔隙、低填充打印件的有效密度。",
+      "原表ISO 527/GB/T 1040 Young's Modulus：X-Y 2200 ± 190 MPa；Z 1960 ± 110 MPa。方向性数据仅保留于证据，不转换为各向同性标量。",
+      "有方向数据仍不能自动判定强度合格；没有设计允许值、泊松比及完整正交各向异性常数。",
+      "厂家称这些是标准试样的典型参考/比较值，实际表现依赖打印机、条件、模型及参数。"
+    ],
+    "price": null
+  },
+  {
+    "material_id": "fdm-petg",
+    "revision": "2026-10-19.1",
+    "family": "PETG",
+    "grade": "Bambu PETG HF",
+    "condition": "1.75mm丝材；机械数据对应100%填充打印标准试样，喷嘴255°C、热床70°C、200mm/s；测试前75°C退火干燥8h；X-Y和Z方向分别报告",
+    "process": "fdm",
+    "data_scope": "bulk",
+    "density_g_cm3": 1.28,
+    "young_modulus_mpa": null,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "Bambu Filament Technical Data Sheet V1.0: PETG HF",
+      "publisher": "Bambu Lab",
+      "revision": "V1.0",
+      "retrieved_on": "2026-10-19",
+      "url": "https://store.bblcdn.com/s6/default/20423d7f839c4a66b9712508549c68b4/Bambu_PETG_HF_TDS.pdf",
+      "sha256": "84621943f7b61b3ab3477f5e93aad804d652d27ef24516b533b81940db3834d6"
+    },
+    "test_conditions": "1.75mm丝材；机械数据对应100%填充打印标准试样，喷嘴255°C、热床70°C、200mm/s；测试前75°C退火干燥8h；X-Y和Z方向分别报告",
+    "notes": [
+      "ISO 1183材料密度1.28 g/cm³；不是含孔隙、低填充打印件的有效密度。",
+      "原表ISO 527/GB/T 1040 Young's Modulus：X-Y 1810 ± 190 MPa；Z 1540 ± 130 MPa。方向性数据仅保留于证据，不转换为各向同性标量。",
+      "有方向数据仍不能自动判定强度合格；没有设计允许值、泊松比及完整正交各向异性常数。",
+      "厂家称这些是标准试样的典型参考/比较值，实际表现依赖打印机、条件、模型及参数。"
+    ],
+    "price": null
+  },
+  {
+    "material_id": "fdm-pla",
+    "revision": "2026-10-19.1",
+    "family": "PLA",
+    "grade": "Bambu PLA Basic",
+    "condition": "1.75mm丝材；机械数据对应100%填充打印标准试样，喷嘴220°C、热床35°C、200mm/s；测试前55°C退火干燥8h；X-Y和Z方向分别报告",
+    "process": "fdm",
+    "data_scope": "bulk",
+    "density_g_cm3": 1.24,
+    "young_modulus_mpa": null,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "Bambu Filament Technical Data Sheet V3.0: PLA Basic",
+      "publisher": "Bambu Lab",
+      "revision": "V3.0",
+      "retrieved_on": "2026-10-19",
+      "url": "https://store.bblcdn.com/s6/default/998fb7f07b4a42cd8b1291385043f4c0/Bambu_PLA_Basic_Technical_Data_Sheet_bf3411ce-be39-4db7-9669-1b4671d2196b.pdf",
+      "sha256": "3e29a29bc0a01fb36a156bc22f81655976678d017876dcea051f6250cb7892e2"
+    },
+    "test_conditions": "1.75mm丝材；机械数据对应100%填充打印标准试样，喷嘴220°C、热床35°C、200mm/s；测试前55°C退火干燥8h；X-Y和Z方向分别报告",
+    "notes": [
+      "ISO 1183材料密度1.24 g/cm³；不是含孔隙、低填充打印件的有效密度。",
+      "原表ISO 527/GB/T 1040 Young's Modulus：X-Y 2580 ± 220 MPa；Z 2060 ± 170 MPa。方向性数据仅保留于证据，不转换为各向同性标量。",
+      "有方向数据仍不能自动判定强度合格；没有设计允许值、泊松比及完整正交各向异性常数。",
+      "厂家称这些是标准试样的典型参考/比较值，实际表现依赖打印机、条件、模型及参数。"
+    ],
+    "price": null
+  },
+  {
+    "material_id": "injection_molding-abs",
+    "revision": "2026-10-19.1",
+    "family": "ABS",
+    "grade": "INEOS Styrolution Terluran GP-35 BK10009",
+    "condition": "High-flow general-purpose injection molding ABS; typical uncolored-product data",
+    "process": "injection_molding",
+    "data_scope": "bulk",
+    "density_g_cm3": 1.04,
+    "young_modulus_mpa": 2300.0,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "Terluran GP-35 product page and ISO Technical Data Sheet",
+      "publisher": "INEOS Styrolution",
+      "revision": "GP-35 BK10009; retrieved 2026-10-19",
+      "retrieved_on": "2026-10-19",
+      "url": "https://eshop.ineos-styrolution.com/Product/Terluran_Terluran-GP-35_SKU300600120829.html",
+      "sha256": "8ad1abbf39708159481a90e47ee54ce7521462754cf53c4e7bb8f63491845b79"
+    },
+    "test_conditions": "Uncolored injection molding grade; density per ISO 1183 and tensile modulus per ISO 527",
+    "notes": [
+      "Manufacturer lists density 1.04 g/cm³ and tensile modulus 2300 MPa as typical values.",
+      "Typical product properties are not project-specific design allowables; no allowable stress or Poisson ratio is provided."
+    ],
+    "price": null
+  },
+  {
+    "material_id": "injection_molding-pa6",
+    "revision": "2026-10-19.1",
+    "family": "PA6",
+    "grade": "BASF Ultramid B3S",
+    "condition": "干态（dry）；易流动微晶注塑级；ISO 294注塑试样：熔体250°C、模具80°C、注射速度200 mm/s",
+    "process": "injection_molding",
+    "data_scope": "bulk",
+    "density_g_cm3": 1.13,
+    "young_modulus_mpa": 3500.0,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "CAMPUS Datasheet: Ultramid B3S - PA6",
+      "publisher": "BASF SE (manufacturer-provided CAMPUS data)",
+      "revision": "Last update: 2026-05-12",
+      "retrieved_on": "2026-10-19",
+      "url": "https://www.campusplastics.com/campus/datasheet/c3b562aa957e04dd?name=Ultramid%C2%AE+B3S",
+      "sha256": "51da7aad119e29d28b5c0ee1d49d6beb218559e99a9aa0191e777e9188347128"
+    },
+    "test_conditions": "干态（dry）；易流动微晶注塑级；ISO 294注塑试样：熔体250°C、模具80°C、注射速度200 mm/s",
+    "notes": [
+      "密度原值为干态1130 kg/m³（ISO 1183），换算为1.13 g/cm³；调湿态密度未报告。",
+      "ISO 527拉伸模量dry/cond为3500/1200 MPa。本条仅采用干态3500 MPa；调湿态1200 MPa不能与干态密度混为同一状态。资料未在该表中给出调湿时间、温度和相对湿度。",
+      "厂家数值不构成约定的产品合同质量，不能将屈服强度直接作为设计允许应力；未查得泊松比。"
+    ],
+    "price": null
+  },
+  {
+    "material_id": "injection_molding-pc",
+    "revision": "2026-10-19.1",
+    "family": "PC",
+    "grade": "Covestro Makrolon 2805",
+    "condition": "通用、中黏度、易脱模PC；室温标准注塑试样；熔体300°C、模具80°C、注射速度200mm/s（ISO 294）",
+    "process": "injection_molding",
+    "data_scope": "bulk",
+    "density_g_cm3": 1.2,
+    "young_modulus_mpa": 2400.0,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "CAMPUS Datasheet: Makrolon 2805",
+      "publisher": "Covestro Deutschland AG (manufacturer-provided CAMPUS data)",
+      "revision": "Last update: 2023-12-22",
+      "retrieved_on": "2026-10-19",
+      "url": "https://www.campusplastics.com/campus/datasheet/f2d89a72ca18d92d?name=Makrolon%C2%AE+2805",
+      "sha256": "d15076cedb07af28776f05fcd416562173020b85cd124be75bce54af057ec137"
+    },
+    "test_conditions": "通用、中黏度、易脱模PC；室温标准注塑试样；熔体300°C、模具80°C、注射速度200mm/s（ISO 294）",
+    "notes": [
+      "密度原值1200 kg/m³，换算为1.20 g/cm³。",
+      "模量为ISO 527拉伸模量；不能用ISO 899-1蠕变模量代替。资料值为典型值，不是设计允许值；未查到泊松比。"
+    ],
+    "price": null
+  },
+  {
+    "material_id": "injection_molding-pc-abs",
+    "revision": "2026-10-19.1",
+    "family": "PC/ABS",
+    "grade": "Covestro Bayblend FR3011",
+    "condition": "阻燃、易流动PC/ABS；室温标准注塑试样；熔体240°C、模具80°C、注射速度240mm/s（ISO 294）",
+    "process": "injection_molding",
+    "data_scope": "bulk",
+    "density_g_cm3": 1.19,
+    "young_modulus_mpa": 2600.0,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "CAMPUS Datasheet: Bayblend FR3011",
+      "publisher": "Covestro Deutschland AG (manufacturer-provided CAMPUS data)",
+      "revision": "Last update: 2023-12-22",
+      "retrieved_on": "2026-10-19",
+      "url": "https://www.campusplastics.com/campus/datasheet/2c87e9dfbbd7b43c?name=Bayblend%C2%AE+FR3011",
+      "sha256": "a606f10a3d0e250faf0680f74da0a533462ab951c896ed8cc0592f3d66378b77"
+    },
+    "test_conditions": "阻燃、易流动PC/ABS；室温标准注塑试样；熔体240°C、模具80°C、注射速度240mm/s（ISO 294）",
+    "notes": [
+      "密度原值1190 kg/m³，换算为1.19 g/cm³。",
+      "模量为ISO 527拉伸模量。资料值为典型值，不是设计允许值；未查到泊松比。"
+    ],
+    "price": null
+  },
+  {
+    "material_id": "injection_molding-pom",
+    "revision": "2026-10-19.1",
+    "family": "POM",
+    "grade": "Delrin 500P NC010",
+    "condition": "通用中粘度均聚甲醛注塑树脂；CAMPUS表以单列Value报告，未区分干态/调湿态，也未列明该密度和模量的试样含水状态",
+    "process": "injection_molding",
+    "data_scope": "bulk",
+    "density_g_cm3": 1.42,
+    "young_modulus_mpa": 3100.0,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "CAMPUS Datasheet: Delrin 500P NC010 - POM",
+      "publisher": "Delrin (manufacturer-provided CAMPUS data)",
+      "revision": "Last update: 2025-05-08",
+      "retrieved_on": "2026-10-19",
+      "url": "https://www.campusplastics.com/campus/datasheet/d56d6e6bc09b00cf?name=Delrin%C2%AE+500P+NC010",
+      "sha256": "752fee1622c0ff37da158e85f2bc75614e5e395db731f17b97067fc320b0a3ad"
+    },
+    "test_conditions": "通用中粘度均聚甲醛注塑树脂；CAMPUS表以单列Value报告，未区分干态/调湿态，也未列明该密度和模量的试样含水状态",
+    "notes": [
+      "密度原值1420 kg/m³（ISO 1183），换算为1.42 g/cm³；模量为ISO 527拉伸模量。",
+      "厂家明确写明500P是injection molding用acetal homopolymer，本条不是CNC板棒料数据。",
+      "资料推荐预干燥，但称干燥环境存储的新开包装可不预干燥；这是加工建议，不能据此推定数据表试样的干态/调湿态。",
+      "厂家声明数据不能用于建立规格限值或单独作为设计依据；未查得泊松比和设计允许应力，均保留缺失。"
+    ],
+    "price": null
+  },
+  {
+    "material_id": "injection_molding-pp",
+    "revision": "2026-10-19.1",
+    "family": "PP",
+    "grade": "Borealis HG385MO polypropylene homopolymer",
+    "condition": "Injection molding homopolymer; typical properties reported on manufacturer data sheet",
+    "process": "injection_molding",
+    "data_scope": "bulk",
+    "density_g_cm3": 0.905,
+    "young_modulus_mpa": 1750.0,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "Product Data Sheet: Polypropylene HG385MO",
+      "publisher": "Borealis AG",
+      "revision": "26.03.2025 Ed.11",
+      "retrieved_on": "2026-10-19",
+      "url": "https://www.borealisgroup.com/storage/Datasheets/HG385MO-PDS-REG_WORLD-EN-V11-PDS-WORLD-25650-PDS_HG385MO_11_26032025.pdf",
+      "sha256": "6f1ffc64e9aa37625deaa52685c2cc77074fa61d0d62d2ba9fc5459e149ed449"
+    },
+    "test_conditions": "Density per ISO 1183-1; tensile modulus per ISO 527-2 at 1 mm/min",
+    "notes": [
+      "Density 905 kg/m³ is converted to 0.905 g/cm³; tensile modulus 1750 MPa is a typical value.",
+      "Borealis states the data should not be used for specification work; no allowable stress or Poisson ratio is provided."
+    ],
+    "price": null
+  },
+  {
+    "material_id": "sheet_metal-304",
+    "revision": "2026-10-19.1",
+    "family": "304",
+    "grade": "Outokumpu Core 304/4301 / ASTM Type 304 / UNS S30400 / EN 1.4301",
+    "condition": "cold-rolled sheet/coil; annealed, pickled, skin-passed 2B surface",
+    "process": "sheet_metal",
+    "data_scope": "bulk",
+    "density_g_cm3": 7.9,
+    "young_modulus_mpa": 200000.0,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "Stainless steels for corrosive environments — Outokumpu Core range datasheet",
+      "publisher": "Outokumpu Oyj",
+      "revision": "1560EN:4. November, 2022.",
+      "retrieved_on": "2026-10-19",
+      "url": "https://www.outokumpu.com/-/media/files/products/core/outokumpu-core-range-datasheet.pdf?revision=025e9931-a1d5-4c8f-8ff5-f881d38916da&modified=20251117111909",
+      "sha256": "91d2f4b1340562b0d692a3921a5b0ea2518ddcb6cbdcc9ec97a3d7ad886d7ad9"
+    },
+    "test_conditions": "cold-rolled sheet/coil; annealed, pickled, skin-passed 2B surface",
+    "notes": [
+      "Use manufacturer metric table: 1 kg/dm3 = 1 g/cm3; 200 GPa = 200000 MPa. Elastic modulus is specified at 20°C.",
+      "This is Type 304; the neighboring 304L/4307 row is not substituted.",
+      "Published strength minima are not project-specific design allowables and were not imported.",
+      "2B is the cited range finish definition; the record uses cold-rolled sheet/coil rather than tube or bar data."
+    ],
+    "price": null
+  },
+  {
+    "material_id": "sheet_metal-5052-h32",
+    "revision": "2026-10-19.1",
+    "family": "5052-H32",
+    "grade": "AA 5052-H32 aluminum sheet",
+    "condition": "H32 sheet alloy; typical physical properties attributed to the Aluminum Association",
+    "process": "sheet_metal",
+    "data_scope": "bulk",
+    "density_g_cm3": 2.68,
+    "young_modulus_mpa": 70300.0,
+    "poisson_ratio": 0.33,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "reference",
+      "title": "Aluminum 5052-H32 material data sheet",
+      "publisher": "Protolabs (data points attributed to the Aluminum Association)",
+      "revision": "Retrieved 2026-10-19",
+      "retrieved_on": "2026-10-19",
+      "url": "https://www.protolabs.com/media/iw0mfa0k/datasheet-sm-aluminum5052-h32.pdf",
+      "sha256": "5b46ac88bb8416175b33b2751c93a13db9c070b613730e0f5df9056811cefb3c"
+    },
+    "test_conditions": "AA typical physical-property data for 5052-H32; density 2.68 g/cm³ and modulus of elasticity 70.3 GPa",
+    "notes": [
+      "The source marks its Aluminum Association data points as typical and not for design; no allowable stress is imported.",
+      "H32 sheet mechanical properties vary with product thickness and specification; Poisson ratio is typical, not a design approval."
+    ],
+    "price": null
+  },
+  {
+    "material_id": "sheet_metal-sgcc",
+    "revision": "2026-10-19.1",
+    "family": "SGCC",
+    "grade": "JIS G 3302 SGCC",
+    "condition": "Hot-dip zinc-coated cold-rolled commercial steel; coating weight and base-sheet thickness unspecified",
+    "process": "sheet_metal",
+    "data_scope": "bulk",
+    "density_g_cm3": null,
+    "young_modulus_mpa": null,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "Hot Dip Galvanized Steel Sheet (catalog B1E-004)",
+      "publisher": "JFE Steel Corporation",
+      "revision": "Catalog B1E-004",
+      "retrieved_on": "2026-10-19",
+      "url": "https://www.jfe-steel.co.jp/en/products/sheets/catalog/b1e-004.pdf",
+      "sha256": "b9f8e010e68b655c32710ba40b658dd435aa249eb29b8927cbf7d97577dc89ef"
+    },
+    "test_conditions": "JFE catalog lists SGCC within JIS G 3302 coated-sheet products; coating designation is selected separately",
+    "notes": [
+      "The manufacturer document identifies SGCC and coating-weight notation but does not provide one density or elastic-property set for an unspecified coating condition.",
+      "Mass stays unknown until the actual coating and stock condition are specified; no strength allowable is inferred from the sheet grade."
+    ],
+    "price": null
+  },
+  {
+    "material_id": "sheet_metal-spcc",
+    "revision": "2026-10-19.1",
+    "family": "SPCC",
+    "grade": "JIS G 3141 SPCC-SD",
+    "condition": "standard temper S, dull finish D; cold-rolled sheet/coil",
+    "process": "sheet_metal",
+    "data_scope": "bulk",
+    "density_g_cm3": 7.85,
+    "young_modulus_mpa": null,
+    "poisson_ratio": null,
+    "allowable_stress_mpa": null,
+    "allowable_source": null,
+    "source": {
+      "kind": "manufacturer",
+      "title": "Cold-Rolled Steel Sheets and Coils",
+      "publisher": "NIPPON STEEL CORPORATION",
+      "revision": "U003en_02_202004f / U003en_02_202004p; © 2019, 2020",
+      "retrieved_on": "2026-10-19",
+      "url": "https://www.nipponsteel.com/product/catalog_download/pdf/U003en.pdf",
+      "sha256": "6c62be5781f740bb912b4aca762bbe676774c3f7c71149779482a62b945b9fa1"
+    },
+    "test_conditions": "standard temper S, dull finish D; cold-rolled sheet/coil",
+    "notes": [
+      "7.85 g/cm3 is a calculated nominal mass density from the manufacturer mass table: 7.850 kg/m2 / 0.001 m = 7850 kg/m3. It is not a measured density for an individual melt.",
+      "The table is scoped to the cold-rolled product catalog that expressly includes SPCC-SD; no elastic data are assumed.",
+      "SPCC tensile requirements are not generally guaranteed by the brochure; no strength allowable was imported."
+    ],
+    "price": null
+  }
+]

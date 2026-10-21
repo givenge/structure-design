@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "id": "cad-regression-enclosure",
+  "name": "CAD regression enclosure",
+  "units": "mm",
+  "current_version": 1,
+  "features": [
+    {"feature_id": "shell", "name": "下壳", "type": "shell", "parameters": {"length": 150, "width": 100, "height": 40, "wall_thickness": 2, "floor_thickness": 2, "corner_radius": 4, "draft_angle": 0}, "depends_on": []},
+    {"feature_id": "lid", "name": "平盖", "type": "lid", "parameters": {"thickness": 2, "gap": 0.2, "hole_clearance": 0.4, "seal_groove_width": 0, "seal_groove_depth": 0, "seal_groove_inset": 10}, "depends_on": ["shell"]},
+    {"feature_id": "pcb", "name": "PCB 包络", "type": "component", "parameters": {"x": 18, "y": 18, "z": 7, "length": 82, "width": 50, "height": 10}, "depends_on": ["shell"]},
+    {"feature_id": "battery", "name": "电池包络", "type": "component", "parameters": {"x": 105, "y": 24, "z": 7, "length": 27, "width": 48, "height": 20}, "depends_on": ["shell"]},
+    {"feature_id": "boss-1", "name": "柱 1", "type": "boss", "parameters": {"x": 10, "y": 10, "height": 9, "outer_diameter": 7, "hole_diameter": 3, "screw_shank_diameter": 2.5, "screw_head_diameter": 5, "screw_length": 10, "min_engagement_length": 6}, "depends_on": ["shell"]},
+    {"feature_id": "boss-2", "name": "柱 2", "type": "boss", "parameters": {"x": 140, "y": 10, "height": 9, "outer_diameter": 7, "hole_diameter": 3, "screw_shank_diameter": 2.5, "screw_head_diameter": 5, "screw_length": 10, "min_engagement_length": 6}, "depends_on": ["shell"]},
+    {"feature_id": "boss-3", "name": "柱 3", "type": "boss", "parameters": {"x": 10, "y": 90, "height": 9, "outer_diameter": 7, "hole_diameter": 3, "screw_shank_diameter": 2.5, "screw_head_diameter": 5, "screw_length": 10, "min_engagement_length": 6}, "depends_on": ["shell"]},
+    {"feature_id": "boss-4", "name": "柱 4", "type": "boss", "parameters": {"x": 140, "y": 90, "height": 9, "outer_diameter": 7, "hole_diameter": 3, "screw_shank_diameter": 2.5, "screw_head_diameter": 5, "screw_length": 10, "min_engagement_length": 6}, "depends_on": ["shell"]},
+    {"feature_id": "rib-1", "name": "筋 1", "type": "rib", "parameters": {"x": 20, "y": 80, "length": 80, "thickness": 1.2, "height": 6, "axis": "x"}, "depends_on": ["shell"]},
+    {"feature_id": "opening-1", "name": "连接器开孔", "type": "opening", "parameters": {"x": 45, "z": 12, "width": 20, "height": 10, "side": "front"}, "depends_on": ["shell"]}
+  ]
+}

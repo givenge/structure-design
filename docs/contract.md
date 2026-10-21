@@ -1,0 +1,287 @@
+# 当前开发契约：单一模型
+
+> 项目处开发初期，只维护一套当前 Project 模型和一套当前 API 契约，直接随开发修改；不为旧 API/设计 JSON 增加读取转换、双写或其他兼容逻辑。当前唯一产品契约为 `schema_version: "1.0"` 与 `/api/v1`；`current_version` 表示项目设计修订，不表示产品版本。早期 `/api/v2` 原型及 Project 转换器已移除。历史验证记录仅说明当时的实现事实，不是运行接口或兼容目标。任务顺序见 [开发计划](development-plan.md)。
+
+`schema_version` 标识当前 Project 结构；项目仍在开发期，字段与行为可以直接演进，不承诺旧 JSON 可继续读取。SQLite 结构号只用于本机运行数据升级，升级前先备份并验证，不能据此推导旧产品格式兼容。
+
+当前文件索引会随 Project 修订保存，读取和下载校验文件大小与 SHA256；备份清单校验复制时的字节。真实 STEP 数量/体积回读另有验收证据。
+
+## 材料、制造与BOM（P1.2）
+
+- `MaterialSnapshot` 包含材料/牌号/状态、工艺、适用数据范围、密度（g/cm³）、弹性模量（MPa）、泊松比、强度允许值、测试条件、说明、价格和来源。目录只读返回；项目存入的是所选记录的副本快照，后续目录变化不能改写历史版本。
+- `MaterialSource` 的公开厂家/参考数据要求 URL、获取日期和 SHA256；用户录入可没有公开来源。`MaterialPrice` 需要三字母币种、有效日期和独立来源。
+- `ManufacturingSettings` 将工艺与同工艺材料快照绑定，保存在 `PartDefinition.manufacturing`；新参数化零件可从项目默认工艺/材料匹配目录快照。选择材料时，工艺由目录记录确定，历史修订不会随目录变化。
+- 钣金零件可在 `ManufacturingSettings.sheet_metal_bend_data` 冻结用户提供的材料牌号、板厚、内弯半径、K 因子、资料标题/修订/URL/获取日期。它必须与零件材料牌号匹配；生成展开图前还须与显式平板厚度、法兰半径匹配。系统不从 STEP B-rep 推断这些数据。
+- 当前目录含 18 条带来源材料记录。工艺目录逐项描述已实现范围：注塑外壳模板、CNC 三轴顶面铣钻、钣金 90° 折弯与 DXF、FDM 单件定向 STL 及阈值检查；描述不代表超出列明范围的工艺验证。
+- `GET /projects/{id}/bom?version=N` 必须指定版本。制造件单位质量为同版 `geometry.parts[].volume_mm3 × density_g_cm3 / 1000`，总质量按实例数相乘。参考包络和无实例定义不计入；采购件没有实测质量时，或材料/密度/同版 CAD 体积缺失时返回 `null`，只累计已知质量并将 `mass_complete` 置为 false。每行原料成本保留其币种，不换汇，也不是制造报价。
+- FDM 质量按完整 CAD 体积和基材密度估算，明确警告未扣除填充/工艺孔隙。缺少来源的数据保留为空；典型拉伸/屈服值不当作设计允许值，未提供允许值时不计算安全系数。
+
+当前实现只有 `/api/v1` 产品路由，提供项目、任务、材料目录与文件接口。不存在第二套 Project 路由或旧格式转换入口。所有项目接口都必须检查会话与项目成员权限。
+
+数据库结构版本为5，包含账号、会话、项目成员、持久任务、任务事件、步骤和统一分析记录表；`analysis_type` 当前取 `dynamics` 或 `static`。数据库结构变更是本机运行数据管理，不等于产品接口或设计数据格式版本。涉及数据库修改时，先通过项目备份工具创建并验证备份；设计快照提交仍要求 `current_version == expected_version + 1`。
+
+## 后续契约规则
+
+- 契约只有一套当前模型和接口；直接修改当前模型、调用者与测试，不设计旧版读取、转换或双写。
+- P1.3 的 `apply_design_changes`、版本 CAS 与幂等摘要是当前写入事务边界；候选应用应复用它。P1.6 已将 Agent 工作流保存为持久任务；设计快照、操作审计、写步骤完成和事件在同一事务提交。
+- P1.4 参数锁与人工接管：锁记录绑定当前 Project 快照；AI 不能改变用户锁定的参数。人工编辑或调整锁会暂停 AI。只有显式恢复请求才能解除暂停，恢复时先提交一个只更新协作状态的版本，再从该最新版本处理新指令。
+- Agent 长任务通过ID返回状态与递增事件，并支持暂停、取消、继续；分析/文件绑定来源设计、材料、装配和工况，不接受过期结果冒充当前结果。
+- SQLite数据库结构版本使用独立迁移标记，不能把数据库升级当成Project或CAD协议已经升级。
+
+## 当前主写入 JSON 与单位
+
+所有 JSON 使用 snake_case，`schema_version: "1.0"`。内部尺寸 mm，质量 g，体积 mm³。
+
+## Project
+
+```json
+{
+  "schema_version": "1.0", "id": "uuid", "name": "新建设计项目",
+  "template_id": "blank",
+  "design_brief": {
+    "request_text": "",
+    "extracted_requirements": [],
+    "clarification_questions": ["主要外形尺寸和关键接口尺寸是什么？", "优先采用什么制造工艺？", "材料牌号或必须满足的材料性能是什么？", "零件的主要用途、连接方式和载荷是什么？"],
+    "assumptions": []
+  },
+  "units": "mm", "created_at": "ISO8601", "current_version": 1,
+  "status": "needs_review", "locked_parameters": [], "ai_paused": false,
+  "spec": {
+    "product_category": "mechanical_assembly", "process": "unspecified",
+    "material": {"name": "待确认", "density_g_cm3": null, "price_per_kg": null},
+    "fdm_print": {"orientation": "z_up", "build_volume_mm": null,
+      "minimum_wall_thickness_mm": null, "minimum_feature_size_mm": null,
+      "max_overhang_from_vertical_degrees": null},
+    "max_dimensions": {"length": 160, "width": 110, "height": 45},
+    "wall_range": {"min": 1.2, "max": 3.5}, "min_clearance": 1,
+    "objectives": {"mass": 0.6, "cost": 0.15, "space": 0.15, "complexity": 0.1},
+    "unknowns": ["主要外形尺寸和关键接口尺寸是什么？", "优先采用什么制造工艺？", "材料牌号或必须满足的材料性能是什么？", "零件的主要用途、连接方式和载荷是什么？"], "confirmed_assumptions": []
+  },
+  "features": [], "sketches": [], "part_definitions": [], "instances": [], "step_imports": [],
+  "assembly": [], "geometry": null, "checks": [], "history": []
+}
+```
+
+`template_id` 当前只允许 `blank`、`enclosure` 或 `step_import`。`spec.process` 当前允许 `injection_molding`、`cnc`、`sheet_metal`、`fdm` 或 `unspecified`。`design_brief` 保存原始需求、只依据明确文本提取的条件、未回答问题和模板假设。`POST /projects` 接受 `{name?, template_id?: "blank"|"enclosure", request_text?: string}`；空白项目的 `geometry` 为 `null`、`checks` 为空，在添加首个实体特征并通过真实 CAD 前不导出几何。空白项目的材料 `density_g_cm3` 与 `price_per_kg` 为 `null`，缺少来源的数据不计算质量或成本。
+
+`spec.process` 仍驱动参数化根特征；每个制造件可通过 `PartDefinition.manufacturing` 保存自己的工艺和材料快照。P4.7 接入零件级 FDM 定向 STL、分配 CNC 零件的顶面腔槽/沉孔切削与独立 CNC STEP，以及分配钣金零件的显式平板、法兰/孔槽和独立 DXF。CNC 坐标以源实体包围盒最小 X/Y 和最高 Z 为基准；刀长、内角半径和刀径适配按零件报告，源边余量/孔边距与装夹、刀路仍未检查。切削实体同时进入当前装配 STEP 和同版零件 STEP。对于 STEP 钣金件，显式 `sheet_blank` 用指定的长、宽、厚创建生成实体并替换该零件的导入 B-rep；原始 STEP 作为修订来源保留。缺少匹配折弯来源时不生成 DXF，工艺规则为 `not_checked`；不推测厚度、内弯半径或 K 因子。
+
+`get_design_brief {}` 返回需求记录、未解决的工程未知项及用户已确认假设。`update_design_brief {request_text?, answers?, confirmed_assumptions?}` 用当前未回答问题的完整文本作为 `answers` 键；回答会写入同一项目的新修订，不重算几何。`confirmed_assumptions` 只能由用户显式提交，AI 工具不能确认模板假设。空白项目可创建壳体，或先选择 CNC、钣金或 FDM，再创建对应制造结构并走同一 CAD 重算和版本校验。
+
+`spec.fdm_print` 记录打印轴向（`z_up/x_up/y_up`）、可选设备构建体积及用户给定的最小壁厚、最小细节和最大悬垂角阈值。整装 STL 及零件级 FDM STL 按所选轴向旋转并落在 Z=0；STEP 和项目几何仍保持设计坐标。`fdm_print` 保存整装同版打印包围盒；`part_fdm_exports` 为选定的 FDM 零件实例保存独立 STL 文件名、大小、SHA256、姿态、包围盒和悬垂统计，并有受保护的按实例下载接口。超限会报告需支撑，系统不生成支撑或 G-code。缺少设备/阈值时相应检查为 `not_checked`。壁厚/细节仅检查已知参数化特征，任意 B-rep 薄区和过悬判断均不属于完整切片器验证；层高、材料各向异性、翘曲与打印质量仍未检查。
+
+Feature: `feature_id`, `name`, `type`, `parameters`, `depends_on: string[]`, `target_definition_id?`（针对导入零件的局部草图、分配 CNC 的顶面腔槽/沉孔，或分配钣金的平板/法兰/孔槽）、`status`, `diagnostics: string[]`, `created_at`, `modified_at`。
+
+坐标：外壳左前下角为 (0,0,0)，X=长、Y=宽、Z=高。
+
+支持的特征参数（未列出的键拒绝）：
+
+- shell: length=150, width=100, height=40（下壳高度）, wall_thickness=2, floor_thickness=2, corner_radius=4, draft_angle=1°（正Z，范围0–10°）。拔模角直接驱动侧壁精确几何；角度是否适合材料/纹理仍需工程确认。
+- lid: thickness=2, gap=0.2, hole_clearance=0.4 mm（盖孔直径相对螺钉杆径的增量）, seal_groove_width=0, seal_groove_depth=0, seal_groove_inset=10；依赖 shell，外轮廓匹配下壳顶部并位于 shell.height+gap。按 boss 位置自动生成有正Z拔模的螺钉通孔；密封槽宽/深同时为0表示关闭，否则须形成不穿透盖板且不碰螺孔/定位销的闭合槽。
+- component: x,y,z,length,width,height；矩形器件包络，依赖 shell。
+- boss: x,y,height,outer_diameter,hole_diameter,screw_shank_diameter,screw_head_diameter,screw_length,min_engagement_length；圆环柱/盲孔按 shell.draft_angle 拔模，从壳底板顶面生长，依赖 shell。
+- rib: x,y,length,thickness,height,axis（x 或 y）；从底板顶面生长并按 shell.draft_angle 拔模，依赖 shell。
+- opening: x,z,width,height,side（front 或 back）；贯穿相应 Y 侧壁，依赖 shell。
+- locator: side（front/back/left/right）, position, pin_diameter, pin_length, clearance；定位销位于壳体顶部直壁段，盖板下生成配合销、壳壁开配合孔；依赖 shell 和 lid。配合间隙是用户指定几何值，不代表配合等级或保持力。
+- snap_fit: side（front/back）, position, beam_width, beam_thickness, beam_length, hook_depth, hook_height, hook_overhang, clearance；在盖板下生成悬臂梁与挂钩，并在壳体侧壁开配合窗口；依赖 shell 和 lid。只接受能留在直壁段内且梁、挂钩、窗口均有效的几何。
+- stock: length,width,height；单件 CNC 项目的独立矩形毛坯根特征，要求 `spec.process="cnc"`。
+- pocket: x,y,length,width,depth,corner_radius,tool_diameter,tool_length,min_wall_thickness；在毛坯顶面沿 +Z 切削一个盲腔槽，内角使用圆角矩形；依赖 stock。
+- counterbore: x,y,hole_diameter,depth,tool_length,counterbore_diameter,counterbore_depth,min_edge_distance；从毛坯顶面沿 +Z 钻盲孔或通孔，可选沉孔（直径和深度同时为0表示关闭）；依赖 stock。`depth` 等于毛坯高度表示通孔。
+- sheet_blank: length,width,thickness；恒厚矩形平板。项目根平板要求 `spec.process="sheet_metal"`；STEP 钣金零件上的目标平板要求该零件有钣金制造快照，且在生成实体时替换该来源零件 B-rep。
+- flange: side（front/back/left/right）, direction（up/down）, position,length,height,inside_radius,corner_relief；在直边生成 90°恒厚圆柱弯曲法兰，折弯两端的避让须大于外弯曲半径；依赖 sheet_blank。多边法兰可形成 L/U/Z 或带角部避让的托盘。
+- sheet_cutout: shape（hole/slot）, x,y,length,width,corner_radius,min_edge_distance；在平板上切穿圆孔或圆角槽，边界须保留指定板边距；依赖 sheet_blank。
+
+注塑模板的螺钉、定位销和卡扣参数是示例几何值，不映射特定标准或供应商零件。系统校验杆径是否小于柱孔、头部是否覆盖盖孔、孔在盖板上的边界/互相间距，以及螺钉进入柱孔的长度是否达到配置下限且不超过柱高；定位销孔须完全位于壳体直壁、与其他销孔分离，并与盖板销保持间隙。卡扣检查梁、挂钩与壳壁窗口已生成且装配无实体干涉。这些几何检查不等于夹紧力、螺纹强度、抗拔、配合等级或卡扣保持力校核。密封槽只检查几何闭合和不穿透/不碰螺孔或定位销，不验证垫圈压缩和密封性能。侧壁开孔和横向卡扣会报告侧向机构/倒扣风险；壁筋规则只比较筋厚是否超过壳壁厚，不预测缩水、翘曲或强度。模板假设会明确标记为未由用户确认。未列出的三维特征明确返回 unsupported_feature。每个三维特征有独立的严格参数模型；禁止负尺寸、NaN/Infinity、额外键和无效依赖。
+
+当前 CNC 根特征仅支持空白项目中的单个矩形毛坯及其 `pocket`/`counterbore`，统一从 +Z 顶面进入。检查刀具刃长、腔槽内角与刀径、孔边距、周边材料和底厚；腔槽/孔可逐项加工以组成阶梯。尚未支持侧向装夹/加工、曲面毛坯、刀路碰撞、切削参数、表面粗糙度、毛刺和材料切削数据。检查失败或未检查项随当前设计修订返回，几何有效不代表可生产。
+
+当前钣金实体支持空白项目和 STEP 装配零件的矩形平板、90°圆柱弯曲法兰和板面孔/槽。法兰可沿四条边向上/向下成形，角部避让不足时拒绝几何；检查角部避让、板边距及同版 B-rep。空白项目的折弯数据来源保存在项目规格；STEP 钣金零件的来源保存在该零件的 `ManufacturingSettings.sheet_metal_bend_data`。两者都要求用户填写牌号、板厚、内弯半径、K 因子及资料名称/版本/URL/获取日期，并与模型参数匹配后才能计算 BA=π/2×(Ri+K×t) 和生成 DXF。STEP 钣金件必须先显式创建 `sheet_blank`，用该参数化平板替换导入 B-rep 来生成当前实体；原始 STEP 文件仍随修订保留。同板边法兰展开区间重叠时检查失败且不生成文件。DXF 文件 SHA256 绑定当前设计修订，单位为毫米，使用 CUT、BEND_UP、BEND_DOWN 图层；无折弯来源时检查为 `not_checked` 且不生成文件，参数不匹配或法兰重叠时检查失败。来源真实性未独立验证，孔槽与折弯区相交/距离、回弹、裂纹、最小成形半径、压料/模具和材料成形状态仍未验证。
+
+## Sketch 草图（P2.1）
+
+草图存于当前 `Project.sketches`，与设计修订一起保存。`sketch_id` 唯一；`plane` 只允许 XY/XZ/YZ 标准基准平面，`origin` 是全局 mm 原点偏移。每草图最多64个实体和128项约束；每项目最多512个实体、1024项约束。支持 `line(start,end)`、三点 `arc(start,through,end)`、`circle(center,radius)`，所有二维坐标均为平面局部 mm 值。
+
+约束支持 `fixed`、`fixed_point`、`coincident`、`angle`、`length`、`distance`、`radius`、`orientation`、`arc_angle`。约束引用必须指向当前草图实体；角度输入为度，`fixed_point` 与 distance positions 为0到1的曲线参数，distance 默认取第一实体终点至第二实体起点。完整圆目前仅支持固定、周长（`length`）和半径约束，端点/圆周点约束待显式基准点模型。
+
+`list_sketches {}` 读取草图；`create_sketch {sketch}` / `update_sketch {sketch}` 通过相同项目工具接口、`expected_version` 和 CAD worker 验证。约束冲突返回 `geometry_failure` 并保留当前版本。欠约束草图仍可保存；同版 `geometry.sketch_reports` 给出状态、剩余自由度、轮廓数及闭合轮廓数。开放轮廓会给诊断，不能作为封闭实体轮廓使用。
+
+P2.2 的 `create_feature` 当前支持：
+
+- `extrude` / `cut` / `hole`: `{sketch_id, length, reverse}`。仅接受一个闭合非construction轮廓；extrude 与已有实体融合，cut 必须确实移除材料，hole 额外要求截面是一个完整圆。
+- `revolve`: `{sketch_id, angle_degrees, axis, axis_position}`。轴在草图局部平面中选 x/y 方向及位置，角度 0–360°。
+- `sweep`: `{profile_sketch_id, path_sketch_id}`。一个封闭截面沿一个路径 wire 扫掠。
+- `loft`: `{section_sketch_ids, ruled}`。2–8个不同草图截面按列表顺序放样。
+- `hollow`: `{target_feature_id, thickness}`。当前只支持 XY 面正向拉伸体并打开其顶面；若壁厚无法形成有效薄壁实体则拒绝。
+- `fillet` / `chamfer`: `{target_feature_id, size, edge_set: "all"}`。当前只允许目标为下壳并对该时点下壳实体的全部边处理；边界条件不适合时真实 OCCT 失败，不猜选边。
+- `pattern`: `{target_feature_id, count, spacing, axis}`，其中 count 包含原件；`axis` 为 x/y/z。`mirror`: `{target_feature_id, plane, offset}`，plane 为全局 XY/XZ/YZ。
+
+拉伸/切除/旋转/圆孔/扫掠/放样使用 sketch datum plane/origin 定位。阵列和镜像必须显式依赖来源特征，且复制后必须增加真实材料；所有实体操作与 shell body 融合，分离实体不能伪装成同一零件。开放/多轮廓、坏 B-rep、无材料相交或 STEP 回读失败都会拒绝整个版本提交。P2.5 的 STEP 特征对话框可创建局部矩形/圆草图；独立草图实体/约束编辑及可选择面/边仍未实现。
+
+## PartDefinition 与 PartInstance 装配（P2.3）
+
+- 当前 `Project` 直接保存零件定义、实例、基准与位姿，不使用第二套写入模型。参数化零件引用 `source_part_id/source_feature_ids`；STEP 零件引用 `import_id/source_node_id`，并以 `source_has_geometry` 区分采购实体与装配参考节点。
+- `PartDefinition.manufacturing` 可为空；非空时只允许有几何的制造件，并保存同工艺材料快照。新增参数化件从项目默认工艺和材料匹配当前目录后冻结快照；用户通过 `update_part_manufacturing` 选择或清除零件快照。导入实体尚无所选工艺的原生特征时，工艺专属规则必须为 `not_checked`。
+- `Pose.translation_mm` 是相对来源几何原始位置的局部偏移，旋转围绕来源 B-rep 包围盒最小点；单位四元数为 `[x,y,z,w]`，平移单轴不超过 1,000,000 mm。恒等位姿保持原特征位置。Part mesh 与 bbox 已含该位姿并位于项目坐标系，视口不能再把 `assembly.transform` 叠加到网格，也不在渲染帧里重建 CAD。
+- `PartInstance` 以唯一 `instance_id` 指向一个 `PartDefinition`，最多128个实例。通过 `list_assembly` 读取定义和实例；`create_part_instance`、`update_part_instance_pose`、`delete_part_instance` 都走项目工具、`expected_version`、真实 CAD 重建和版本 CAS。删除需 `confirm: true`，AI 不能自行确认；不能删除项目唯一壳体实例。
+- `update_part_manufacturing` 修改版本化零件快照并重算当前 CAD。已选 FDM 的零件实例生成独立定向 STL；已选 CNC 的制造实例生成独立 STEP，可被顶面腔槽/沉孔特征切削；已选钣金的 STEP 零件可通过显式平板和法兰特征生成同版实体及展开 DXF。三种文件均可按实例下载当前修订对应的文件。钣金来源/厚度/半径不匹配时 DXF 不可下载；CNC 的源边余量、孔边距、装夹与刀路限制，以及钣金回弹和成形极限仍未检查。
+- 每次修改一次重建当前装配 B-rep、预览网格、STEP/STL 和检查。包围盒分离的制造件跳过无意义布尔运算；涉及器件包络的配对计算精确距离，实体正体积交集记录为干涉。干涉/间隙规则失败仍可保存为 needs_review 设计，不能报告为通过。
+
+## 命名基准与关节（P5.1）
+
+- `PartDefinition.datums` 保存零件定义局部坐标中的命名 `point/axis/plane/frame` 基准；`pose.translation_mm` 和 `pose.rotation_xyzw` 定义基准位姿。轴使用局部 +Z，平面使用局部 XY。基准不引用临时 B-rep 面/边序号。
+- `Project.joints` 保存父/子零件实例、对应定义中的基准 ID、类型 `fixed/revolute/prismatic`、可选限位、可选驱动与有效状态。关节必须连接两个不同的实体实例；固定关节两端需要 frame，转动/移动关节两端需要 axis 或 frame。缺失基准/实例不能留作有效引用。
+- 限位至少给一个上下界，若都给出则下限必须小于上限；转动关节单位为度，移动关节单位为毫米。位置驱动必须在限位内。转动关节驱动支持位置/速度/力矩（度、度/秒、N·m）；移动关节支持位置/速度/力（mm、mm/s、N）；固定关节不接受限位或驱动。P5.2 会计算这些常量驱动的刚体响应；时间函数尚未实现。
+- `list_assembly {}` 返回 joints 和派生的 `joint_topology`：按实例图列出各开链/闭环组件、无关节实例及失效关节。它只判断图拓扑，不证明机构可解或运动自由度正确。
+- `create_datum/update_datum/delete_datum`、`create_joint/update_joint/delete_joint` 都要求 `expected_version`。相关写入可放进 `apply_design_changes` 原子提交；基准/关节元数据修订重绑同版几何和检查，不重算实体。删除被引用的基准或实例会保留关节记录并标为 `invalid`，用户须重新绑定后才可恢复有效；删除关节/基准需用户确认。
+
+## 动力学分析（P5.2–P5.4）
+
+- `POST /api/v1/projects/{id}/analyses/dynamics`（owner/editor）提交 `{expected_version, duration_s, time_step_s, gravity_m_s2?, ground_instance_ids?, springs?, clearance_threshold_mm?, max_surface_motion_mm?}`，返回 HTTP 202 和持久 `AnalysisRun`。近距阈值默认1 mm、范围0–50 mm；相邻采样的最大表面位移默认1 mm、范围大于0至50 mm。GET 同一路径列出最近20个分析摘要；`GET .../analyses/dynamics/{run_id}` 读取完整输入/结果；`POST .../analyses/dynamics/{run_id}/cancel` 请求取消。
+- `duration_s` 最大20秒、每步最大0.02秒且最多2000步；默认重力 `[0,0,-9.80665] m/s²`。单次最多128个实体、128个关节、64个弹簧/阻尼器，预计结果不超过45 MB。每项目同时只能运行一项，整个服务同时只运行一个 Chrono 子进程；Podman容器时限120秒，服务层上限155秒。Mac开发 worker 容器限制2 CPU/1.5 GiB；Linux锁定环境的CPU/内存隔离仍由P8验收。
+- 动力学只接受当前版本有效精确 CAD 中有正体积、有限质心/惯量、已选制造材料及密度的制造实体；采购件、未指定材料的物理件和包络不作为可仿真实体。项目所有实体制造件都进入同一分析，缺失物性/几何不得静默略过。质量 kg、质心 m、质心惯量 kg·m² 均由 CAD 的 mm/mm⁵ 数据和对应零件材料快照换算。
+- 关节引用必须有效；Chrono 还要求两端锚点位置重合（容差 1e-5 m）、运动轴同向，固定关节两端坐标系同向。旋转限位从度换成弧度，移动限位从 mm 换成 m。线性弹簧数据为 N/m、N·s/m、m；转动弹簧为 N·m/rad、N·m·s/rad、rad。旋转弹簧轴须同向；线性弹簧两锚点初始不能重合，以避免零长度方向未定义。驱动为常量值；角度、角速度、转矩的正向按 Chrono frame 1（parent）相对 frame 2（child）的约定，详见 [ChLinkMotorRotationAngle](https://api.projectchrono.org/10.0.0/classchrono_1_1_ch_link_motor_rotation_angle.html)。无碰撞接触、摩擦模型或载荷时程。
+- 结果 `AnalysisRun` 绑定 `design_version`、包括轨迹检查设置的输入 SHA-256、各实体材料修订和同版结果；设计在计算中变化时保留结果但标记 `stale`。状态为 `running/completed/failed/timed_out/cancelled`；只有 `completed` 带结果，其他终态带诊断。服务重启时未完成任务记为失败并要求重跑，不恢复求解器内部状态。
+- `result.samples` 从初始时刻0到请求终点含首尾采样；每个实体输出质心位置、速度、加速度以及相对初始CAD坐标系的旋转四元数和角速度/角加速度。初始约束/弹簧反力为 `null`（尚未完成求解），之后关节反力 `force_n/torque_nm` 使用子侧关节坐标系；弹簧报告沿轴的有符号力或力矩。反力坐标约定依据 [Chrono ChLinkBase](https://api.projectchrono.org/10.0.0/classchrono_1_1_ch_link_base.html)。
+- `result.trajectory` 在同一历史设计修订上重建精确 B-rep，并只检查参与 Chrono 的制造实体。按每步质心平移与四元数 SLERP 插值，在相邻表面位移上界达到请求值时细化；每个求解区间最多16段、最多20,000个检查时刻、最多1,000,000次零件对检查。达到任一上限且未发现干涉时返回 `inconclusive`；已采样到干涉则返回 `collision`，记录首次采样碰撞时刻和最大重叠体积；阈值内无交叠返回 `near`；无交叠/近距且请求的离散采样完成返回 `clear`；同版 B-rep 重建或 OCCT 距离失败返回 `failed`，不会将 Chrono 结果伪装成轨迹检查通过。
+- 每对结果提供初始穿透体积、最大采样重叠体积、最小采样距离和对应时刻；报告还含求解器/细化采样数量、实际检查数量、位移上界和覆盖状态。`clear` 只说明这些离散采样时刻内未发现干涉或阈值内近距；达到采样上界不等同连续无碰撞证明。参考包络和采购件不在 Chrono 刚体集合内，也不计入此轨迹检查。
+- 有关节的分析使用 Chrono [MINRES 求解器](https://api.projectchrono.org/10.0.0/classchrono_1_1_ch_solver_m_i_n_r_e_s.html)（最多500次迭代、容差1e-10）；每个输出时刻校验关节位置残差不超过0.1 mm、轴/固定方向误差不超过0.5°。转动速度驱动还在终点按 parent/child 相对角速度核对，允许误差为 `max(1e-4 rad/s, 目标值的2%)`；未满足约束/驱动会将分析记为失败。该检查只在 solver 输出时刻运行；位置驱动、力/力矩驱动和移动关节速度尚未设置结果残差门槛。
+- 真实 PyChrono 10.0.0 已验收自由体 F=ma/τ=Iα、闭环四连杆、曲柄滑块解析位置、欠约束自由体、冲突约束及伸直奇异位置拒绝。样例步长减半的相对位置变化均小于2%；更大装配、其他拓扑/材料/载荷和目标 Linux 服务器仍需单独验证，不代表工程安全证明。
+
+## 静力分析、C3D10 网格与动力快照（P6.1–P6.4）
+
+- `POST /api/v1/projects/{id}/analyses/static`（owner/editor）提交 `StaticAnalysisRequest`，返回 HTTP 202 和持久 `StaticAnalysisRun`；同路径 GET 返回最近静力摘要，`GET .../analyses/static/{run_id}` 读取输入/结果，`POST .../{run_id}/cancel` 取消运行，`GET .../{run_id}/field` 在完成后下载受保护的表面场文件。读操作要求项目成员权限，写操作要求 owner/editor。静力和动力分析共用持久 `analysis_runs` 与活动任务限制；一次项目只允许一项运行分析，服务也只启动一个重计算 solver。
+- `StaticAnalysisRun` 状态为 `running/completed/failed/timed_out/cancelled`。请求、来源 `design_version`、输入 SHA-256、材料修订、结果或终态诊断一起保存；分析不创建 Project 修订。任务重启后仍为 running 的记录改为失败并要求重跑。容器求解上限120秒，服务进程上限155秒。
+- 每次只选择一个当前修订的 `manufactured` 零件实例。材料快照必须有来源记录、有限杨氏模量和泊松比；`data_scope != "bulk"` 必须明确确认各向同性假设。允许应力及其独立来源一并冻结；缺少允许值时保持 `null`，不计算安全系数。
+- `regions` 是项目全局 mm 坐标中的命名平面 `{region_id, name, origin_mm, normal}`，法向必须为单位向量。Gmsh 将平面匹配到同一平面上的所有平面 B-rep 面；曲面通过多个 UV 点的曲率筛除，已有面被另一个 region 重复选择或没有匹配面时失败。当前不从瞬态面序号或局部 datum 推导区域；工作台初版通过当前零件轴对齐包围盒外侧面选择区域。
+- `boundaries` 当前支持 `fixed`、`displacement_mm`（三个方向可分别留空）、`pressure_pa`、`force_n`、`moment_nm` 和仅供动力快照使用的 `dynamic_wrench`。请求须至少有支承与载荷，每个 region 恰好使用一次；支承和载荷 region 分开。分量位移中的 null 表示该方向不约束。手工力/力矩按全局 XYZ 分布到区域；压力正值为 `-pressure_pa × region.normal`，即朝选定表面的内侧。压力、力和力矩需为有限非零值。
+- 动力载荷请求可带 `{dynamics_snapshot: {run_id, sample_time_s, bindings}}`。`run_id` 必须指向同项目、同当前设计修订、状态 completed 且输入 SHA/目标零件材料修订仍匹配的 Chrono 分析；`sample_time_s` 必须精确对应一个大于0的已完成输出时刻。每个请求只保存一个时刻；需要多个关键时刻时，分别提交多个静力分析记录。
+- `bindings` 对所选实体的每个相连关节反力、弹簧，以及每个力/力矩驱动关节各指定一个 `region_id`。移动关节、弹簧和驱动载荷必须绑定 `dynamic_wrench` 面；接地关节反力必须绑定 `fixed`/`displacement` 支承面，并从外载荷中省略，由静力求解重新计算。未绑定、重复绑定、错版来源或接地反力映射为外载荷都会在创建静力任务前拒绝。
+- Chrono 子侧关节反力按子侧关节 frame 旋转到项目坐标，作用于目标件时再换到该件初始 CAD 坐标；父侧载荷取反。驱动器和弹簧按各自有符号轴向值/作用点生成力或力矩。目标件的 D’Alembert 体载荷为 `F=m(g-a)`、质心力矩为 `M=-(Iα + ω×(Iω))`，其中惯量张量先旋转到当前姿态；输入以 SI 表示。服务冻结源 run、输出时刻、目标件、Chrono 输入 SHA、质心、惯性力/力矩、每条连接载荷及被省略的接地关节 ID。
+- Gmsh/CalculiX 根据实际网格面三角形质心，把连接合力和关于该点的合力矩分布到二阶表面节点；分布后校验全局合力/合力矩。惯性力在体网格上按单元体积权重分配并校正等效力矩，保留整体刚体惯性 wrench；这不是逐单元旋转体力场，不能据此声称高速旋转下局部应力精确。每次分析只求一个目标制造件；多个时刻作为独立静力 run 保存。
+- `target_element_size_mm` 转为 SI。可选厚度细化要求同时提供 `minimum_thickness_mm`、单位 `thickness_axis` 与元素层数；worker 将目标尺寸限制到 `厚度/(2×层数)`，并检查实体沿该方向的投影跨度及每个 C3D10 四角节点边的最大投影跨度。Gmsh 4.15.2 生成二阶四面体 C3D10；负/退化 scaled Jacobian、错误面映射、厚度不足、来源 STEP 摘要不符或网格预算超限均失败。网格估算预算为500,000个元素，实际最多500,000个 C3D10 和1,000,000个节点；包围盒估算可能保守拒绝稀疏形状。
+- 独立 CalculiX 2.23 worker 用当前同版网格、材料和边界执行线弹性静力单步，读取全部节点位移/反力与每个 C3D10 的4个积分点应力。缺失/重复输出、非有限结果、solver 错误或奇异矩阵、版本不符、未完成增量、支承反力的力/力矩不平衡超过1%均记为失败。`converged: true` 仅表示该单步求解完成，不是强度验收。
+- 结果包含积分点 von Mises 最大值、最大位移、各支承区反力和1%门槛内的合力/力矩平衡误差。峰值距命名边界不超过1.5倍目标单元尺寸时附加网格细化诊断；这是提示性距离检查，不能识别全部数学奇异性。安全系数只在当前材料允许应力及独立来源有效时计算。
+- `field.bin` 为最多50 MiB 的受保护 SDF1 表面结果；下载逐次核对文件大小/SHA-256。前端按节点平均值显示 von Mises 热色云图；只有其 `design_version` 与当前零件一致才加载/叠加，历史结果仍可读其摘要但不覆盖当前几何。
+- 真实静力/动力快照数值证据见 `validation.md`。P6.4 对 100×10×10 mm 拉杆验收轴向伸长和中段应力解析值；对悬臂验收 Euler–Bernoulli 端位移、远离边界的积分点应力和三级 C3D10 网格；对真实动态快照再与等合力/等力矩的直接静载对照支承反力。该证据仅覆盖矩形拉杆、单根悬臂与一个三体快照，不证明通用机构/零件的工程精度。固定边附近最大应力仍可能是边缘集中或奇异峰值；点载荷、任意局部坐标面选择、复杂 CAD 网格收敛和设计强度判定仍未完成。缺少允许应力来源时安全系数保持 null。
+
+## STEP 输入（P2.4）
+
+- `Project.step_imports` 保存导入标识、原始文件名、安全生成的存储名、来源修订、大小/SHA256、原文件单位与单位假设。原始 STEP 文件随每个设计修订副本留存，读取和备份均核对文件清单；重新计算从对应修订的源文件读取，失败不会覆盖有效版本。
+- `POST /api/v1/projects/imports/step?filename=...&unit=MM` 使用原始 STEP 请求体创建导入项目；`POST /api/v1/projects/{id}/imports/step?expected_version=N&filename=...&unit=MM` 向当前装配追加 STEP。`unit` 是文件未声明长度单位时采用的假设；文件已有声明时以内嵌单位为准，CAD 内部统一 mm。`GET /api/v1/projects/{id}/imports/{import_id}?version=N` 下载指定修订保存的原始文件。
+- 上传文件名仅作受限元数据，不用于磁盘路径。每个文件最多50 MiB，一个项目最多8个源文件且总计100 MiB；每个 STEP 最多128个装配节点、深度32层、100,000个输入/预览面。超过上限、单位不支持、文件坏或文件摘要变化都会拒绝本次修订。
+- CadQuery/OCP 保留装配树名称、引用节点、局部位姿和实体；未声明单位时保存 `assumed_unit/unit_assumed`。不恢复来源 CAD 软件的参数特征历史。
+- 有实体的导入零件以 `kind: "purchased"` 参与精确装配、干涉检查及 STEP/STL 输出；无密度/成本来源时 BOM 明确保留未知。可在实体定义上创建 `extrude`、`cut`、`hole`，需提供 `target_definition_id`，草图坐标按该零件局部坐标解释；每个来源定义的附加特征应用于其全部重复实例。装配组与参考节点不作为实体导出。
+- 每个 STEP 节点单独成为当前零件定义/实例，父级用 `parent_instance_id` 表示，最多128个实例。P2.5 工作台提供 STEP 上传、装配树选择/隐藏、局部位姿输入和视口拖动平移预览。
+
+## 通用装配编辑器（P2.5）
+
+- 工作台按父子关系显示装配实例，并在同一侧栏列出参数化特征。选中树节点或视口实体都会高亮同一实例；参考装配组可在属性面板中定位，实体零件可查看其 STEP 来源。
+- 实例属性使用父装配局部坐标输入 XYZ 平移与 XYZ 欧拉角；写入时转换成单位四元数。选中实体后开启“拖动定位”，视口会先显示平移预览，再用 `update_part_instance_pose` 和当前 `expected_version` 真实重建、原子保存；计算失败时回滚预览。
+- “添加特征”支持在 STEP 零件局部 XY 面绘制一个矩形或圆轮廓，生成拉伸、切除或圆孔。草图创建与目标特征通过一次 `apply_design_changes` 同版验证并提交；失败时草图和特征均不留下部分版本。任意平面草图绘制、尺寸约束编辑和面/边选择仍未实现。
+- 新建 STEP 项目或追加到当前项目均使用单一当前 `Project` 接口；上传文件和设计结果按原生修订管理，没有 API/数据格式兼容分支。
+
+## CAD worker
+
+`backend/app/cad.py`: `build_geometry(project: dict, output_dir: str | Path) -> dict`，独立于 HTTP 控制器与业务模型。
+
+返回 GeometryResult：`protocol_version: "1"`, `design_version`, `status`（success / geometry_failure / rule_failure / internal_error）, `kernel: object`, `exact: {format: "B-rep", valid: bool, solid_count: int, volume_mm3: float}`, `parts: Part[]`, `bounding_box: {min: [x,y,z], max: [x,y,z]}`, `diagnostics: string[]`, `recomputed_feature_ids: string[]`, `sketch_reports: SketchSolveReport[]`，钣金项目另有 `flat_pattern`；制造实例可按工艺含 `part_fdm_exports[]`、`part_cnc_exports[]` 或 `part_sheet_exports[]`。
+
+`flat_pattern` 绑定当前 `design_version`；状态为 `available/not_checked/invalid_data/overlap`。可用时保存 DXF 名称、大小和 SHA256、折弯来源及各法兰展开量。每个 `part_sheet_exports[]` 绑定当前制造定义、实例和版本，内含同版 `flat_pattern`。`GET /api/v1/projects/{id}/parts/{instance_id}/export/sheet-dxf?version=N` 仅在来源和几何匹配且文件大小/SHA256 校验通过后提供文件。`fdm_print` 绑定当前 `design_version`，保存整装打印轴向、放置到 Z=0 后的包围盒以及悬垂网格三角面计数。每个 `part_fdm_exports` 项绑定当前制造定义、实例与版本，记录唯一 STL 文件、大小/SHA256、打印姿态、包围盒和可选悬垂计数。若几何、检查或制造结果不属于当前修订，Project 校验会拒绝保存/显示。
+
+每个 `part_cnc_exports` 项同样绑定当前 CNC 制造定义、实例与版本，记录单件 STEP 文件名、大小和 SHA256。文件在导出时会重新读入，验证实体数、体积和包围盒。
+
+SketchSolveReport：`sketch_id`, `plane`, `origin`, `status`（fully_constrained / underconstrained / contradictory / invalid_geometry）, `degrees_of_freedom`, `entity_count`, `constraint_count`, `wire_count`, `closed_wire_count`, `diagnostics`。只有冲突或无效几何会拒绝项目提交；欠约束与开放轮廓明确报告，不伪装为可拉伸的封闭轮廓。
+
+Part: `part_id`, `feature_ids`, `name`, `kind`（manufactured / envelope）, `bbox: {min,max}`, `mesh: {vertices: number[], triangles: number[]}`, `volume_mm3`，以及可用时的精确 CAD `mass_properties: {center_of_mass_mm, inertia_tensor_mm5}`。惯量矩阵为关于质心、当前几何坐标轴的纯几何体积惯量（mm⁵），不包含材料密度；动力学输入还需使用同版零件材料快照换算 SI 质量和惯量。
+
+`output_dir/model.step` 与 `output_dir/model.stl` 只导出制造零件，不包含器件包络。孔柱/加强筋与下壳融合，开孔从下壳切除。器件各自有独立的 mesh；预览网格必须由真实 CAD 实体离散获得。
+
+## 规则检查
+
+RuleResult: `rule_id`, `category`（geometry / empirical_dfm / simulation）, `status`（pass / fail / not_checked）, `severity`（info / warning / error）, `feature_ids`, `position`（[x,y,z] 或 null）, `message`, `suggestion`。所有检查归属于 `current_version`；未完成专业验证不得标注可生产。
+
+Project 另有 `rule_set: {rule_set_id, version, source, process, material, wall_range}`。每个检查包含 `design_version`、`rule_set_id`、`rule_set_version`。当前规则来源为用户配置范围与解析几何，不是供应商认证；规则集随设计快照保存。
+
+## 账号、会话与项目角色（P1.5）
+
+- `GET /api/v1/auth/status` 返回是否需要首次初始化，不返回账户数据。
+- `POST /api/v1/auth/setup` 仅在尚无账户时创建首位管理员；密码至少12字符。初始化时为已有项目授予该管理员 owner 权限。
+- `POST /api/v1/auth/login` 验证账号密码并返回随机会话 token；`GET /api/v1/auth/me` 返回当前账号；`POST /api/v1/auth/logout` 撤销当前会话。
+- `GET /api/v1/admin/users` 与 `POST /api/v1/admin/users` 仅管理员可用。新账户由管理员创建，初始密码至少12字符。密码使用 scrypt 摘要保存；会话库只存 token 的 SHA-256 摘要。
+- 会话有效期12小时；浏览器仅在 `sessionStorage` 暂存 token。到期后需重新登录。所有受保护 API 仍受 loopback、Origin/Sec-Fetch 和自定义会话头保护。
+- 创建项目的账号自动成为 owner。owner 可通过 `GET/PUT/DELETE /api/v1/projects/{id}/members` 查看、添加/更新和移除成员，角色仅可分配 editor 或 viewer；owner 不可通过该入口降级或移除。管理员可访问全部项目及管理成员。
+- owner/editor 可修改项目；viewer 只能读取项目、历史、操作、任务、BOM 和工程文件。项目列表按成员过滤；无成员关系时项目接口返回404，viewer 写入返回403。Agent 配置仅管理员可读写。Agent 工具写入和 CAD 提交前重新检查发起人的项目权限，成员被移除后在途请求不能继续提交。
+
+## HTTP `/api/v1`
+
+本机多用户开发；当前仍绑定 loopback，不可直接部署到网络。首次管理员初始化、登录和会话状态接口见上节。除 health、auth/status、auth/setup 与 auth/login 外，接口均要求 `X-Session-Token`；项目资源再按角色检查。每次修改使用 `expected_version`，不匹配 HTTP 409；校验/几何失败不改变当前有效版本。
+
+- GET /health
+- GET /auth/status → `{setup_required}`
+- POST /auth/setup / POST /auth/login → `{token, expires_at, user}`
+- GET /auth/me → 当前账号；POST /auth/logout → 撤销当前会话
+- GET /admin/users / POST /admin/users → 管理员用户列表/创建普通账户
+- GET /projects → 当前账号有权访问的项目摘要和角色
+- GET /catalog/materials → 18 条材料目录快照
+- GET /catalog/processes → 四工艺实际 CAD 支持范围
+- POST /projects `{name?, template_id?: "blank"|"enclosure", request_text?: string}` → Project；创建者自动成为 owner，并保存原始需求及明确提取项；默认模板为外壳，空白项目不生成几何
+- POST /projects/imports/step?filename=...&unit=MM `{raw STEP body}` → 从 STEP 建立一个真实几何项目
+- POST /projects/{id}/imports/step?expected_version=N&filename=...&unit=MM `{raw STEP body}` → 将 STEP 装配合并进当前设计并提交一个修订
+- GET /projects/{id}/imports/{import_id}?version=N → 指定项目修订的原始 STEP 文件
+- GET /projects/{id} → Project（owner/editor/viewer）
+- POST /projects/{id}/tools `{tool, expected_version, arguments}` → `{project, result}`（owner/editor）
+- GET /projects/{id}/versions → `[{version, created_at, message}]`（任一项目成员）
+- POST /projects/{id}/restore `{expected_version, version}` → Project（创建新版本，owner/editor）
+- GET /projects/{id}/bom?version=N → 当前修订的结构化 BOM
+- GET /projects/{id}/parts/{instance_id}/export/fdm-stl?version=N → 指定修订的零件级定向 FDM STL，按项目权限读取并校验大小/SHA256
+- GET /projects/{id}/parts/{instance_id}/export/cnc-step?version=N → 指定修订的零件级 CNC STEP，按项目权限读取并校验大小/SHA256
+- GET /projects/{id}/export/{format}?version=N → 文件；format=step/stl/json/bom/dxf/pdf，需要项目只读权限。DXF 仅用于有匹配来源数据的钣金展开，并在下载时校验修订、大小和摘要。
+- `format=pdf` 从该设计修订经过校验的 `model.step` 生成 A3 工程图预览；可选 `tolerance_mm` 必须在 `(0,100]`，表示用户输入的整图一般尺寸公差。输出包括正交三视图、装配总包围盒尺寸、项目/修订/STEP SHA、零件材料工艺、当前修订规则摘要、最新同版已完成且未过期的动力/静力条件及缺失/未检查项。超过12项的零件材料表会续到后页。生成不修改 Project 或保存导出文件。当前只有总尺寸和一个全局公差，不支持局部特征尺寸、基准/形位公差、比例标注或图纸签审；因此该 PDF 是方案审阅材料，不是可投产工程图。求解完成或规则通过不等于强度合格。
+- POST /projects/{id}/agent `{expected_version, message, resume?}` → HTTP 202 `{task_id, status: "queued"}`。暂停时普通请求返回409 `ai_paused`；显式设置 `resume: true` 时，服务先保存协作状态新版本，再创建任务。
+- GET /projects/{id}/tasks → 最近任务摘要；GET `/projects/{id}/tasks/{task_id}` → 持久任务、对话、结果和错误；任务状态为 `queued/running/paused/cancelled/completed/failed`。
+- Agent 对话按项目和发起用户保存。新任务从该用户最近的完成/失败/取消对话恢复，最多带入32条 user/assistant 消息；前端恢复时过滤 system/tool 内容并只显示自然语言结果。
+- 每个模型任务写入前必须读取当前能力、需求、规格、特征、几何和制造检查；草图/装配修改还需读取相应结构。写入门禁在 Agent 编排层执行，缺项时返回 `planning_required` 且不调用设计服务。
+- Agent 最多8轮/16次工具调用。设计写入结果带该修订的同版检查项；失败或未通过时最多再尝试修复3次。到限仍失败则停止写入，在任务结果中保留错误代码/规则编号和当前有效修订，不声称通过。
+- GET `/projects/{id}/tasks/{task_id}/events?after=N` → `sequence` 严格递增的事件；`after` 默认0。
+- 动力学分析也按项目成员权限隔离；分析结果与设计任务分表保存，不修改 Project 修订或工程文件。
+- POST `/projects/{id}/tasks/{task_id}/pause|cancel|resume` → 当前任务状态。暂停与取消在安全检查点生效；继续从当前项目修订重新规划。
+- GET /agent/config → 非敏感配置与是否配置凭据；PUT /agent/config 写入本机服务端配置；仅管理员
+- GET /projects/{id}/members / PUT /projects/{id}/members / DELETE /projects/{id}/members/{username} → owner/admin 成员管理
+
+Tools arguments:
+
+- get_capabilities / get_design_spec / get_design_brief / list_features / inspect_geometry / run_manufacturing_checks: `{}`
+- get_capabilities → `{features: {feature_type: parameter_schema}, tools: string[]}`；列出当前服务实际可用的特征参数和 Agent 工具，不是未来能力清单。
+- list_assembly: `{}` → `{part_definitions, instances}`
+- list_sketches: `{}`
+- create_part_instance: `{instance_id, definition_id, name, pose?}`
+- update_part_instance_pose: `{instance_id, pose}`
+- update_part_manufacturing: `{definition_id, material_id: string | null}`；仅用户可用。`material_id` 必须存在于当前材料目录，工艺取自该目录记录；`null` 清除零件制造快照。为有 STEP 几何的导入件选择材料会将其设为制造件。
+- delete_part_instance: `{instance_id, confirm: true}`（需用户确认）
+- create_sketch / update_sketch: `{sketch: Sketch}`；修改会创建新项目修订并经隔离 CAD worker 求解约束
+- update_design_spec: `{patch: Partial<spec>}`
+- update_design_brief: `{request_text?, answers?: Record<current_question, string>, confirmed_assumptions?: string[]}`；答案最多1000字，只接受当前未解决问题；假设仅用户可确认
+- create_feature: `{feature: {feature_id?, name, type, parameters, depends_on, target_definition_id?}}`；STEP 来源只支持以零件局部草图切除或加料
+- update_feature_parameters: `{feature_id, parameters: partial_parameter_patch}`
+- delete_feature: `{feature_id, confirm: true}`（有依赖者拒绝）
+- recompute_model: `{}`
+- set_parameter_locks: `{feature_id, parameters: string[], locked: boolean}`；仅用户可调用，只接受该特征现有参数名。
+- apply_design_changes: `{idempotency_key, changes:[{tool, arguments}]}`；最多50项，支持需求/规格、草图创建、特征与实例增删改；返回 `{changed_feature_ids, version, replayed}`。
+- generate_candidate: `{seed?: 42, count?: 6, dynamics_run_id?, static_run_id?, static_max_von_mises_mpa?}` → OptimizationRun（不改变项目版本）。只使用已完成、未过期且属于当前设计修订的分析 run 作为重算模板；没有显式选择时不启动 Chrono/CalculiX。选择静力模板时必须同时给出正的最大 von Mises MPa 限值；静力模板若含动力快照，还必须选择其同一动力 run。
+- compare_candidates: `{run_id}` → result OptimizationRun
+- apply_candidate: `{run_id, candidate_id}` → `{changed_feature_ids, changed_joint_ids, version, replayed, candidate_run_id, candidate_id}`。可行候选可应用其中已搜索的特征参数和关节驱动值；按候选完整设计快照摘要验证，再通过同一 `apply_design_changes`、项目权限、Agent 参数锁、CAD/规则重算、版本 CAS 和幂等提交入口。历史事件绑定候选 run/id/SHA，重复提交返回原回执；过期 run 与不可行候选拒绝。
+- export_model: `{format: "step" | "stl" | "json" | "bom" | "dxf"}` → result `{url, version}`（下载仍需鉴权；DXF 按当前钣金来源状态约束）
+
+`apply_design_changes` 与其他修改共用 `/api/v1/projects/{id}/tools` 及顶层 `expected_version`。服务端先验证整批参数和最终依赖图，再只运行一次 CAD、一次规则检查和一次版本 CAS 提交；任何参数、CAD、版本冲突都会保留原有效版本并清理本次临时导出。成功事件只保存幂等键摘要和请求摘要，不保存原始 key。用相同项目、来源版本、actor、key 和变更重试时返回最新项目与原操作回执（`replayed: true`）；同 key 不同请求返回409 `idempotency_conflict`，不同 key 的过期版本返回409 `version_conflict`。并发完全相同请求可能重复计算，但CAS只允许一次提交。
+
+P1.4 的 `locked_parameters` 保存 `feature_id.parameter_name` 路径。AI 不能修改锁定值，用户仍可手动修改；删除特征会清除其参数锁。人工参数修改、锁调整、批量修改和恢复会将 `ai_paused` 置为 true。锁调整和恢复协作状态不重建实体，但会创建新修订并把已有几何/检查绑定到该修订；显式恢复 AI 也先创建新修订，随后所有操作均以新 `expected_version` 执行。人工接管期间到达的陈旧模型响应会被拒绝。
+
+P1.6 中，同一项目同时最多一个 queued/running 任务持有写权。每个模型工具调用及参数先落任务步骤；若是设计修改，项目版本、成功操作审计、步骤回执和事件同一 SQLite 事务提交。服务正常退出会将租约归还队列，异常退出后租约过期即可重领；已完成步骤返回原回执，不重复修改。暂停任务释放写权，继续时读取当前设计版本并重新规划。暂停/取消不会强制杀死正在等待的模型 HTTP 请求或 CAD 子进程；CAD 结果只有在保存事务通过任务状态检查后才会提交。
+
+OptimizationRun: `run_id`, `project_id`, `design_version`, `source_project_sha256`, `input_sha256`, `seed`, `count`, `algorithm: "random_sampling"`, `variables`, `constraints`, `objective_definitions`, `objective_weights`, `analysis_constraints`, `candidates`, `created_at`。输入摘要覆盖来源设计、变量范围、约束、指标权重、种子/数量及显式选定的分析 run/限值。变量路径为 `feature_id.parameter` 或 `joint.<joint_id>.drive.value`；只有选择当前动力学 run 时才搜索带驱动的关节，位置/速度单位为转动关节度/度每秒、移动关节 mm/mm每秒，力为 N，力矩为 N·m。驱动值在当前值附近有界采样，位置值另受关节限位夹定。
+
+候选先构建真实 CAD 并过滤当前 error 级确定性规则，再计算重量（CAD 体积 × 配置密度）、估算原料成本、空间利用率与特征复杂度。复杂度定义为当前 Project 中非 `component` 参数化特征数；不含关节与制造难度，本轮不搜索特征增删，所以同一 run 内该项恒定。综合评分采用运行记录里的权重与 `objective_definitions` 归一化口径，数值越低越好；Candidate 面板同时显示各项值、权重、定义和硬约束。估算成本不是完整制造报价。可选动力约束会用来源 run 的请求对每个可行候选重新运行 Chrono 和同版 B-rep 轨迹检查，必须 `clear` 且覆盖完整；可选静力约束会用来源 run 的边界/载荷模板重建候选网格并重新运行 CalculiX，候选积分点最大 von Mises 必须不超过用户限值。静力模板引用动力快照时，候选会先重跑该同一动力来源。任一求解失败、超时、超预算、碰撞/近距、覆盖不完整或超过应力限值均使候选不可行且不评分。仿真约束将候选数限制为2，共享300秒求解预算；未显式选择约束时不运行仿真，也不把未运行的分析算作通过。
+
+每个 Candidate 保存完整候选 `Project` 设计字段快照（几何派生缓存单独保留在 preview）、`candidate_sha256`、shell 显示参数、完整 `variable_values`、`analysis_results`、可行状态/失败原因、目标值、评分、同版检查和 CAD preview。不可行方案不得评分。提交时复验搜索输入/来源项目/候选摘要和当前项目修订，再由现有批量写入/CAS 入口重算并保存，不直接覆盖候选预览几何。
+
+错误返回 `{detail: {code, message, ...}}`。AI 默认提供明确标注的本地命令解析模式（非大模型）；可配置 OpenAI-compatible 工具调用端点。凭据不得返回客户端、存入项目或日志。模型不能绕过 tools 校验/权限/版本检查。
