@@ -2589,8 +2589,11 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
         arc = profile.length === 2 ? profile.find((entity) => entity.type === "arc") : undefined,
         chord = profile.length === 2 ? profile.find((entity) => entity.type === "line") : undefined,
         joins = sketch.constraints.filter((item) => item.kind === "coincident"),
-        arcRadiusProfile = !!arc && !!chord && sketch.constraints.length === 3 && joins.length === 2
-          && sketch.constraints.filter((item) => item.kind === "radius").length === 1
+        arcDimensions = sketch.constraints.filter((item) => item.kind === "radius" || item.kind === "arc_angle"),
+        arcDimensionProfile = !!arc && !!chord && sketch.constraints.length === 2 + arcDimensions.length
+          && joins.length === 2 && arcDimensions.length > 0 && arcDimensions.length <= 2
+          && new Set(arcDimensions.map((item) => item.kind)).size === arcDimensions.length
+          && arcDimensions.every((item) => item.entity_ids[0] === arc.entity_id && item.value !== null)
           && joins.every((item) => item.entity_ids.length === 2
             && item.entity_ids.includes(arc.entity_id) && item.entity_ids.includes(chord.entity_id))
           && ((Math.hypot(arc.start[0] - chord.start[0], arc.start[1] - chord.start[1]) <= 1e-7
@@ -2620,8 +2623,8 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
             && sketch.constraints.every((item) => item.kind === "radius"
               && item.entity_ids[0] === circle.entity_id && item.value !== null
               && Math.abs(item.value - constraint.value!) <= Math.max(1e-4, constraint.value! * 1e-7));
-        return !!arcRadiusProfile && !!arc && consumer?.type === "cut"
-          && constraint.kind === "radius" && constraint.value !== null
+        return !!arcDimensionProfile && !!arc && consumer?.type === "cut"
+          && (constraint.kind === "radius" || constraint.kind === "arc_angle") && constraint.value !== null
           && constraint.entity_ids[0] === arc.entity_id;
       })
         .map((constraint) => ({ sketch, constraint, feature: consumers[0] }));
@@ -2635,13 +2638,14 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
     definition = project.part_definitions.find((item) => item.definition_id === targetFeature?.target_definition_id),
     datums = definition?.datums.filter((item) => item.status === "valid") ?? [],
     annotationKind = targetMode === "sketch_constraint"
-      ? selectedSketchTarget?.constraint.kind === "angle" ? "angular" : "linear" : kind,
+      ? selectedSketchTarget?.constraint.kind === "angle" || selectedSketchTarget?.constraint.kind === "arc_angle"
+        ? "angular" : "linear" : kind,
     requiresDatum = annotationKind === "geometric" && symbol !== "flatness";
 
   return (
     <Modal title="图纸公差与 GD&T" onClose={onClose}>
       <div className="modal-content">
-        <p className="drawing-annotation-note">记录你明确提供的值与来源；尺寸可引用特征参数或 CNC 草图线长/定位间距/夹角/圆与圆弧半径约束，几何公差可引用已定义基准；不自动推断或验算制造要求。</p>
+        <p className="drawing-annotation-note">记录你明确提供的值与来源；尺寸可引用特征参数或 CNC 草图线长/定位间距/夹角/圆弧角/圆与圆弧半径约束，几何公差可引用已定义基准；不自动推断或验算制造要求。</p>
         <form onSubmit={async (event) => {
           event.preventDefault();
           if (targetMode === "feature_parameter" && !selectedParameter) return;
@@ -2711,11 +2715,11 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
               草图约束
               <select value={selectedSketchTarget?.constraint.constraint_id ?? ""} onChange={(event) => setConstraintId(event.target.value)}>
                 {sketchConstraints.map((item) => <option key={item.constraint.constraint_id} value={item.constraint.constraint_id}>
-                  {item.constraint.kind === "angle" ? "夹角" : item.constraint.kind === "radius"
+                  {item.constraint.kind === "angle" ? "夹角" : item.constraint.kind === "arc_angle" ? "圆弧角" : item.constraint.kind === "radius"
                     ? item.sketch.entities.some((entity) => entity.entity_id === item.constraint.entity_ids[0] && entity.type === "arc")
                       ? "圆弧半径" : "半径"
                     : item.constraint.kind === "distance" ? "定位间距" : "线长"}
-                  · {item.constraint.entity_ids.join(" / ")} · {item.constraint.value}{item.constraint.kind === "angle" ? "°" : " mm"}
+                  · {item.constraint.entity_ids.join(" / ")} · {item.constraint.value}{item.constraint.kind === "angle" || item.constraint.kind === "arc_angle" ? "°" : " mm"}
                 </option>)}
               </select>
             </label>

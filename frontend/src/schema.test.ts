@@ -129,6 +129,15 @@ describe("versioned CAD response boundary", () => {
       source_kind: "user_instruction", source_reference: "用户指定 ±0.1 mm",
     }];
     expect(parseProject(project).drawing_annotations[0].constraint_id).toBe("arc-radius");
+    project.sketches.find((sketch) => sketch.sketch_id === "arc-sketch")!.constraints.push({
+      constraint_id: "arc-angle", kind: "arc_angle", entity_ids: ["arc"], value: 120, positions: null,
+    });
+    project.drawing_annotations = [{
+      annotation_id: "arc-angle-tolerance", sketch_id: "arc-sketch", constraint_id: "arc-angle",
+      kind: "angular", value: 1, symbol: null, datum_ids: [],
+      source_kind: "user_instruction", source_reference: "用户指定 ±1°",
+    }];
+    expect(parseProject(project).drawing_annotations[0].kind).toBe("angular");
   });
   it("parses list-valued loft feature parameters for the generic editor", () => {
     const feature = featureSchema.parse({

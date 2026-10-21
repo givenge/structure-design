@@ -446,6 +446,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                 {"entity_id": "profile-chord", "type": "line", "start": [8, -4], "end": [12, -4]},
             ], "constraints": [
                 {"constraint_id": "arc-radius", "kind": "radius", "entity_ids": ["profile-arc"], "value": 3},
+                {"constraint_id": "arc-angle", "kind": "arc_angle", "entity_ids": ["profile-arc"], "value": 120},
                 {"constraint_id": "arc-join-a", "kind": "coincident",
                  "entity_ids": ["profile-arc", "profile-chord"]},
                 {"constraint_id": "arc-join-b", "kind": "coincident",
@@ -541,6 +542,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "constraint_id": "arc-radius", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-arc-angle", "sketch_id": "four-cnc-arc-sketch",
+             "constraint_id": "arc-angle", "kind": "angular", "value": 1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±1°"},
         ]
         for annotation in annotations:
             annotated = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
@@ -587,7 +592,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 20, projection_status
+        assert len(projection_pages) == 22, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -648,8 +653,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                      if (item.get("sketch_constraint") or {}).get("constraint_id") == "arc-radius"]
         assert len(arc_pages) == 2, projection_status
         assert all(item["subshape_kind"] == "sketch-arc-radius"
-                   and item["model_size"] == pytest.approx((6, 3))
-                   and item["radius_geometry"][2:] == pytest.approx((3, math.pi / 2))
+                   and item["radius_geometry"][2] == pytest.approx(3)
                    for item in arc_pages)
         arc_fig = _draw_step_dimension_page(arc_pages[0], _font(), project, "a" * 64)
         try:
@@ -658,6 +662,20 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             assert len(labels) == 1 and labels[0].arrow_patch is not None
         finally:
             plt.close(arc_fig)
+        arc_angle_pages = [item for item in projection_pages
+                           if (item.get("sketch_constraint") or {}).get("constraint_id") == "arc-angle"]
+        assert len(arc_angle_pages) == 2, projection_status
+        assert all(item["subshape_kind"] == "sketch-arc-angle"
+                   and item["arc_geometry"][2] == pytest.approx(3)
+                   and abs(math.degrees(item["arc_geometry"][4])) == pytest.approx(120)
+                   for item in arc_angle_pages)
+        arc_angle_fig = _draw_step_dimension_page(arc_angle_pages[0], _font(), project, "a" * 64)
+        try:
+            arc_angle_fig.canvas.draw()
+            labels = [item for item in arc_angle_fig.axes[0].texts if item.get_text() == "120° ±1°"]
+            assert len(labels) == 1 and len(arc_angle_fig.axes[0].lines) >= 2
+        finally:
+            plt.close(arc_angle_fig)
         rectangle_cuts = [item for item in projection_pages
                           if item["subshape_kind"] == "sketch-rect-cut"]
         assert len(rectangle_cuts) == 2
@@ -673,6 +691,8 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                 }
         assert all(item["subshape_kind"] == "sketch-rect-profile" for item in constraint_projections)
         annotation_rows = _drawing_annotation_rows(project, projection_status)
+        arc_angle_row = next(row for row in annotation_rows if "arc-angle" in row[0])
+        assert "圆弧角 120 °" in " ".join(arc_angle_row[0].split())
 
         timestamp = "2026-10-21T12:00:00+00:00"
 

@@ -522,19 +522,24 @@ export const projectSchema = z
       const arc = profile.length === 2 ? profile.find((entry) => entry.type === "arc") : undefined;
       const chord = profile.length === 2 ? profile.find((entry) => entry.type === "line") : undefined;
       const joins = sketch?.constraints.filter((entry) => entry.kind === "coincident") ?? [];
-      const arcRadiusTarget = constraint?.kind === "radius" && constraint.value !== null
+      const arcDimensions = sketch?.constraints.filter((entry) => entry.kind === "radius" || entry.kind === "arc_angle") ?? [];
+      const arcDimensionTarget = (constraint?.kind === "radius" || constraint?.kind === "arc_angle")
+        && constraint.value !== null
         && entity?.type === "arc" && !!arc && !!chord && entity.entity_id === arc.entity_id
-        && consumers[0]?.type === "cut" && sketch?.constraints.length === 3 && joins.length === 2
-        && sketch.constraints.filter((entry) => entry.kind === "radius").length === 1
+        && consumers[0]?.type === "cut" && sketch?.constraints.length === 2 + arcDimensions.length
+        && arcDimensions.length > 0 && arcDimensions.length <= 2
+        && new Set(arcDimensions.map((entry) => entry.kind)).size === arcDimensions.length
+        && arcDimensions.some((entry) => entry.constraint_id === constraint.constraint_id) && joins.length === 2
         && joins.every((entry) => entry.entity_ids.length === 2
           && entry.entity_ids.includes(arc.entity_id) && entry.entity_ids.includes(chord.entity_id))
         && ((Math.hypot(arc.start[0] - chord.start[0], arc.start[1] - chord.start[1]) <= 1e-7
           && Math.hypot(arc.end[0] - chord.end[0], arc.end[1] - chord.end[1]) <= 1e-7)
           || (Math.hypot(arc.start[0] - chord.end[0], arc.start[1] - chord.end[1]) <= 1e-7
             && Math.hypot(arc.end[0] - chord.start[0], arc.end[1] - chord.start[1]) <= 1e-7));
-      const wrongSketchUnit = constraint !== undefined && (constraint.kind === "angle") !== (item.kind === "angular");
+      const wrongSketchUnit = constraint !== undefined
+        && (constraint.kind === "angle" || constraint.kind === "arc_angle") !== (item.kind === "angular");
       return !sketch || sketch.plane !== "XY" || !constraint
-        || !(lineTarget || distanceTarget || angleTarget || circleTarget || arcRadiusTarget) || wrongSketchUnit
+        || !(lineTarget || distanceTarget || angleTarget || circleTarget || arcDimensionTarget) || wrongSketchUnit
         || consumers.length !== 1 || definition?.manufacturing?.process !== "cnc";
     });
     if (new Set(project.drawing_annotations.map((item) => item.annotation_id)).size !== project.drawing_annotations.length

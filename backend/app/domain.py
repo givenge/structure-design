@@ -896,17 +896,19 @@ class Sketch(StrictModel):
         return self
 
 
-def _arc_radius_profile(sketch, constraint):
-    if sketch.plane != "XY" or constraint.kind != "radius":
+def _arc_dimension_profile(sketch, constraint):
+    if sketch.plane != "XY" or constraint.kind not in ("radius", "arc_angle"):
         return False
     profile = [item for item in sketch.entities if not item.construction]
     arcs = [item for item in profile if item.type == "arc"]
     lines = [item for item in profile if item.type == "line"]
-    radii = [item for item in sketch.constraints if item.kind == "radius"]
+    dimensions = [item for item in sketch.constraints if item.kind in ("radius", "arc_angle")]
     joins = [item for item in sketch.constraints if item.kind == "coincident"]
     if (len(profile) != 2 or len(arcs) != 1 or len(lines) != 1
-            or len(radii) != 1 or radii[0].constraint_id != constraint.constraint_id
-            or len(joins) != 2 or len(sketch.constraints) != 3
+            or not 1 <= len(dimensions) <= 2
+            or len({item.kind for item in dimensions}) != len(dimensions)
+            or constraint.constraint_id not in {item.constraint_id for item in dimensions}
+            or len(joins) != 2 or len(sketch.constraints) != 2 + len(dimensions)
             or any(set(item.entity_ids) != {arcs[0].entity_id, lines[0].entity_id} for item in joins)):
         return False
     return (math.dist(arcs[0].start, lines[0].start) <= 1e-7
@@ -1110,13 +1112,17 @@ class Project(StrictModel):
                                          for item in sketch.constraints))
                 arc_target = (constraint is not None and entity is not None and entity.type == "arc"
                               and len(consumers) == 1 and consumers[0].type == "cut"
-                              and _arc_radius_profile(sketch, constraint))
+                              and constraint.kind == "radius" and _arc_dimension_profile(sketch, constraint))
+                arc_angle_target = (constraint is not None and entity is not None and entity.type == "arc"
+                                    and len(consumers) == 1 and consumers[0].type == "cut"
+                                    and constraint.kind == "arc_angle"
+                                    and _arc_dimension_profile(sketch, constraint))
                 if (consumer_definition is None or consumer_definition.manufacturing is None
                         or consumer_definition.manufacturing.process != "cnc" or sketch.plane != "XY"
                         or not sketch.constraints or not (line_target or distance_target or angle_target
-                                                          or circle_target or arc_target)):
-                    raise ValueError("Sketch annotations require a CNC rectangular dimension, circle or arc radius target")
-                is_angle = constraint.kind == "angle"
+                                                          or circle_target or arc_target or arc_angle_target)):
+                    raise ValueError("Sketch annotations require a CNC rectangular dimension, circle or arc radius/angle target")
+                is_angle = constraint.kind in ("angle", "arc_angle")
                 if annotation.kind != ("angular" if is_angle else "linear") or annotation.symbol is not None or annotation.datum_ids:
                     raise ValueError("Sketch annotations support linear lengths, distances/radii or angular constraints")
             if (annotation.kind == "angular") != is_angle:
