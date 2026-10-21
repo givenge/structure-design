@@ -1068,16 +1068,20 @@ class Project(StrictModel):
                                        if len(consumers) == 1 and consumers[0].target_definition_id else None)
                 profile = ([item for item in sketch.entities if not item.construction] if sketch else [])
                 line_ids = {item.entity_id for item in profile if item.type == "line"}
-                linear_constraints = (bool(sketch and sketch.constraints)
-                                      and all(item.kind in ("length", "distance") and item.value is not None
+                dimension_constraints = (bool(sketch and sketch.constraints)
+                                         and all(item.kind in ("length", "distance", "angle") and item.value is not None
                                               for item in sketch.constraints))
                 line_target = (constraint is not None and constraint.kind == "length" and entity is not None
                                and entity.type == "line" and consumers and consumers[0].type == "cut"
-                               and linear_constraints)
+                               and dimension_constraints)
                 distance_target = (constraint is not None and constraint.kind == "distance"
                                    and len(profile) == 4 and len(line_ids) == 4
                                    and set(constraint.entity_ids) <= line_ids and consumers
-                                   and consumers[0].type == "cut" and linear_constraints)
+                                   and consumers[0].type == "cut" and dimension_constraints)
+                angle_target = (constraint is not None and constraint.kind == "angle"
+                                and len(profile) == 4 and len(line_ids) == 4
+                                and set(constraint.entity_ids) <= line_ids and consumers
+                                and consumers[0].type == "cut" and dimension_constraints)
                 circle_target = (constraint is not None and constraint.kind == "radius" and entity is not None
                                  and entity.type == "circle" and len(profile) == 1 and profile[0] == entity
                                  and all(item.kind == "radius" and item.entity_ids == [entity.entity_id]
@@ -1087,11 +1091,11 @@ class Project(StrictModel):
                                          for item in sketch.constraints))
                 if (consumer_definition is None or consumer_definition.manufacturing is None
                         or consumer_definition.manufacturing.process != "cnc" or sketch.plane != "XY"
-                        or not sketch.constraints or not (line_target or distance_target or circle_target)):
-                    raise ValueError("Sketch annotations require a CNC rectangular length/distance or single-circle radius target")
-                if annotation.kind != "linear" or annotation.symbol is not None or annotation.datum_ids:
-                    raise ValueError("Sketch dimensional annotations support only linear tolerances")
-                is_angle = False
+                        or not sketch.constraints or not (line_target or distance_target or angle_target or circle_target)):
+                    raise ValueError("Sketch annotations require a CNC rectangular dimension or single-circle radius target")
+                is_angle = constraint.kind == "angle"
+                if annotation.kind != ("angular" if is_angle else "linear") or annotation.symbol is not None or annotation.datum_ids:
+                    raise ValueError("Sketch annotations support linear lengths, distances/radii or angular constraints")
             if (annotation.kind == "angular") != is_angle:
                 raise ValueError("Drawing annotation units must match the referenced target")
             if annotation.kind == "geometric" and annotation.feature_id is not None:

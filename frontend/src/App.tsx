@@ -2568,14 +2568,29 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
         lines = profile.length === 4 && profile.every((entity) => entity.type === "line"),
         lineEntities = new Map(profile.filter((entity) => entity.type === "line")
           .map((entity) => [entity.entity_id, entity])),
-        linearConstraints = sketch.constraints.length > 0 && sketch.constraints.every((item) =>
-          (item.kind === "length" || item.kind === "distance") && item.value !== null),
+        dimensionConstraints = sketch.constraints.length > 0 && sketch.constraints.every((item) =>
+          (item.kind === "length" || item.kind === "distance" || item.kind === "angle") && item.value !== null),
+        angleMatches = (constraint: typeof sketch.constraints[number]) => {
+          if (constraint.kind !== "angle" || constraint.entity_ids.length !== 2 || constraint.value === null) return false;
+          const [first, second] = constraint.entity_ids.map((id) => lineEntities.get(id));
+          if (!first || !second) return false;
+          const shared = [first.start, first.end].flatMap((a) => [second.start, second.end]
+            .filter((b) => Math.hypot(a[0] - b[0], a[1] - b[1]) <= 1e-7));
+          if (shared.length !== 1) return false;
+          const v1 = [first.end[0] - first.start[0], first.end[1] - first.start[1]],
+            v2 = [second.end[0] - second.start[0], second.end[1] - second.start[1]];
+          // Match CadQuery's signed angle from the second line back to the first.
+          const degrees =
+            Math.atan2(v2[0] * v1[1] - v2[1] * v1[0], v1[0] * v2[0] + v1[1] * v2[1]) * 180 / Math.PI,
+            difference = (degrees - constraint.value + 540) % 360 - 180;
+          return Math.abs(difference) <= 1e-5;
+        },
         circle = profile.length === 1 && profile[0].type === "circle" ? profile[0] : undefined;
       if (sketch.plane !== "XY" || !cnc) return [];
       return sketch.constraints.filter((constraint) => {
-        if (lines && linearConstraints && consumer?.type === "cut" && constraint.kind === "length")
+        if (lines && dimensionConstraints && consumer?.type === "cut" && constraint.kind === "length")
           return profile.some((entity) => entity.entity_id === constraint.entity_ids[0]);
-        if (lines && linearConstraints && consumer?.type === "cut" && constraint.kind === "distance"
+        if (lines && dimensionConstraints && consumer?.type === "cut" && constraint.kind === "distance"
           && constraint.entity_ids.length === 2) {
           const positions = constraint.positions ?? [1, 0];
           const points = constraint.entity_ids.map((id, index) => {
@@ -2587,6 +2602,8 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
           return Math.abs(Math.hypot(dx, dy) - constraint.value!) <= Math.max(1e-4, constraint.value! * 1e-7)
             && (Math.abs(dx) <= 1e-7 || Math.abs(dy) <= 1e-7);
         }
+        if (lines && dimensionConstraints && consumer?.type === "cut" && constraint.kind === "angle")
+          return angleMatches(constraint);
         return !!circle && constraint.kind === "radius" && constraint.value !== null
           && constraint.entity_ids[0] === circle.entity_id && sketch.constraints.length > 0
           && sketch.constraints.every((item) => item.kind === "radius"
@@ -2603,13 +2620,14 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
     targetFeature = targetMode === "sketch_constraint" ? selectedSketchTarget?.feature : feature,
     definition = project.part_definitions.find((item) => item.definition_id === targetFeature?.target_definition_id),
     datums = definition?.datums.filter((item) => item.status === "valid") ?? [],
-    annotationKind = targetMode === "sketch_constraint" ? "linear" : kind,
+    annotationKind = targetMode === "sketch_constraint"
+      ? selectedSketchTarget?.constraint.kind === "angle" ? "angular" : "linear" : kind,
     requiresDatum = annotationKind === "geometric" && symbol !== "flatness";
 
   return (
     <Modal title="图纸公差与 GD&T" onClose={onClose}>
       <div className="modal-content">
-        <p className="drawing-annotation-note">记录你明确提供的值与来源；尺寸可引用特征参数或 CNC 草图线长/定位间距/半径约束，几何公差可引用已定义基准；不自动推断或验算制造要求。</p>
+        <p className="drawing-annotation-note">记录你明确提供的值与来源；尺寸可引用特征参数或 CNC 草图线长/定位间距/夹角/半径约束，几何公差可引用已定义基准；不自动推断或验算制造要求。</p>
         <form onSubmit={async (event) => {
           event.preventDefault();
           if (targetMode === "feature_parameter" && !selectedParameter) return;
@@ -2679,8 +2697,9 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
               草图约束
               <select value={selectedSketchTarget?.constraint.constraint_id ?? ""} onChange={(event) => setConstraintId(event.target.value)}>
                 {sketchConstraints.map((item) => <option key={item.constraint.constraint_id} value={item.constraint.constraint_id}>
-                  {item.constraint.kind === "radius" ? "半径" : item.constraint.kind === "distance" ? "定位间距" : "线长"}
-                  · {item.constraint.entity_ids.join(" / ")} · {item.constraint.value} mm
+                  {item.constraint.kind === "angle" ? "夹角" : item.constraint.kind === "radius" ? "半径"
+                    : item.constraint.kind === "distance" ? "定位间距" : "线长"}
+                  · {item.constraint.entity_ids.join(" / ")} · {item.constraint.value}{item.constraint.kind === "angle" ? "°" : " mm"}
                 </option>)}
               </select>
             </label>

@@ -16,7 +16,7 @@ matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.font_manager import FontProperties
-from matplotlib.patches import Circle, FancyBboxPatch, Polygon, Rectangle
+from matplotlib.patches import Arc, Circle, FancyBboxPatch, Polygon, Rectangle
 
 
 FONT_PATHS = (
@@ -152,6 +152,39 @@ def _distance_dimension(ax, paths, points, label, font):
     ax.set_ylim(min(min(ys), q1[1], q2[1]) - margin, max(max(ys), q1[1], q2[1]) + margin)
 
 
+def _angle_dimension(ax, paths, geometry, label, font):
+    vertex, first, second, _ = geometry
+    angles = [math.degrees(math.atan2(point[1] - vertex[1], point[0] - vertex[0]))
+              for point in (first, second)]
+    sweep = (angles[1] - angles[0]) % 360
+    if sweep > 180:
+        angles.reverse()
+        sweep = 360 - sweep
+    radius = min(math.dist(vertex, first), math.dist(vertex, second)) * 0.28
+    ax.add_patch(Arc(vertex, 2 * radius, 2 * radius, theta1=angles[0], theta2=angles[0] + sweep,
+                     linewidth=0.7, color="#334b5b"))
+    for angle, direction in ((angles[0], 1), (angles[0] + sweep, -1)):
+        theta = math.radians(angle)
+        point = (vertex[0] + radius * math.cos(theta), vertex[1] + radius * math.sin(theta))
+        tangent = (-direction * math.sin(theta), direction * math.cos(theta))
+        tail = (point[0] - tangent[0] * radius * 0.12, point[1] - tangent[1] * radius * 0.12)
+        ax.annotate("", point, tail,
+                    arrowprops={"arrowstyle": "->", "linewidth": 0.6, "color": "#334b5b"})
+    middle = math.radians(angles[0] + sweep / 2)
+    text_point = (vertex[0] + radius * 1.45 * math.cos(middle),
+                  vertex[1] + radius * 1.45 * math.sin(middle))
+    rotation = math.degrees(middle)
+    if rotation > 90 or rotation < -90:
+        rotation += 180
+    ax.text(*text_point, label, ha="center", va="center", rotation=rotation,
+            rotation_mode="anchor", fontsize=7, fontproperties=font, color="#334b5b")
+    xs = [x for path in paths for x, _ in path]
+    ys = [y for path in paths for _, y in path]
+    margin = max(max(xs) - min(xs), max(ys) - min(ys)) * 0.2
+    ax.set_xlim(min(xs) - margin, max(xs) + margin)
+    ax.set_ylim(min(ys) - margin, max(ys) + margin)
+
+
 def _scale_label(scale):
     return f"{scale:g}:1" if scale >= 1 else f"1:{1 / scale:.2f}".rstrip("0").rstrip(".")
 
@@ -258,9 +291,11 @@ def _drawing_annotation_rows(project, projection_status=None):
                            and value.get("parameters", {}).get("sketch_id") == sketch["sketch_id"])
             owner_names = owners.get(feature["feature_id"], [])
             owner = owner_names[0] if owner_names else definitions.get(feature.get("target_definition_id"), {}).get("name", "项目特征")
-            dimension_kind = {"radius": "半径", "distance": "定位间距"}.get(constraint["kind"], "线长")
+            dimension_kind = {"radius": "半径", "distance": "定位间距", "angle": "夹角"}.get(
+                constraint["kind"], "线长")
+            dimension_unit = "°" if constraint["kind"] == "angle" else "mm"
             target = (f"{sketch['name']} · {constraint['constraint_id']} · "
-                      f"{','.join(constraint['entity_ids'])} · {dimension_kind} {constraint['value']:g} mm")
+                      f"{','.join(constraint['entity_ids'])} · {dimension_kind} {constraint['value']:g} {dimension_unit}")
             if len(owner_names) > 1:
                 owner += f" 等{len(owner_names)}个实例"
         unit = "°" if item["kind"] == "angular" else "mm"
@@ -435,6 +470,32 @@ def _sketch_distance_points(sketch, constraint):
     return points
 
 
+def _sketch_angle_geometry(sketch, constraint):
+    if constraint.get("kind") != "angle" or len(constraint.get("entity_ids", [])) != 2:
+        return None
+    lines = {item["entity_id"]: item for item in sketch.get("entities", [])
+             if item.get("type") == "line" and not item.get("construction")}
+    first, second = (lines.get(entity_id) for entity_id in constraint["entity_ids"])
+    if first is None or second is None or constraint.get("value") is None:
+        return None
+    shared = [(a, b) for a in (first["start"], first["end"]) for b in (second["start"], second["end"])
+              if math.dist(a, b) <= 1e-7]
+    if len(shared) != 1:
+        return None
+    vertex = shared[0][0]
+    ray1 = next(point for point in (first["start"], first["end"]) if math.dist(point, vertex) > 1e-7)
+    ray2 = next(point for point in (second["start"], second["end"]) if math.dist(point, vertex) > 1e-7)
+    v1 = (first["end"][0] - first["start"][0], first["end"][1] - first["start"][1])
+    v2 = (second["end"][0] - second["start"][0], second["end"][1] - second["start"][1])
+    # CadQuery defines its signed angle from the second line direction back to the first.
+    directed = math.degrees(math.atan2(v2[0] * v1[1] - v2[1] * v1[0], v1[0] * v2[0] + v1[1] * v2[1]))
+    if abs(math.remainder(directed - constraint["value"], 360)) > 1e-5:
+        return None
+    r1, r2 = (ray1[0] - vertex[0], ray1[1] - vertex[1]), (ray2[0] - vertex[0], ray2[1] - vertex[1])
+    included = abs(math.degrees(math.atan2(r1[0] * r2[1] - r1[1] * r2[0], r1[0] * r2[0] + r1[1] * r2[1])))
+    return vertex, ray1, ray2, included
+
+
 def _sketch_rectangle_faces(solid, feature, sketch, instance, instances):
     if sketch.get("plane") != "XY":
         return None
@@ -452,6 +513,9 @@ def _sketch_rectangle_faces(solid, feature, sketch, instance, instances):
                 return None
         elif constraint.get("kind") == "distance":
             if _sketch_distance_points(sketch, constraint) is None:
+                return None
+        elif constraint.get("kind") == "angle":
+            if _sketch_angle_geometry(sketch, constraint) is None:
                 return None
         else:
             return None
@@ -586,7 +650,8 @@ def _step_dimension_annotations(project, step_shape):
                 statuses[annotation["annotation_id"]] = "仅参数索引：草图约束没有唯一的当前切削实体"
                 continue
             feature = consumers[0]
-            parameter = sketch_constraint.get("kind") if sketch_constraint.get("kind") in ("radius", "distance") else "length"
+            parameter = (sketch_constraint.get("kind") if sketch_constraint.get("kind")
+                         in ("radius", "distance", "angle") else "length")
             value = sketch_constraint.get("value")
             projection_annotation = {**annotation, "feature_id": feature["feature_id"],
                                      "parameter": parameter, "sketch_constraint": sketch_constraint,
@@ -600,11 +665,13 @@ def _step_dimension_annotations(project, step_shape):
                           and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
         is_sketch_cut = (feature.get("type") in ("cut", "hole")
                          and (parameter == "length" or sketch_constraint is not None
-                              and parameter in ("radius", "distance"))
+                              and parameter in ("radius", "distance", "angle"))
                          and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
+        is_sketch_angle = sketch_constraint is not None and parameter == "angle" and feature.get("type") == "cut" and is_sketch_cut
         reason = "仅参数索引：当前没有该参数的 STEP 尺寸映射"
         candidates = []
-        if annotation.get("kind") == "linear" and (is_overall or is_pocket or is_counterbore or is_sketch_cut):
+        if ((annotation.get("kind") == "linear" and (is_overall or is_pocket or is_counterbore or is_sketch_cut))
+                or (annotation.get("kind") == "angular" and is_sketch_angle)):
             owner_parts = [part for part in parts if feature["feature_id"] in part.get("feature_ids", [])
                            and part.get("kind") in ("manufactured", "purchased")
                            and (not (is_pocket or is_counterbore or is_sketch_cut)
@@ -731,8 +798,31 @@ def _step_dimension_annotations(project, step_shape):
                                               max(ys_profile) - min(ys_profile))
                                 axis, direction = 0, (0, 0, 1)
                                 view_name, subshape_kind = "俯视 / XY 草图定位间距", "sketch-rect-distance"
+                            elif sketch_constraint.get("kind") == "angle":
+                                faces = _sketch_rectangle_faces(solid, feature, sketch,
+                                                                instances.get(part.get("part_id"), {}), instances)
+                                angle_geometry = _sketch_angle_geometry(sketch, sketch_constraint)
+                                translation = _instance_translation(instances.get(part.get("part_id"), {}), instances)
+                                if faces is None or angle_geometry is None or translation is None:
+                                    reason = "仅参数索引：草图夹角端点不能唯一匹配 STEP 矩形轮廓"
+                                    break
+                                subshape = cq.Compound.makeCompound(faces)
+                                origin = sketch.get("origin", [0, 0, 0])
+                                angle_geometry = tuple((origin[0] + point[0] + translation[0],
+                                                        origin[1] + point[1] + translation[1])
+                                                       for point in angle_geometry[:3]) + (angle_geometry[3],)
+                                xs_profile = [point[0] for item in sketch["entities"]
+                                              if item.get("type") == "line"
+                                              for point in (item["start"], item["end"])]
+                                ys_profile = [point[1] for item in sketch["entities"]
+                                              if item.get("type") == "line"
+                                              for point in (item["start"], item["end"])]
+                                model_size = (max(xs_profile) - min(xs_profile),
+                                              max(ys_profile) - min(ys_profile))
+                                axis, direction = 0, (0, 0, 1)
+                                view_name, subshape_kind = "俯视 / XY 草图角度", "sketch-rect-angle"
                             else:
-                                reason = "仅参数索引：当前只映射矩形线长/轴向间距或完整圆半径约束"
+                                reason = "仅参数索引：当前只映射矩形线长/间距/相交线角度或完整圆半径约束"
                                 break
                         else:
                             subshape = _sketch_hole_face(solid, feature, sketch,
@@ -793,6 +883,8 @@ def _step_dimension_annotations(project, step_shape):
                         "sketch_constraint": sketch_constraint,
                         **({"constraint_points": constraint_points} if sketch_constraint is not None
                            and sketch_constraint.get("kind") == "distance" else {}),
+                        **({"angle_geometry": angle_geometry} if sketch_constraint is not None
+                           and sketch_constraint.get("kind") == "angle" else {}),
                         "shape": subshape, "axis": axis, "spans": spans, "paths": paths,
                         "view_name": view_name, "model_size": model_size,
                         "subshape_kind": ("pocket-bottom" if is_pocket else
@@ -1127,15 +1219,20 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         value = constraint["value"]
         target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
                   f"{' / '.join(constraint['entity_ids'])} 定位间距 {value:g} ±{annotation['value']:g} mm")
+    elif constraint.get("kind") == "angle":
+        value = detail["angle_geometry"][3]
+        target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
+                  f"{' / '.join(constraint['entity_ids'])} 夹角 {value:g}° ±{annotation['value']:g}°")
     else:
         value = constraint["value"]
         target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
                   f"{constraint['entity_ids'][0]} 长度 {value:g} ±{annotation['value']:g} mm")
     radius_detail = detail.get("subshape_kind") == "sketch-hole-radius"
     distance_detail = detail.get("subshape_kind") == "sketch-rect-distance"
+    angle_detail = detail.get("subshape_kind") == "sketch-rect-angle"
     if radius_detail:
         horizontal = vertical = target
-    elif distance_detail:
+    elif distance_detail or angle_detail:
         horizontal = vertical = target
     elif detail.get("subshape_kind") == "sketch-rect-profile":
         horizontal = target if detail["axis"] == 0 else f"STEP 外形 X {detail['model_size'][0]:g} mm"
@@ -1182,6 +1279,9 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     elif distance_detail:
         _distance_dimension(ax, detail["paths"], detail["constraint_points"],
                             f"{value:g} ±{annotation['value']:g} mm", font)
+    elif angle_detail:
+        _angle_dimension(ax, detail["paths"], detail["angle_geometry"],
+                         f"{value:g}° ±{annotation['value']:g}°", font)
     else:
         _dimension(ax, detail["paths"], horizontal, vertical, font)
     ax.set_aspect("equal", adjustable="box")

@@ -385,8 +385,9 @@ export const drawingAnnotationSchema = z.object({
   if (featureTarget === sketchTarget || (!!annotation.feature_id !== !!annotation.parameter)
     || (!!annotation.sketch_id !== !!annotation.constraint_id))
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "必须且只能引用一个特征参数或草图约束" });
-  if (sketchTarget && (annotation.kind !== "linear" || annotation.symbol !== null || annotation.datum_ids.length > 0))
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "草图尺寸约束只支持线性公差" });
+  if (sketchTarget && ((annotation.kind !== "linear" && annotation.kind !== "angular")
+    || annotation.symbol !== null || annotation.datum_ids.length > 0))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "草图尺寸约束只支持线性或角度公差" });
   if ((annotation.kind === "geometric") !== (annotation.symbol !== null)
     || (annotation.kind !== "geometric" && annotation.datum_ids.length > 0)
     || (annotation.symbol === "flatness" && annotation.datum_ids.length > 0)
@@ -499,13 +500,16 @@ export const projectSchema = z
       const profile = sketch?.entities.filter((entry) => !entry.construction) ?? [];
       const lines = new Map(profile.filter((entry) => entry.type === "line").map((entry) => [entry.entity_id, entry]));
       const rectangle = profile.length === 4 && lines.size === 4;
-      const linearConstraints = sketch?.constraints.length !== 0
-        && sketch?.constraints.every((entry) => (entry.kind === "length" || entry.kind === "distance")
+      const dimensionConstraints = sketch?.constraints.length !== 0
+        && sketch?.constraints.every((entry) => (entry.kind === "length" || entry.kind === "distance" || entry.kind === "angle")
           && entry.value !== null);
       const lineTarget = constraint?.kind === "length" && constraint.value !== null && entity?.type === "line"
-        && consumers[0]?.type === "cut" && linearConstraints;
+        && consumers[0]?.type === "cut" && dimensionConstraints;
       const distanceTarget = constraint?.kind === "distance" && constraint.value !== null
-        && consumers[0]?.type === "cut" && rectangle && linearConstraints
+        && consumers[0]?.type === "cut" && rectangle && dimensionConstraints
+        && constraint.entity_ids.length === 2 && constraint.entity_ids.every((id) => lines.has(id));
+      const angleTarget = constraint?.kind === "angle" && constraint.value !== null
+        && consumers[0]?.type === "cut" && rectangle && dimensionConstraints
         && constraint.entity_ids.length === 2 && constraint.entity_ids.every((id) => lines.has(id));
       const circle = profile.length === 1 && profile[0].type === "circle" ? profile[0] : undefined;
       const closeRadius = (value: number | null, target: number | null) => value !== null && target !== null
@@ -515,7 +519,9 @@ export const projectSchema = z
         && sketch?.constraints.length !== 0
         && sketch?.constraints.every((entry) => entry.kind === "radius"
           && entry.entity_ids[0] === circle?.entity_id && closeRadius(entry.value, constraint.value));
-      return !sketch || sketch.plane !== "XY" || !constraint || !(lineTarget || distanceTarget || circleTarget)
+      const wrongSketchUnit = constraint !== undefined && (constraint.kind === "angle") !== (item.kind === "angular");
+      return !sketch || sketch.plane !== "XY" || !constraint
+        || !(lineTarget || distanceTarget || angleTarget || circleTarget) || wrongSketchUnit
         || consumers.length !== 1 || definition?.manufacturing?.process !== "cnc";
     });
     if (new Set(project.drawing_annotations.map((item) => item.annotation_id)).size !== project.drawing_annotations.length

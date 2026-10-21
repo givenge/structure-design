@@ -7,7 +7,8 @@ from fastapi.testclient import TestClient
 
 from app.artifact_files import file_record
 from app.drawing import (_draw_feature_detail, _draw_step_dimension_page, _drawing_annotation_rows,
-                         _drawing_schedules, _feature_detail_pages, _font, _sketch_distance_points,
+                         _drawing_schedules, _feature_detail_pages, _font, _sketch_angle_geometry,
+                         _sketch_distance_points,
                          _step_dimension_annotations, create_drawing_pdf)
 import matplotlib.pyplot as plt
 from matplotlib.font_manager import FontProperties
@@ -25,6 +26,22 @@ def test_sketch_distance_projection_only_accepts_axis_aligned_rectangle_points()
     }) == ((0.0, 2.0), (5.0, 2.0))
     assert _sketch_distance_points(sketch, {
         "kind": "distance", "entity_ids": ["left", "right"], "value": math.sqrt(41), "positions": [0, 1],
+    }) is None
+
+
+def test_sketch_angle_projection_uses_the_solver_direction_and_shared_corner():
+    sketch = {"entities": [
+        {"entity_id": "bottom", "type": "line", "start": [0, 0], "end": [5, 0]},
+        {"entity_id": "right", "type": "line", "start": [5, 0], "end": [5, 4]},
+    ]}
+    geometry = _sketch_angle_geometry(sketch, {
+        "kind": "angle", "entity_ids": ["bottom", "right"], "value": -90,
+    })
+    assert geometry is not None
+    assert tuple(tuple(point) for point in geometry[:3]) == ((5, 0), (0, 0), (5, 4))
+    assert geometry[3] == pytest.approx(90)
+    assert _sketch_angle_geometry(sketch, {
+        "kind": "angle", "entity_ids": ["bottom", "right"], "value": 90,
     }) is None
 
 

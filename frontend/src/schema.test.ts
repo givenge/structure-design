@@ -95,6 +95,15 @@ describe("versioned CAD response boundary", () => {
       source_kind: "user_instruction", source_reference: "用户指定 ±0.1 mm",
     }];
     expect(parseProject(project).drawing_annotations[0].constraint_id).toBe("position");
+    project.sketches[1].constraints.push({
+      constraint_id: "angle", kind: "angle", entity_ids: ["bottom", "right"], value: -90, positions: null,
+    });
+    project.drawing_annotations = [{
+      annotation_id: "slot-angle-tolerance", sketch_id: "slot-sketch", constraint_id: "angle",
+      kind: "angular", value: 1, symbol: null, datum_ids: [],
+      source_kind: "user_instruction", source_reference: "用户指定 ±1°",
+    }];
+    expect(parseProject(project).drawing_annotations[0].kind).toBe("angular");
   });
   it("parses list-valued loft feature parameters for the generic editor", () => {
     const feature = featureSchema.parse({

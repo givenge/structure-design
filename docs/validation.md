@@ -619,3 +619,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **14 passed / 1 Starlette/httpx 弃用提醒 / 29.90s**；真实多工艺 STEP 与完整 PDF `sh scripts/test-backend.sh -q backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 27.71s**。`cd frontend && npm test -- --run` → **141 passed / 5 files / 0.538s**；`cd frontend && npm run build` → TypeScript/Vite通过 / 1.21s，主 JS 1008.16kB / gzip270.03kB，保留既有 >500kB 提醒。`git diff --check` 通过；本次未重跑完整 `make test`。
 - `.artifacts/pdf-qa/cnc-sketch-distance.pdf` 为 1 页 A3（1190.88×841.68 pt，50,148 bytes）。PNG 目视复核两条实测草图端点、尺寸界线、双向箭头、5 mm、公差、来源、STEP SHA/修订、比例和排版；样例 PDF/PNG/STEP 仅在忽略的 `.artifacts/pdf-qa/`。
 - P7.4 仍为 `[ ]`。当前不支持斜向草图距离、旋转祖先、不同 profile 类型、圆弧半径或完整 GD&T 几何验算；不能证明唯一映射时只保留来源索引。下一步评估矩形 XY profile `SketchConstraint.angle` 的角度公差投影。
+
+## 2026-10-22：P7.4 矩形草图夹角 STEP 内角弧（进行中）
+
+- 草图公差目标支持唯一 CNC `cut` 使用的矩形 XY profile `SketchConstraint.angle`。仅接受共用一个端点的两条 profile 直线；有向角按当前 sketch solver 的方向约定校验，且草图全部 length/distance/angle 约束须可验证。映射到 STEP 前仍需四个侧壁唯一对应矩形边界、面积、切深和实例坐标。其他线对、弧、无法满足的角度和多轮廓目标不生成角弧。
+- A3 页从已匹配的 STEP 矩形俯视轮廓出发，在共用 STEP 角点画内角弧与双箭头，并显示几何内角度数/用户给定角度公差。测试草图的有向约束为 −90°，输出几何内角为 90°；两个平移 CNC 实例分别映射，PDF 完整导出和页数校验通过。来源索引仍显示原始有向约束值，工程尺寸页显示物理内角。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **15 passed / 1 Starlette/httpx 弃用提醒 / 29.86s**；真实多工艺 STEP 与完整 PDF `sh scripts/test-backend.sh -q backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 26.70s**；`cd frontend && npm test -- --run` → **141 passed / 5 files / 0.528s**；`cd frontend && npm run build` → TypeScript/Vite通过 / 1.28s，主 JS 1009.18kB / gzip270.35kB，保留既有 >500kB 提醒。`git diff --check` 通过；本次未重跑完整 `make test`。
+- `.artifacts/pdf-qa/cnc-sketch-angle.pdf` 为 1 页 A3（1190.88×841.68 pt，50,198 bytes）。PNG 目视检查弧位于实际 STEP 矩形角点，双箭头、90° ±1°、来源、公差、STEP SHA/修订与比例均可辨识；样例文件仅在忽略的 `.artifacts/pdf-qa/`。
+- P7.4 仍为 `[ ]`。目前只映射相邻直边的矩形内角；圆弧半径、多轮廓、旋转祖先、其他 profile 与完整 GD&T 几何验算未支持。下一步评估 XY CNC 草图弧半径是否能由唯一 STEP 圆柱面可靠映射。
