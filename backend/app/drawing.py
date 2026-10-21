@@ -107,12 +107,16 @@ def _dimension(ax, paths, horizontal_label, vertical_label, font):
     ax.set_ylim(ymin - offset * 2, ymax + offset * 1.2)
 
 
-def _radius_leader(ax, paths, label, font):
-    xs = [x for path in paths for x, _ in path]
-    ys = [y for path in paths for _, y in path]
-    cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
-    radius = ((max(xs) - min(xs)) + (max(ys) - min(ys))) / 4
-    direction = math.cos(math.radians(42)), math.sin(math.radians(42))
+def _radius_leader(ax, paths, label, font, geometry=None):
+    if geometry is None:
+        xs = [x for path in paths for x, _ in path]
+        ys = [y for path in paths for _, y in path]
+        cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+        radius = ((max(xs) - min(xs)) + (max(ys) - min(ys))) / 4
+        angle = math.radians(42)
+    else:
+        cx, cy, radius, angle = geometry
+    direction = math.cos(angle), math.sin(angle)
     ax.annotate(label,
                 (cx + radius * direction[0], cy + radius * direction[1]),
                 (cx + radius * 1.55 * direction[0], cy + radius * 1.55 * direction[1]),
@@ -450,6 +454,98 @@ def _sketch_hole_face(solid, feature, sketch, instance, instances):
     return matches[0] if len(matches) == 1 else None
 
 
+def _sketch_arc_radius_geometry(sketch, constraint):
+    if sketch.get("plane") != "XY" or constraint.get("kind") != "radius":
+        return None
+    profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
+    if len(profile) != 2:
+        return None
+    arc = next((item for item in profile if item.get("type") == "arc"), None)
+    chord = next((item for item in profile if item.get("type") == "line"), None)
+    constraints = sketch.get("constraints", [])
+    radii = [item for item in constraints if item.get("kind") == "radius"]
+    joins = [item for item in constraints if item.get("kind") == "coincident"]
+    if (arc is None or chord is None or constraint not in radii or len(radii) != 1 or len(joins) != 2
+            or len(constraints) != 3 or constraint.get("entity_ids") != [arc["entity_id"]]
+            or constraint.get("value") is None
+            or any(set(item.get("entity_ids", [])) != {arc["entity_id"], chord["entity_id"]}
+                   for item in joins)):
+        return None
+    if not (math.dist(arc["start"], chord["start"]) <= 1e-7
+            and math.dist(arc["end"], chord["end"]) <= 1e-7
+            or math.dist(arc["start"], chord["end"]) <= 1e-7
+            and math.dist(arc["end"], chord["start"]) <= 1e-7):
+        return None
+    (x1, y1), (x2, y2), (x3, y3) = arc["start"], arc["through"], arc["end"]
+    determinant = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if abs(determinant) <= 1e-9:
+        return None
+    cx = ((x1 * x1 + y1 * y1) * (y2 - y3)
+          + (x2 * x2 + y2 * y2) * (y3 - y1)
+          + (x3 * x3 + y3 * y3) * (y1 - y2)) / determinant
+    cy = ((x1 * x1 + y1 * y1) * (x3 - x2)
+          + (x2 * x2 + y2 * y2) * (x1 - x3)
+          + (x3 * x3 + y3 * y3) * (x2 - x1)) / determinant
+    start = math.atan2(y1 - cy, x1 - cx)
+    through = math.atan2(y2 - cy, x2 - cx)
+    end = math.atan2(y3 - cy, x3 - cx)
+    ccw_sweep = (end - start) % (2 * math.pi)
+    through_ccw = (through - start) % (2 * math.pi)
+    sweep = ccw_sweep if through_ccw <= ccw_sweep + 1e-9 else ccw_sweep - 2 * math.pi
+    return cx, cy, constraint["value"], start, sweep
+
+
+def _arc_bounds(cx, cy, radius, start, sweep):
+    angles = [start, start + sweep]
+    for angle in (0, math.pi / 2, math.pi, 3 * math.pi / 2):
+        distance = ((angle - start) % (2 * math.pi) if sweep > 0
+                    else (start - angle) % (2 * math.pi))
+        if distance <= abs(sweep) + 1e-9:
+            angles.append(angle)
+    points = [(cx + radius * math.cos(angle), cy + radius * math.sin(angle)) for angle in angles]
+    return min(x for x, _ in points), min(y for _, y in points), max(x for x, _ in points), max(y for _, y in points)
+
+
+def _sketch_arc_radius_face(solid, feature, sketch, instance, instances, constraint):
+    geometry = _sketch_arc_radius_geometry(sketch, constraint)
+    translation = _instance_translation(instance, instances)
+    if geometry is None or translation is None:
+        return None
+    cx, cy, radius, start, sweep = geometry
+    origin = sketch.get("origin", [0, 0, 0])
+    cx, cy = origin[0] + cx + translation[0], origin[1] + cy + translation[1]
+    z_start = origin[2] + translation[2]
+    z_end = z_start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
+    zmin, zmax = min(z_start, z_end), max(z_start, z_end)
+    xmin, ymin, xmax, ymax = _arc_bounds(cx, cy, radius, start, sweep)
+    expected = (xmin, ymin, zmin, xmax, ymax, zmax)
+    matches = []
+    for face in solid.Faces():
+        if face.geomType() != "CYLINDER":
+            continue
+        try:
+            cylinder = face._geomAdaptor().Cylinder()
+            axis = cylinder.Axis()
+            location = axis.Location()
+            if (not math.isclose(cylinder.Radius(), radius, rel_tol=1e-7, abs_tol=1e-4)
+                    or abs(abs(axis.Direction().Z()) - 1) > 1e-7
+                    or not math.isclose(location.X(), cx, rel_tol=0, abs_tol=1e-4)
+                    or not math.isclose(location.Y(), cy, rel_tol=0, abs_tol=1e-4)
+                    or not math.isclose(face.Area(), radius * abs(sweep) * feature["parameters"]["length"],
+                                        rel_tol=1e-7, abs_tol=1e-4)):
+                continue
+        except Exception:
+            continue
+        box = face.BoundingBox()
+        actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
+        if all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4) for a, b in zip(actual, expected)):
+            matches.append(face)
+    if len(matches) != 1:
+        return None
+    angle = start + sweep / 2
+    return matches[0], (cx, cy, radius, angle), (xmax - xmin, ymax - ymin)
+
+
 def _sketch_distance_points(sketch, constraint):
     if constraint.get("kind") != "distance" or len(constraint.get("entity_ids", [])) != 2:
         return None
@@ -768,14 +864,29 @@ def _step_dimension_annotations(project, step_shape):
                                 direction, view_name = (0, 0, 1), "俯视 / XY 草图尺寸约束"
                                 subshape_kind = "sketch-rect-profile"
                             elif sketch_constraint.get("kind") == "radius":
-                                subshape = _sketch_hole_face(solid, feature, sketch,
-                                                             instances.get(part.get("part_id"), {}), instances)
-                                if subshape is None:
-                                    reason = "仅参数索引：圆半径、位置和轴向范围不能唯一匹配 STEP 圆柱"
+                                entity = next((item for item in sketch["entities"]
+                                               if item["entity_id"] == sketch_constraint["entity_ids"][0]), None)
+                                if entity is not None and entity.get("type") == "circle":
+                                    subshape = _sketch_hole_face(solid, feature, sketch,
+                                                                 instances.get(part.get("part_id"), {}), instances)
+                                    if subshape is None:
+                                        reason = "仅参数索引：圆半径、位置和轴向范围不能唯一匹配 STEP 圆柱"
+                                        break
+                                    model_size = (2 * value, 2 * value)
+                                    view_name, subshape_kind = "俯视 / XY 草图圆半径", "sketch-hole-radius"
+                                elif entity is not None and entity.get("type") == "arc" and feature.get("type") == "cut":
+                                    mapped = _sketch_arc_radius_face(
+                                        solid, feature, sketch, instances.get(part.get("part_id"), {}),
+                                        instances, sketch_constraint)
+                                    if mapped is None:
+                                        reason = "仅参数索引：圆弧中心、半径、扫角和轴向范围不能唯一匹配 STEP 圆柱面"
+                                        break
+                                    subshape, radius_geometry, model_size = mapped
+                                    view_name, subshape_kind = "俯视 / XY 草图圆弧半径", "sketch-arc-radius"
+                                else:
+                                    reason = "仅参数索引：半径约束不是当前支持的圆或圆弧"
                                     break
-                                model_size = (2 * value, 2 * value)
                                 axis, direction = 0, (0, 0, 1)
-                                view_name, subshape_kind = "俯视 / XY 草图圆半径", "sketch-hole-radius"
                             elif sketch_constraint.get("kind") == "distance":
                                 faces = _sketch_rectangle_faces(solid, feature, sketch,
                                                                 instances.get(part.get("part_id"), {}), instances)
@@ -885,6 +996,9 @@ def _step_dimension_annotations(project, step_shape):
                            and sketch_constraint.get("kind") == "distance" else {}),
                         **({"angle_geometry": angle_geometry} if sketch_constraint is not None
                            and sketch_constraint.get("kind") == "angle" else {}),
+                        **({"radius_geometry": radius_geometry} if sketch_constraint is not None
+                           and sketch_constraint.get("kind") == "radius"
+                           and subshape_kind == "sketch-arc-radius" else {}),
                         "shape": subshape, "axis": axis, "spans": spans, "paths": paths,
                         "view_name": view_name, "model_size": model_size,
                         "subshape_kind": ("pocket-bottom" if is_pocket else
@@ -1227,7 +1341,7 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         value = constraint["value"]
         target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
                   f"{constraint['entity_ids'][0]} 长度 {value:g} ±{annotation['value']:g} mm")
-    radius_detail = detail.get("subshape_kind") == "sketch-hole-radius"
+    radius_detail = detail.get("subshape_kind") in ("sketch-hole-radius", "sketch-arc-radius")
     distance_detail = detail.get("subshape_kind") == "sketch-rect-distance"
     angle_detail = detail.get("subshape_kind") == "sketch-rect-angle"
     if radius_detail:
@@ -1275,7 +1389,8 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         ax.plot([point[0] for point in path], [point[1] for point in path],
                 color="#263f4f", linewidth=0.7)
     if radius_detail:
-        _radius_leader(ax, detail["paths"], f"R{value:g} ±{annotation['value']:g} mm", font)
+        _radius_leader(ax, detail["paths"], f"R{value:g} ±{annotation['value']:g} mm", font,
+                       detail.get("radius_geometry"))
     elif distance_detail:
         _distance_dimension(ax, detail["paths"], detail["constraint_points"],
                             f"{value:g} ±{annotation['value']:g} mm", font)

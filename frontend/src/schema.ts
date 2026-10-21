@@ -519,9 +519,22 @@ export const projectSchema = z
         && sketch?.constraints.length !== 0
         && sketch?.constraints.every((entry) => entry.kind === "radius"
           && entry.entity_ids[0] === circle?.entity_id && closeRadius(entry.value, constraint.value));
+      const arc = profile.length === 2 ? profile.find((entry) => entry.type === "arc") : undefined;
+      const chord = profile.length === 2 ? profile.find((entry) => entry.type === "line") : undefined;
+      const joins = sketch?.constraints.filter((entry) => entry.kind === "coincident") ?? [];
+      const arcRadiusTarget = constraint?.kind === "radius" && constraint.value !== null
+        && entity?.type === "arc" && !!arc && !!chord && entity.entity_id === arc.entity_id
+        && consumers[0]?.type === "cut" && sketch?.constraints.length === 3 && joins.length === 2
+        && sketch.constraints.filter((entry) => entry.kind === "radius").length === 1
+        && joins.every((entry) => entry.entity_ids.length === 2
+          && entry.entity_ids.includes(arc.entity_id) && entry.entity_ids.includes(chord.entity_id))
+        && ((Math.hypot(arc.start[0] - chord.start[0], arc.start[1] - chord.start[1]) <= 1e-7
+          && Math.hypot(arc.end[0] - chord.end[0], arc.end[1] - chord.end[1]) <= 1e-7)
+          || (Math.hypot(arc.start[0] - chord.end[0], arc.start[1] - chord.end[1]) <= 1e-7
+            && Math.hypot(arc.end[0] - chord.start[0], arc.end[1] - chord.start[1]) <= 1e-7));
       const wrongSketchUnit = constraint !== undefined && (constraint.kind === "angle") !== (item.kind === "angular");
       return !sketch || sketch.plane !== "XY" || !constraint
-        || !(lineTarget || distanceTarget || angleTarget || circleTarget) || wrongSketchUnit
+        || !(lineTarget || distanceTarget || angleTarget || circleTarget || arcRadiusTarget) || wrongSketchUnit
         || consumers.length !== 1 || definition?.manufacturing?.process !== "cnc";
     });
     if (new Set(project.drawing_annotations.map((item) => item.annotation_id)).size !== project.drawing_annotations.length

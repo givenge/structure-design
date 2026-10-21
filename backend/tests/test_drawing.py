@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from app.artifact_files import file_record
 from app.drawing import (_draw_feature_detail, _draw_step_dimension_page, _drawing_annotation_rows,
                          _drawing_schedules, _feature_detail_pages, _font, _sketch_angle_geometry,
-                         _sketch_distance_points,
+                         _sketch_arc_radius_geometry, _sketch_distance_points,
                          _step_dimension_annotations, create_drawing_pdf)
 import matplotlib.pyplot as plt
 from matplotlib.font_manager import FontProperties
@@ -43,6 +43,21 @@ def test_sketch_angle_projection_uses_the_solver_direction_and_shared_corner():
     assert _sketch_angle_geometry(sketch, {
         "kind": "angle", "entity_ids": ["bottom", "right"], "value": 90,
     }) is None
+
+
+def test_sketch_arc_radius_requires_one_arc_chord_and_two_endpoint_joins():
+    sketch = {"plane": "XY", "entities": [
+        {"entity_id": "arc", "type": "arc", "start": [2, 0], "through": [0, 2], "end": [-2, 0]},
+        {"entity_id": "chord", "type": "line", "start": [-2, 0], "end": [2, 0]},
+    ], "constraints": [
+        {"constraint_id": "radius", "kind": "radius", "entity_ids": ["arc"], "value": 3},
+        {"constraint_id": "join-a", "kind": "coincident", "entity_ids": ["arc", "chord"]},
+        {"constraint_id": "join-b", "kind": "coincident", "entity_ids": ["chord", "arc"]},
+    ]}
+    assert _sketch_arc_radius_geometry(sketch, sketch["constraints"][0]) == pytest.approx(
+        (0, 0, 3, 0, math.pi))
+    sketch["constraints"].append({"constraint_id": "extra", "kind": "fixed", "entity_ids": ["arc"]})
+    assert _sketch_arc_radius_geometry(sketch, sketch["constraints"][0]) is None
 
 
 def test_drawing_schedules_use_explicit_feature_sketch_and_part_datum_sources():

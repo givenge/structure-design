@@ -627,3 +627,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **15 passed / 1 Starlette/httpx 弃用提醒 / 29.86s**；真实多工艺 STEP 与完整 PDF `sh scripts/test-backend.sh -q backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 26.70s**；`cd frontend && npm test -- --run` → **141 passed / 5 files / 0.528s**；`cd frontend && npm run build` → TypeScript/Vite通过 / 1.28s，主 JS 1009.18kB / gzip270.35kB，保留既有 >500kB 提醒。`git diff --check` 通过；本次未重跑完整 `make test`。
 - `.artifacts/pdf-qa/cnc-sketch-angle.pdf` 为 1 页 A3（1190.88×841.68 pt，50,198 bytes）。PNG 目视检查弧位于实际 STEP 矩形角点，双箭头、90° ±1°、来源、公差、STEP SHA/修订与比例均可辨识；样例文件仅在忽略的 `.artifacts/pdf-qa/`。
 - P7.4 仍为 `[ ]`。目前只映射相邻直边的矩形内角；圆弧半径、多轮廓、旋转祖先、其他 profile 与完整 GD&T 几何验算未支持。下一步评估 XY CNC 草图弧半径是否能由唯一 STEP 圆柱面可靠映射。
+
+## 2026-10-22：P7.4 CNC 草图圆弧半径 STEP 径向引线（进行中）
+
+- `DrawingAnnotation` 草图半径目标现在支持 XY CNC `cut` 使用的单圆弧加弦线闭合轮廓。只接受一个 `SketchConstraint.radius` 和两条弧/弦 `coincident` 约束；约束值可改变源圆弧半径。由源三点确定圆心与有向扫角，在最终同版 STEP 中逐项验证圆柱面的半径、轴向、中心 XY、弧角对应面积、包围盒和切削 Z 范围；任何条件不符或候选面不唯一时保留来源索引，不画引线。
+- 前端草图目标选择与 Pydantic/Zod Project 校验均覆盖该受限轮廓。工程图以 STEP 圆柱俯视投影绘制 R 半径引线，落点取圆弧中角的半径位置。真实混合工艺装配回归将源半径 2 mm 求解到约束半径 3 mm；两个平移 CNC 实例均生成唯一匹配页，完整 PDF 汇总为39页并校验标注来源/状态。
+- 定向后端 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **16 passed / 1 Starlette/httpx 弃用提醒 / 31.20s**；真实多工艺 STEP、双 CNC 实例和完整 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-arc-radius backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 30.15s**。`cd frontend && npm test -- --run` → **141 passed / 5 files / 0.615s**；`cd frontend && npm run build` → TypeScript/Vite通过 / 1.34s，主 JS 1010.81kB、gzip270.80kB，保留既有 >500kB 提醒；`git diff --check` 通过。本轮未重跑完整 `make test`。
+- `.artifacts/pdf-qa/pytest-arc-radius/test_four_manufacturing_proces0/four-process-arc-radius.pdf`：39页 A3（1190.88×841.68 pt，329,008 bytes）。渲染并检查第31页，确认 STEP 半圆弧投影、落在弧中角的 `R3 ±0.1 mm` 箭头、公差来源、修订、STEP SHA 和比例。输出样例与 PNG 均在忽略目录。
+- P7.4 继续保持 `[ ]`。支持范围不包含弧/弦以外实体、额外草图约束、旋转祖先、重复切削或完整 GD&T 几何验算；不能唯一匹配 STEP 圆柱时仍只列参数来源，不说明该用户公差已被验证为制造要求。

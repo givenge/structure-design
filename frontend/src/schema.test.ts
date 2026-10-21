@@ -26,7 +26,7 @@ describe("versioned CAD response boundary", () => {
       ...annotation, feature_id: "cut", parameter: "length",
     })).toThrow("必须且只能引用一个");
   });
-  it("accepts a radius tolerance tied to a CNC hole circle constraint", () => {
+  it("accepts radius tolerances tied to CNC circle and circular-arc constraints", () => {
     const project = projectFixture();
     project.geometry = null;
     project.step_imports = [{
@@ -104,6 +104,31 @@ describe("versioned CAD response boundary", () => {
       source_kind: "user_instruction", source_reference: "用户指定 ±1°",
     }];
     expect(parseProject(project).drawing_annotations[0].kind).toBe("angular");
+    project.features.push({
+      feature_id: "cnc-arc-cut", name: "半圆切口", type: "cut",
+      parameters: { sketch_id: "arc-sketch", length: 10, reverse: false }, depends_on: [],
+      target_definition_id: "cnc-part", status: "valid", diagnostics: [],
+      created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
+    });
+    project.sketches.push({
+      sketch_id: "arc-sketch", name: "半圆轮廓", plane: "XY", origin: [0, 0, 0],
+      entities: [
+        { entity_id: "arc", type: "arc", start: [2, 0], through: [0, 2], end: [-2, 0], construction: false },
+        { entity_id: "chord", type: "line", start: [-2, 0], end: [2, 0], construction: false },
+      ],
+      constraints: [
+        { constraint_id: "arc-radius", kind: "radius", entity_ids: ["arc"], value: 3, positions: null },
+        { constraint_id: "arc-join-a", kind: "coincident", entity_ids: ["arc", "chord"], value: null, positions: null },
+        { constraint_id: "arc-join-b", kind: "coincident", entity_ids: ["chord", "arc"], value: null, positions: null },
+      ],
+      created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
+    });
+    project.drawing_annotations = [{
+      annotation_id: "arc-radius-tolerance", sketch_id: "arc-sketch", constraint_id: "arc-radius",
+      kind: "linear", value: 0.1, symbol: null, datum_ids: [],
+      source_kind: "user_instruction", source_reference: "用户指定 ±0.1 mm",
+    }];
+    expect(parseProject(project).drawing_annotations[0].constraint_id).toBe("arc-radius");
   });
   it("parses list-valued loft feature parameters for the generic editor", () => {
     const feature = featureSchema.parse({

@@ -438,6 +438,29 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         }})
         assert rectangle_cut.status_code == 200, rectangle_cut.text
         project = rectangle_cut.json()["project"]
+        arc_sketch = _tool(client, project["id"], "create_sketch", project["current_version"], {"sketch": {
+            "sketch_id": "four-cnc-arc-sketch", "name": "CNC 半圆切口", "plane": "XY",
+            "origin": [0, 0, -5], "entities": [
+                {"entity_id": "profile-arc", "type": "arc", "start": [12, -4],
+                 "through": [10, -2], "end": [8, -4]},
+                {"entity_id": "profile-chord", "type": "line", "start": [8, -4], "end": [12, -4]},
+            ], "constraints": [
+                {"constraint_id": "arc-radius", "kind": "radius", "entity_ids": ["profile-arc"], "value": 3},
+                {"constraint_id": "arc-join-a", "kind": "coincident",
+                 "entity_ids": ["profile-arc", "profile-chord"]},
+                {"constraint_id": "arc-join-b", "kind": "coincident",
+                 "entity_ids": ["profile-chord", "profile-arc"]},
+            ],
+        }})
+        assert arc_sketch.status_code == 200, arc_sketch.text
+        project = arc_sketch.json()["project"]
+        arc_cut = _tool(client, project["id"], "create_feature", project["current_version"], {"feature": {
+            "feature_id": "four-cnc-d-profile-cut", "name": "CNC 圆弧切口", "type": "cut",
+            "parameters": {"sketch_id": "four-cnc-arc-sketch", "length": 10, "reverse": False},
+            "depends_on": [], "target_definition_id": cnc["definition_id"],
+        }})
+        assert arc_cut.status_code == 200, arc_cut.text
+        project = arc_cut.json()["project"]
         version = project["current_version"]
         blank = _tool(client, project["id"], "create_feature", version, {"feature": {
             "feature_id": "four-sheet-blank", "name": "显式钣金平板", "type": "sheet_blank",
@@ -514,6 +537,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "constraint_id": "rect-angle", "kind": "angular", "value": 1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±1°"},
+            {"annotation_id": "four-cnc-arc-radius", "sketch_id": "four-cnc-arc-sketch",
+             "constraint_id": "arc-radius", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
         ]
         for annotation in annotations:
             annotated = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
@@ -560,7 +587,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 18, projection_status
+        assert len(projection_pages) == 20, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -568,7 +595,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert {item["part"]["part_id"] for item in projection_pages} == cnc_instance_ids
         assert {item["feature"]["feature_id"] for item in projection_pages} == {
             "four-cnc-pocket", "four-cnc-counterbore", "four-cnc-sketch-hole",
-            "four-cnc-rectangle-cut",
+            "four-cnc-rectangle-cut", "four-cnc-d-profile-cut",
         }
         sketch_holes = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-sketch-hole"]
@@ -617,6 +644,20 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             assert len(labels) == 1 and len(arrows) == 2 and angle_fig.axes[0].patches
         finally:
             plt.close(angle_fig)
+        arc_pages = [item for item in projection_pages
+                     if (item.get("sketch_constraint") or {}).get("constraint_id") == "arc-radius"]
+        assert len(arc_pages) == 2, projection_status
+        assert all(item["subshape_kind"] == "sketch-arc-radius"
+                   and item["model_size"] == pytest.approx((6, 3))
+                   and item["radius_geometry"][2:] == pytest.approx((3, math.pi / 2))
+                   for item in arc_pages)
+        arc_fig = _draw_step_dimension_page(arc_pages[0], _font(), project, "a" * 64)
+        try:
+            arc_fig.canvas.draw()
+            labels = [item for item in arc_fig.axes[0].texts if item.get_text() == "R3 ±0.1 mm"]
+            assert len(labels) == 1 and labels[0].arrow_patch is not None
+        finally:
+            plt.close(arc_fig)
         rectangle_cuts = [item for item in projection_pages
                           if item["subshape_kind"] == "sketch-rect-cut"]
         assert len(rectangle_cuts) == 2
@@ -663,6 +704,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         drawing = client.get(f"/api/v1/projects/{project['id']}/export/pdf?version={project['current_version']}&tolerance_mm=0.2")
         assert drawing.status_code == 200, drawing.text
         assert drawing.content.startswith(b"%PDF-")
+        (tmp_path / "four-process-arc-radius.pdf").write_bytes(drawing.content)
         dimension_rows, datum_rows = _drawing_schedules(project)
         material_pages = math.ceil(max(0, len(project["geometry"]["parts"]) - 12) / 32)
         expected_pages = (1 + len(details) + len(projection_pages)
