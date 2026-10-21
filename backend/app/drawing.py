@@ -117,20 +117,28 @@ def _append_wrapped(lines, label, value, width=48):
                                break_on_hyphens=False) or [prefix])
 
 
+def _feature_part_names(project):
+    names = {}
+    for part in (project.get("geometry") or {}).get("parts", []):
+        for feature_id in part.get("feature_ids", []):
+            names.setdefault(feature_id, [])
+            if part["name"] not in names[feature_id]:
+                names[feature_id].append(part["name"])
+    return names
+
+
 def _drawing_schedules(project):
     """List only dimensions and datums explicitly stored by the selected design revision."""
-    geometry = project.get("geometry") or {}
-    part_by_feature = {}
-    for part in geometry.get("parts", []):
-        for feature_id in part.get("feature_ids", []):
-            part_by_feature.setdefault(feature_id, part["name"])
-
+    part_names = _feature_part_names(project)
     features = {feature["feature_id"]: feature for feature in project.get("features", [])}
     dimension_rows = []
     referenced_sketches = {}
     for feature in features.values():
         parameters = feature.get("parameters") or {}
-        part_name = part_by_feature.get(feature["feature_id"], "项目特征")
+        owners = part_names.get(feature["feature_id"], [])
+        part_name = owners[0] if len(owners) <= 1 else f"{owners[0]} 等{len(owners)}个实例"
+        if not owners:
+            part_name = "项目特征"
         for key, value in parameters.items():
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 continue
@@ -179,9 +187,9 @@ def _drawing_schedules(project):
 
 
 def _feature_detail_pages(project):
-    geometry = project.get("geometry") or {}
-    part_by_feature = {feature_id: part["name"] for part in geometry.get("parts", [])
-                       for feature_id in part.get("feature_ids", [])}
+    part_names = _feature_part_names(project)
+    definition_names = {item["definition_id"]: item["name"]
+                        for item in project.get("part_definitions", [])}
     features = project.get("features", [])
     shell = next((item.get("parameters", {}) for item in features if item.get("type") == "shell"), {})
     pages = []
@@ -284,7 +292,10 @@ def _feature_detail_pages(project):
             location = (f"展开毛坯坐标：X {p['x']:g}，Y {p['y']:g} mm；"
                         f"最小边距 {p['min_edge_distance']:g} mm。")
         if views:
-            pages.append({"part_name": part_by_feature.get(feature.get("feature_id"), "未映射零件"),
+            owners = part_names.get(feature.get("feature_id"), [])
+            target_name = definition_names.get(feature.get("target_definition_id"))
+            pages.append({"part_name": owners[0] if owners else target_name or "未映射零件",
+                          "instance_names": owners,
                           "feature_id": feature.get("feature_id", ""), "feature_name": name,
                           "feature_type": kind, "views": views, "location": location})
     return pages
@@ -434,6 +445,13 @@ def _draw_feature_detail_page(detail, font, project, step_sha256, tolerance_mm, 
     fig.text(0.055, 0.91,
              f"特征 ID {detail['feature_id']} · {detail['feature_type']} · 同版 STEP SHA-256 {step_sha256}",
              fontsize=8, fontproperties=font, color="#668093")
+    instance_names = detail.get("instance_names", [])
+    if len(instance_names) > 1:
+        shown = "、".join(instance_names[:3])
+        if len(instance_names) > 3:
+            shown += f" 等{len(instance_names)}个实例"
+        fig.text(0.055, 0.885, f"此特征适用于：{shown}（参数坐标为零件定义局部坐标）",
+                 fontsize=7.5, fontproperties=font, color="#668093")
     panels = ([0.055, 0.28, 0.42, 0.52], [0.525, 0.28, 0.42, 0.52])
     for index, spec in enumerate(detail["views"]):
         panel = panels[index] if len(detail["views"]) > 1 else [0.19, 0.22, 0.62, 0.60]

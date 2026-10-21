@@ -48,7 +48,10 @@ def test_drawing_schedule_rejects_unbounded_datum_lists():
 
 def test_feature_detail_pages_use_source_dimensions_and_support_plain_counterbores():
     project = {
-        "geometry": {"parts": [{"name": "基座", "feature_ids": ["shell", "boss"]}]},
+        "geometry": {"parts": [
+            {"name": "基座", "feature_ids": ["shell", "boss"]},
+            {"name": "基座副本", "feature_ids": ["shell", "boss"]},
+        ]},
         "features": [
             {"feature_id": "shell", "name": "壳体", "type": "shell", "parameters": {
                 "length": 100, "width": 80, "height": 30, "wall_thickness": 2,
@@ -62,9 +65,12 @@ def test_feature_detail_pages_use_source_dimensions_and_support_plain_counterbor
     details = _feature_detail_pages(project)
     boss = next(item for item in details if item["feature_id"] == "boss")
     assert boss["part_name"] == "基座"
+    assert boss["instance_names"] == ["基座", "基座副本"]
     assert boss["views"][0]["data"]["circles"] == [(7, "外径 Ø7 mm"), (3, "孔径 Ø3 mm")]
     expected_top_diameter = 7 - 2 * 8 * math.tan(math.radians(1))
     assert boss["views"][1]["data"]["top_diameter"] == pytest.approx(expected_top_diameter)
+    dimensions, _ = _drawing_schedules(project)
+    assert ["基座 等2个实例", "壳体", "shell", "长度", "100 mm"] in dimensions
 
     figure, axis = plt.subplots()
     try:

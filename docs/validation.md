@@ -554,3 +554,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 同版 11 页 A3 样例：总页 1、受支持特征详图 7、尺寸索引 2、命名基准页 1。`pdfinfo` → 1190.88 × 841.68 pt、11页、196,440 bytes。渲染所有页面到 `.artifacts/pdf-qa/final-page-*.png` 并组成联系表逐页检查；放大检查总图比例/总体尺寸、公差说明、壳体剖面壁厚/底厚、boss 外径/孔径与多种比例、命名基准表；页码连续到11/11。样例不进入版本控制。
 - 定向 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py` → **6 passed / 1 Starlette 弃用提醒 / 11.99s**。最终完整 `make test` → **257 backend passed / 1 Starlette/httpx 弃用提醒 / 145.33s；18 solver checks / 0.034s；137 frontend passed / 5 files / 0.471s**。`make build` → TypeScript/Vite通过 / 1.64s，主 JS 993.55kB / gzip 265.99kB，保留 >500kB 提醒。
 - P7.4 仍未验收：局部详图是由参数绘制的示意，尚未对导入 STEP 多实例 CNC/钣金形状和有效动力/静力组合做完整核验；角度公差/GD&T来源、签审记录流程、复杂 sketch/sweep/loft 的实际局部 B-rep 标注仍缺失。
+
+## 2026-10-21：P7.4 导入装配/实例/分析摘要回归（进行中）
+
+- 扩展真实 STEP 集成用例：导入的 CNC 件添加顶面腔槽，钣金件添加圆孔并保留折弯来源；为 CNC 定义增加重复实例。导出 STEP 后读回为有效装配，共6个实体。PDF 详图映射到 CNC 两个实例和钣金件，孔尺寸与页面数量符合当前索引/详图分页规则。
+- 在隔离项目库直接插入同一设计修订的已完成动力/静力记录，检查 `_same_version_analysis` 筛选并通过真实只读 PDF API。分析结果是为路径回归注入的测试数据；本项未重跑 Chrono 或 CalculiX，也不把测试记录当作工程结果。
+- `sh scripts/test-backend.sh -q backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 16.71s**。完整 `make test` → **257 backend passed / 1 Starlette/httpx 弃用提醒 / 153.53s；18 solver checks / 0.036s；137 frontend passed / 5 files / 0.517s**。`make build` → TypeScript/Vite通过 / 1.36s，主 JS 993.55kB / gzip265.99kB，保留 >500kB 提醒。
+- P7.4 保持 `[ ]`。仍需有来源的局部角度公差/GD&T字段及审签记录；复杂草图/扫掠/放样暂不生成局部 B-rep 标注。分析摘要路径的真实求解器输出组合尚未在本回归中重跑。

@@ -4,7 +4,9 @@ import asyncio
 import csv
 import io
 import math
+import re
 from pathlib import Path
+from uuid import uuid4
 
 import cadquery as cq
 import ezdxf
@@ -12,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.cad import GeometryFailure, _step_nodes, build_geometry
+from app.drawing import _drawing_schedules, _feature_detail_pages, _same_version_analysis
 from app.domain import MAX_STEP_IMPORT_BYTES
 from app.main import create_app
 from app.service import _write_step_upload
@@ -338,7 +341,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         "source_url": "https://example.invalid/bends", "retrieved_on": "2026-10-20",
     }
     with TestClient(create_app(tmp_path / "data", build=build_geometry)) as client:
-        login(client)
+        user = login(client)
         project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         assert {item["manufacturing"]["process"] for item in project["part_definitions"]
                 if item["manufacturing"]} == {"injection_molding"}
@@ -402,6 +405,22 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert bend.status_code == 200, bend.text
         project = bend.json()["project"]
 
+        cutout = _tool(client, project["id"], "create_feature", project["current_version"], {"feature": {
+            "feature_id": "four-sheet-cutout", "name": "钣金安装孔", "type": "sheet_cutout",
+            "parameters": {"shape": "hole", "x": 25, "y": 20, "length": 8, "width": 8,
+                           "corner_radius": 0, "min_edge_distance": 4},
+            "depends_on": ["four-sheet-blank"], "target_definition_id": sheet["definition_id"],
+        }})
+        assert cutout.status_code == 200, cutout.text
+        project = cutout.json()["project"]
+        copied = _tool(client, project["id"], "create_part_instance", project["current_version"], {
+            "instance_id": "cnc-copy", "definition_id": cnc["definition_id"],
+            "name": "CNC Part 副本", "pose": {"translation_mm": [500, 0, 0],
+                                               "rotation_xyzw": [0, 0, 0, 1]},
+        })
+        assert copied.status_code == 200, copied.text
+        project = copied.json()["project"]
+
         processes = {row["process"] for row in client.get(
             f"/api/v1/projects/{project['id']}/bom?version={project['current_version']}"
         ).json()["rows"]}
@@ -419,7 +438,51 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         step_path = tmp_path / "four-process-readback.step"
         step_path.write_bytes(step_response.content)
         readback = cq.importers.importStep(str(step_path)).val()
-        assert readback.isValid() and len(readback.Solids()) == 5
+        assert readback.isValid() and len(readback.Solids()) == 6
+
+        details = _feature_detail_pages(project)
+        cnc_detail = next(item for item in details if item["feature_id"] == "four-cnc-pocket")
+        sheet_detail = next(item for item in details if item["feature_id"] == "four-sheet-cutout")
+        assert cnc_detail["instance_names"] == ["CNC Part", "CNC Part 副本"]
+        assert sheet_detail["instance_names"] == ["Sheet Part"]
+        assert sheet_detail["views"][0]["data"]["circles"] == [(8, "孔 Ø8 mm")]
+
+        store = client.app.state.service.store
+        timestamp = "2026-10-21T12:00:00+00:00"
+
+        def store_completed_run(analysis_type, request, result):
+            run_id = str(uuid4())
+            store.create_analysis_run({
+                "run_id": run_id, "project_id": project["id"], "design_version": project["current_version"],
+                "status": "running", "request": request, "input_sha256": "a" * 64,
+                "material_revisions": {}, "created_at": timestamp, "updated_at": timestamp,
+                "analysis_type": analysis_type,
+            }, user["id"])
+            return store.update_analysis_run(project["id"], run_id, {
+                "status": "completed", "input_sha256": "a" * 64, "material_revisions": {},
+                "result": result, "error": None, "stale": False, "updated_at": timestamp,
+                "analysis_type": analysis_type,
+            })
+
+        dynamics = store_completed_run("dynamics", {"duration_s": 0.2, "time_step_s": 0.01}, {
+            "trajectory": {"status": "clear", "coverage_complete": True},
+        })
+        static = store_completed_run("static", {"instance_id": cnc_instance["instance_id"],
+                                                  "target_element_size_mm": 4,
+                                                  "boundaries": [{"kind": "fixed", "region_id": "support"}]}, {
+            "maximum_von_mises_mpa": 2.5, "safety_factor": None,
+        })
+        assert _same_version_analysis(store, project["id"], project["current_version"], "dynamics")["run_id"] == dynamics["run_id"]
+        assert _same_version_analysis(store, project["id"], project["current_version"], "static")["run_id"] == static["run_id"]
+
+        drawing = client.get(f"/api/v1/projects/{project['id']}/export/pdf?version={project['current_version']}&tolerance_mm=0.2")
+        assert drawing.status_code == 200, drawing.text
+        assert drawing.content.startswith(b"%PDF-")
+        dimension_rows, datum_rows = _drawing_schedules(project)
+        material_pages = math.ceil(max(0, len(project["geometry"]["parts"]) - 12) / 32)
+        expected_pages = (1 + len(details) + max(1, (len(dimension_rows) + 35) // 36)
+                          + max(1, (len(datum_rows) + 35) // 36) + material_pages)
+        assert len(re.findall(rb"/Type\s*/Page\b", drawing.content)) == expected_pages
 
 
 def test_declared_units_override_assumption_and_imported_parts_accept_real_cut_features(tmp_path):
