@@ -570,3 +570,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 后端回归覆盖 source/parameter 保存、CAD 不重建但 Project 与几何修订绑定、错误单位/重复目标/过期版本拒绝、来源索引续页、SHA 可重复生成、错误摘要拒绝、同人幂等批准、签署页输出、不同一般公差不匹配旧批准。`sh scripts/test-backend.sh -q backend/tests/test_drawing.py` → **8 passed / 1 Starlette 弃用提醒 / 26.06s**。前端 `cd frontend && npm test` → **139 passed / 5 files / 0.461s**；完整 `make test` → **259 backend passed / 1 Starlette/httpx 弃用提醒 / 171.03s；18 solver checks / 0.036s；139 frontend passed / 5 files / 0.461s**。`make build` → TypeScript/Vite通过 / 1.43s，JS 1002.24kB / gzip268.28kB，保留 >500kB 提醒。
 - 用隔离项目生成13页A3批准样例 `.artifacts/pdf-qa/drawing-source-approval.pdf`；`pdfinfo` 确认纸张1190.88×841.68 pt、13页、221,950 bytes。渲染第12页来源索引和第13页批准记录复核文字、两组完整SHA、页码与布局。样例不进入源代码。
 - P7.4 仍为 `[ ]`：local GD&T 属用户源记录，不形成完整标准特征控制框或几何验算；参数标注还没有唯一映射到 B-rep 子形状，导入 counterbore/复杂草图等真实局部几何详图未验收。保持方案/设计评审用途，不输出制造放行结论。
+
+## 2026-10-21：P7.4 CNC 腔槽底面 STEP 映射（进行中）
+
+- 将可投影的参数标注限制在可证明唯一的当前 STEP 形状：现有 shell/stock/sheet_blank 总体尺寸需唯一匹配同版 STEP 实体及唯一包围盒轴；新增导入 CNC pocket 的 `length`/`width` 映射，要求目标制造零件属于 CNC、实体通过体积/包围盒匹配、实例无旋转/父级，并且腔槽底面只有一个平面候选，其高度、XY 范围和面积与该特征的位置/尺寸/深度/圆角参数相符。
+- 底面投影直接从最终 STEP 中的平面 Face 生成；A3 投影页显示零件实例、特征 ID、同版 STEP SHA、公差来源、底面另一边尺寸及实算比例。用长方形切槽生成 STEP、再读回验证长度与宽度映射和实际 PDF 页绘制；同一目标定义下重复参数腔槽拒绝映射。方形腔槽、多个实体/面、旋转或父级实例，以及其他不能按受支持语义定位的特征均保留参数来源索引，不生成猜测引线。
+- 定向 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py` → **12 passed / 1 Starlette/httpx 弃用提醒 / 29.11s**。`git diff --check` 通过。完整 `make test` → **263 backend passed / 1 Starlette/httpx 弃用提醒 / 164.89s；18 solver checks / 0.034s；139 frontend passed / 5 files / 0.471s**。`make build` → TypeScript/Vite通过 / 1.32s，主 JS 1002.24kB / gzip 268.28kB；保留既有 >500kB 提醒。
+- `.artifacts/pdf-qa/cnc-pocket-bottom.pdf` 是单页 A3（1190.88×841.68 pt、51,493 bytes），已转成 PNG 并人工检查视图轮廓、长度/宽度箭头、来源、摘要和比例；PDF/PNG/STEP 均由忽略规则排除在 Git 之外。测试用本地合成 stock/cutter STEP，不代表所有导入件拓扑、圆角或工艺细节都已验证。
+- P7.4 保持 `[ ]`。当前真实局部 B-rep 只覆盖上述 pocket 底面长度/宽度；counterbore、复杂 sketch/sweep/loft、完整 GD&T 控制框及几何公差计算尚未实现/验收。后续先为导入 CNC counterbore 增加唯一圆柱或环形底面映射，并验证同版 PDF；歧义时继续只列来源索引。

@@ -186,13 +186,14 @@ def _drawing_schedules(project):
     return dimension_rows, datum_rows
 
 
-def _drawing_annotation_rows(project):
+def _drawing_annotation_rows(project, projection_status=None):
     features = {item["feature_id"]: item for item in project.get("features", [])}
     definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
     owners = _feature_part_names(project)
     source_labels = {"user_instruction": "用户明确要求", "standard": "标准", "document": "来源文件"}
     symbol_labels = {"flatness": "平面度", "parallelism": "平行度",
                      "perpendicularity": "垂直度", "position": "位置度"}
+    projection_status = projection_status or {}
     rows = []
     for item in project.get("drawing_annotations", []):
         feature = features[item["feature_id"]]
@@ -208,8 +209,166 @@ def _drawing_annotation_rows(project):
         datums = "、".join(item.get("datum_ids", [])) or "—"
         source = f"{source_labels[item['source_kind']]}：{item['source_reference']}"
         rows.append([textwrap.fill(f"{owner} · {feature['feature_id']}.{item['parameter']}", 40), value,
-                     textwrap.fill(datums, 20), textwrap.fill(source, 36)])
+                     textwrap.fill(datums, 20), textwrap.fill(source, 30),
+                     textwrap.fill(projection_status.get(item["annotation_id"], "仅参数索引"), 22)])
     return rows
+
+
+_STEP_SPAN_PARAMETERS = {
+    "shell": {"length", "width", "height"},
+    "stock": {"length", "width", "height"},
+    "sheet_blank": {"length", "width", "thickness"},
+}
+
+
+def _step_solid_matches_part(solid, part):
+    if part.get("solid_count") != 1 or not math.isclose(
+            solid.Volume(), part.get("volume_mm3", -1), rel_tol=1e-7, abs_tol=1e-4):
+        return False
+    box = solid.BoundingBox()
+    actual = {"min": (box.xmin, box.ymin, box.zmin), "max": (box.xmax, box.ymax, box.zmax)}
+    expected = part.get("bbox") or {}
+    return all(len(expected.get(side, [])) == 3 and all(
+        math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+        for a, b in zip(actual[side], expected[side])) for side in ("min", "max"))
+
+
+def _pocket_bottom_face(solid, part, parameters):
+    if math.isclose(parameters["length"], parameters["width"], rel_tol=0, abs_tol=1e-4):
+        return None
+    part_box = part["bbox"]
+    expected = (
+        part_box["min"][0] + parameters["x"], part_box["min"][1] + parameters["y"],
+        part_box["max"][2] - parameters["depth"],
+        part_box["min"][0] + parameters["x"] + parameters["length"],
+        part_box["min"][1] + parameters["y"] + parameters["width"],
+    )
+    radius = parameters["corner_radius"]
+    expected_area = (parameters["length"] * parameters["width"]
+                     - (4 - math.pi) * radius ** 2)
+    matches = []
+    for face in solid.Faces():
+        if face.geomType() != "PLANE":
+            continue
+        try:
+            normal = face.normalAt().toTuple()
+        except Exception:
+            continue
+        if abs(abs(normal[2]) - 1) > 1e-7:
+            continue
+        box = face.BoundingBox()
+        actual = (box.xmin, box.ymin, (box.zmin + box.zmax) / 2, box.xmax, box.ymax)
+        if (box.zmax - box.zmin <= 1e-4
+                and all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+                        for a, b in zip(actual, expected))
+                and math.isclose(face.Area(), expected_area, rel_tol=1e-7, abs_tol=1e-4)):
+            matches.append(face)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _step_dimension_annotations(project, step_shape):
+    """Map supported parameters only when they resolve to a unique same-revision STEP shape."""
+    features = {item["feature_id"]: item for item in project.get("features", [])}
+    instances = {item["instance_id"]: item for item in project.get("instances", [])}
+    definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
+    parts = (project.get("geometry") or {}).get("parts", [])
+    solids = step_shape.Solids()
+    pages, statuses = [], {}
+    for annotation in project.get("drawing_annotations", []):
+        feature = features.get(annotation["feature_id"], {})
+        parameter = annotation.get("parameter")
+        is_overall = (feature.get("target_definition_id") is None
+                      and parameter in _STEP_SPAN_PARAMETERS.get(feature.get("type"), set()))
+        is_pocket = (feature.get("type") == "pocket" and parameter in ("length", "width")
+                     and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
+        reason = "仅参数索引：当前没有该参数的 STEP 尺寸映射"
+        candidates = []
+        if annotation.get("kind") == "linear" and (is_overall or is_pocket):
+            owner_parts = [part for part in parts if annotation["feature_id"] in part.get("feature_ids", [])
+                           and part.get("kind") in ("manufactured", "purchased")
+                           and (not is_pocket or instances.get(part.get("part_id"), {}).get("definition_id")
+                                == feature.get("target_definition_id"))]
+            if owner_parts:
+                staged = []
+                for part in owner_parts:
+                    instance = instances.get(part.get("part_id"), {})
+                    pose = instance.get("pose") or {}
+                    quaternion = pose.get("rotation_xyzw", [0, 0, 0, 1])
+                    if (instance.get("parent_instance_id") is not None
+                            or any(abs(quaternion[index]) > 1e-8 for index in range(3))
+                            or abs(abs(quaternion[3]) - 1) > 1e-8):
+                        reason = "仅参数索引：零件局部轴未唯一映射到 STEP 方向"
+                        break
+                    matches = [(index, solid) for index, solid in enumerate(solids)
+                               if _step_solid_matches_part(solid, part)]
+                    if len(matches) != 1:
+                        reason = "仅参数索引：STEP 子形状匹配不唯一"
+                        break
+                    solid_index, solid = matches[0]
+                    if any(item[0] == solid_index for item in staged):
+                        reason = "仅参数索引：多个实例映射到同一 STEP 子形状"
+                        break
+                    bbox = part["bbox"]
+                    spans = [bbox["max"][axis] - bbox["min"][axis] for axis in range(3)]
+                    value = feature["parameters"][annotation["parameter"]]
+                    subshape = solid
+                    if is_pocket:
+                        parameters = feature["parameters"]
+                        duplicate = any(other["feature_id"] != feature["feature_id"]
+                                        and other.get("type") == "pocket"
+                                        and other.get("target_definition_id") == feature.get("target_definition_id")
+                                        and all((other.get("parameters") or {}).get(key) == parameters.get(key)
+                                                for key in ("x", "y", "length", "width", "depth", "corner_radius"))
+                                        for other in features.values())
+                        if duplicate:
+                            reason = "仅参数索引：多个腔槽特征对应同一 STEP 底面"
+                            break
+                        subshape = _pocket_bottom_face(solid, part, parameters)
+                        if subshape is None:
+                            reason = "仅参数索引：腔槽底面不能唯一映射到 STEP 平面"
+                            break
+                        axis = 0 if parameter == "length" else 1
+                        direction, view_name = (0, 0, 1), "俯视 / XY 腔槽底面"
+                        model_size = (parameters["length"], parameters["width"])
+                    else:
+                        matching_axes = [axis for axis, span in enumerate(spans)
+                                         if math.isclose(span, value, rel_tol=1e-7, abs_tol=1e-4)]
+                        if len(matching_axes) != 1:
+                            reason = "仅参数索引：参数值与 STEP 外形尺寸不唯一匹配"
+                            break
+                        axis = matching_axes[0]
+                        if axis == 2:
+                            direction, view_name, model_size = (0, -1, 0), "正视 / XZ", (spans[0], spans[2])
+                        else:
+                            direction, view_name, model_size = (0, 0, 1), "俯视 / XY", (spans[0], spans[1])
+                    try:
+                        paths = _projected_paths(subshape, direction)
+                    except ValueError:
+                        reason = "仅参数索引：无法从 STEP 子形状生成投影"
+                        break
+                    if axis == 2:
+                        paths = [[(y, x) for x, y in path] for path in paths]
+                    xs = [x for path in paths for x, _ in path]
+                    ys = [y for path in paths for _, y in path]
+                    if (not xs or not ys or max(xs) <= min(xs) or max(ys) <= min(ys)
+                            or not math.isclose((max(xs) - min(xs)) / (max(ys) - min(ys)),
+                                                model_size[0] / model_size[1], rel_tol=0.03, abs_tol=0.02)):
+                        reason = "仅参数索引：STEP 投影视图与外形尺寸不一致"
+                        break
+                    staged.append((solid_index, {
+                        "annotation": annotation, "feature": feature, "part": part,
+                        "shape": subshape, "axis": axis, "spans": spans, "paths": paths,
+                        "view_name": view_name, "model_size": model_size,
+                        "subshape_kind": "pocket-bottom" if is_pocket else "part-solid",
+                    }))
+                else:
+                    candidates = [item[1] for item in staged]
+                    reason = f"已唯一映射 {len(candidates)} 个同版 STEP 子形状"
+            else:
+                reason = "仅参数索引：制造 STEP 中没有该特征所属的实体"
+        statuses[annotation["annotation_id"]] = reason
+        pages.extend(candidates)
+    return pages, statuses
 
 
 def _feature_detail_pages(project):
@@ -512,6 +671,55 @@ def _draw_feature_detail_page(detail, font, project, step_sha256, tolerance_mm, 
     return fig
 
 
+def _draw_step_dimension_page(detail, font, project, step_sha256):
+    annotation = detail["annotation"]
+    feature = detail["feature"]
+    part = detail["part"]
+    spans = detail["spans"]
+    value = feature["parameters"][annotation["parameter"]]
+    target = f"{feature['name']}.{annotation['parameter']} {value:g} ±{annotation['value']:g} mm"
+    if detail.get("subshape_kind") == "pocket-bottom":
+        horizontal = target if detail["axis"] == 0 else f"腔槽底面长度 {detail['model_size'][0]:g} mm"
+        vertical = target if detail["axis"] == 1 else f"腔槽底面宽度 {detail['model_size'][1]:g} mm"
+    elif detail["axis"] == 0:
+        horizontal, vertical = target, f"STEP 外形 Y {spans[1]:g} mm"
+    else:
+        horizontal = f"STEP 外形 X {spans[0]:g} mm"
+        vertical = target
+    fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
+    fig.text(0.055, 0.945, f"{part['name']} · {feature['name']}.{annotation['parameter']} · STEP 子形状投影",
+             fontsize=18, fontproperties=font, weight="bold", color="#233c4c")
+    fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
+             fontsize=13, fontproperties=font, color="#233c4c")
+    fig.text(0.055, 0.91,
+             f"零件实例 {part['part_id']} · 特征 ID {feature['feature_id']} · {detail['view_name']} · 同版 STEP SHA-256 {step_sha256}",
+             fontsize=8, fontproperties=font, color="#668093")
+    ax = fig.add_axes([0.13, 0.17, 0.74, 0.68])
+    for path in detail["paths"]:
+        ax.plot([point[0] for point in path], [point[1] for point in path],
+                color="#263f4f", linewidth=0.7)
+    _dimension(ax, detail["paths"], horizontal, vertical, font)
+    ax.set_aspect("equal", adjustable="box")
+    ax.axis("off")
+    fig.canvas.draw()
+    xs = [x for path in detail["paths"] for x, _ in path]
+    ys = [y for path in detail["paths"] for _, y in path]
+    view_box = ax.get_window_extent()
+    width_mm = view_box.width / fig.dpi * 25.4
+    height_mm = view_box.height / fig.dpi * 25.4
+    scale_x = width_mm * ((max(xs) - min(xs)) / detail["model_size"][0]) / (ax.get_xlim()[1] - ax.get_xlim()[0])
+    scale_y = height_mm * ((max(ys) - min(ys)) / detail["model_size"][1]) / (ax.get_ylim()[1] - ax.get_ylim()[0])
+    scale = _scale_label((scale_x + scale_y) / 2)
+    source_kinds = {"user_instruction": "用户明确要求", "standard": "标准", "document": "来源文件"}
+    fig.text(0.055, 0.11,
+             f"比例 {scale} · 尺寸箭头仅在参数与同版 STEP 局部几何唯一匹配后生成 · 来源：{source_kinds[annotation['source_kind']]}：{annotation['source_reference']}",
+             fontsize=8, fontproperties=font, color="#334b5b")
+    fig.text(0.055, 0.075,
+             "视图由保存修订的 STEP 实体生成；不能唯一映射的标注只保留在参数来源索引，不伪造引线。",
+             fontsize=8, fontproperties=font, color="#875b43")
+    return fig
+
+
 def _same_version_analysis(store, project_id, version, analysis_type):
     summaries = store.list_analysis_runs(project_id, limit=20, analysis_type=analysis_type)
     item = next((run for run in summaries if run["design_version"] == version
@@ -544,7 +752,8 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
         ("侧视 / YZ", (1, 0, 0), label("W", dimensions[1]), label("H", dimensions[2])),
     ]
     dimension_rows, datum_rows = _drawing_schedules(project)
-    annotation_rows = _drawing_annotation_rows(project)
+    step_dimension_pages, projection_status = _step_dimension_annotations(project, shape)
+    annotation_rows = _drawing_annotation_rows(project, projection_status)
     approvals = approvals or []
     detail_pages = _feature_detail_pages(project)
     parts = geometry.get("parts", [])
@@ -571,7 +780,8 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
     material_pages = math.ceil(max(0, len(rows) - 12) / 32)
     annotation_pages = math.ceil(len(annotation_rows) / 6)
     approval_pages = math.ceil(len(approvals) / 12)
-    page_count = 1 + len(detail_pages) + dimension_pages + datum_pages + material_pages + annotation_pages + approval_pages
+    page_count = (1 + len(detail_pages) + len(step_dimension_pages) + dimension_pages + datum_pages
+                  + material_pages + annotation_pages + approval_pages)
     page_number = 1
     revision_at = (project.get("history") or [{}])[-1].get("at") or project["created_at"]
     try:
@@ -699,6 +909,8 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
             lines.append("图中未定义局部尺寸公差或 GD&T。")
         else:
             lines.append(f"含 {len(annotation_rows)} 项用户记录的局部公差/GD&T；来源列出在后页，不代表几何验算通过。")
+            if step_dimension_pages:
+                lines.append(f"其中 {len(step_dimension_pages)} 个参数标注已唯一映射到 STEP 子形状并生成实投影。")
         if tolerance_mm is None:
             lines.append("未指定一般线性尺寸公差。")
         lines.append("工程图供方案审阅；求解器完成或规则通过不代表设计强度/生产放行。")
@@ -716,6 +928,14 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
         for detail in detail_pages:
             fig = _draw_feature_detail_page(detail, font, project, step_sha256,
                                             tolerance_mm, DETAIL_SCALES)
+            fig.text(0.945, 0.045, f"第 {page_number}/{page_count} 页", ha="right",
+                     fontsize=6.5, fontproperties=font, color="#71899a")
+            pdf.savefig(fig)
+            plt.close(fig)
+            page_number += 1
+
+        for detail in step_dimension_pages:
+            fig = _draw_step_dimension_page(detail, font, project, step_sha256)
             fig.text(0.945, 0.045, f"第 {page_number}/{page_count} 页", ha="right",
                      fontsize=6.5, fontproperties=font, color="#71899a")
             pdf.savefig(fig)
@@ -777,8 +997,8 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
             ax = fig.add_axes([0.055, 0.12, 0.89, 0.75])
             ax.axis("off")
             table_height = min(0.75, (len(page_rows) + 1) * 0.11)
-            table = ax.table(cellText=page_rows, colLabels=["目标参数", "标注值", "基准引用", "来源"],
-                             colWidths=[0.34, 0.14, 0.2, 0.32],
+            table = ax.table(cellText=page_rows, colLabels=["目标参数", "标注值", "基准引用", "来源", "STEP映射"],
+                             colWidths=[0.28, 0.12, 0.16, 0.27, 0.17],
                              bbox=[0, 1 - table_height / 0.75, 1, table_height / 0.75],
                              cellLoc="left", colLoc="left")
             table.auto_set_font_size(False)

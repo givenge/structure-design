@@ -1,12 +1,14 @@
 import math
 import re
 
+import cadquery as cq
 import pytest
 from fastapi.testclient import TestClient
 
 from app.artifact_files import file_record
-from app.drawing import (_draw_feature_detail, _drawing_annotation_rows, _drawing_schedules, _feature_detail_pages,
-                         create_drawing_pdf)
+from app.drawing import (_draw_feature_detail, _draw_step_dimension_page, _drawing_annotation_rows,
+                         _drawing_schedules, _feature_detail_pages, _font,
+                         _step_dimension_annotations, create_drawing_pdf)
 import matplotlib.pyplot as plt
 from matplotlib.font_manager import FontProperties
 from app.main import create_app
@@ -130,14 +132,21 @@ def test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf(tmp_pa
         assert project["geometry"]["design_version"] == 2
         assert project["schema_version"] == "1.0"
         assert project["drawing_annotations"] == [annotation]
-        rows = _drawing_annotation_rows(project)
-        assert rows[0][1:] == ["±0.1 mm", "—", "标准：ISO 2768-1:1989，f 级，表1"]
+        store = client.app.state.service.store
+        step_path = store.artifact_dir(project["id"], 2) / "model.step"
+        step_shape = cq.importers.importStep(str(step_path)).val()
+        projections, projection_status = _step_dimension_annotations(project, step_shape)
+        assert projections == []
+        assert "没有该参数" in projection_status["wall-tolerance"]
+        rows = _drawing_annotation_rows(project, projection_status)
+        assert rows[0][1:4] == ["±0.1 mm", "—", "标准：ISO 2768-1:1989，f 级，表1"]
+        assert "仅参数索引" in rows[0][4]
 
         response = client.get(f"/api/v1/projects/{project['id']}/export/pdf?version=2")
         assert response.status_code == 200, response.text
         dimensions, datums = _drawing_schedules(project)
         expected_pages = (1 + len(_feature_detail_pages(project)) + max(1, (len(dimensions) + 35) // 36)
-                          + max(1, (len(datums) + 35) // 36) + math.ceil(len(rows) / 6))
+                          + max(1, (len(datums) + 35) // 36) + math.ceil(len(rows) / 6) + len(projections))
         assert len(re.findall(rb"/Type\s*/Page\b", response.content)) == expected_pages
 
         duplicate = dict(annotation, annotation_id="duplicate-wall-tolerance")
@@ -159,6 +168,140 @@ def test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf(tmp_pa
         assert response.status_code == 200
         assert response.json()["drawing_annotations"] == []
         assert response.json()["current_version"] == 3
+
+
+def test_linear_overall_dimension_uses_a_unique_step_solid_and_adds_a_projection_page(tmp_path):
+    with TestClient(create_app(tmp_path)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={}).json()
+        shell = next(item for item in project["features"] if item["type"] == "shell")
+        annotation = {
+            "annotation_id": "shell-length-tolerance", "feature_id": shell["feature_id"],
+            "parameter": "length", "kind": "linear", "value": 0.2,
+            "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+            "source_reference": "用户明确指定 ±0.2 mm",
+        }
+        project = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
+            "expected_version": 1, "annotation": annotation,
+        }).json()
+        store = client.app.state.service.store
+        step_path = store.artifact_dir(project["id"], 2) / "model.step"
+        step_shape = cq.importers.importStep(str(step_path)).val()
+        projections, projection_status = _step_dimension_annotations(project, step_shape)
+        assert len(projections) == 1
+        assert projections[0]["axis"] == 0
+        assert projections[0]["part"]["part_id"] == "shell"
+        assert projection_status[annotation["annotation_id"]] == "已唯一映射 1 个同版 STEP 子形状"
+
+        response = client.get(f"/api/v1/projects/{project['id']}/export/pdf?version=2")
+        assert response.status_code == 200, response.text
+        dimensions, datums = _drawing_schedules(project)
+        annotation_rows = _drawing_annotation_rows(project, projection_status)
+        expected_pages = (1 + len(_feature_detail_pages(project)) + len(projections)
+                          + max(1, (len(dimensions) + 35) // 36) + max(1, (len(datums) + 35) // 36)
+                          + math.ceil(len(annotation_rows) / 6))
+        assert len(re.findall(rb"/Type\s*/Page\b", response.content)) == expected_pages
+
+
+def test_duplicate_step_solids_refuse_to_select_an_annotation_target():
+    solid = cq.Solid.makeBox(100, 80, 30)
+    shape = cq.Compound.makeCompound([solid, solid.copy()])
+    part = {
+        "part_id": "stock-instance", "feature_ids": ["stock"], "name": "CNC 毛坯",
+        "kind": "manufactured", "bbox": {"min": [0, 0, 0], "max": [100, 80, 30]},
+        "volume_mm3": solid.Volume(), "solid_count": 1,
+    }
+    project = {
+        "features": [{"feature_id": "stock", "name": "毛坯", "type": "stock",
+                      "target_definition_id": None, "parameters": {"length": 100.0}}],
+        "instances": [], "geometry": {"parts": [part, {**part, "part_id": "stock-copy"}]},
+        "drawing_annotations": [{
+            "annotation_id": "stock-length", "feature_id": "stock", "parameter": "length",
+            "kind": "linear", "value": 0.2,
+        }],
+    }
+    projections, statuses = _step_dimension_annotations(project, shape)
+    assert projections == []
+    assert statuses["stock-length"] == "仅参数索引：STEP 子形状匹配不唯一"
+
+
+def test_cnc_pocket_dimensions_map_to_the_unique_step_bottom_face(tmp_path):
+    stock = cq.Solid.makeBox(50, 40, 20, cq.Vector(10, 20, 30))
+    cutter = cq.Solid.makeBox(8, 10, 3, cq.Vector(11, 22, 47))
+    step_path = tmp_path / "pocket.step"
+    cq.exporters.export(stock.cut(cutter).clean(), str(step_path))
+    step_shape = cq.importers.importStep(str(step_path)).val()
+    solid = step_shape.Solids()[0]
+    part = {
+        "part_id": "cnc-1", "feature_ids": ["pocket"], "name": "CNC 件",
+        "kind": "manufactured", "bbox": {
+            "min": [10, 20, 30], "max": [60, 60, 50],
+        }, "volume_mm3": solid.Volume(), "solid_count": 1,
+    }
+    pocket = {
+        "feature_id": "pocket", "name": "顶面腔槽", "type": "pocket",
+        "target_definition_id": "cnc-definition",
+        "parameters": {"x": 1, "y": 2, "length": 8, "width": 10,
+                       "depth": 3, "corner_radius": 0},
+    }
+    annotations = [{
+        "annotation_id": f"pocket-{parameter}", "feature_id": "pocket",
+        "parameter": parameter, "kind": "linear", "value": 0.1,
+        "source_kind": "user_instruction", "source_reference": "测试尺寸",
+    } for parameter in ("length", "width")]
+    project = {
+        "current_version": 2,
+        "features": [pocket], "instances": [{"instance_id": "cnc-1",
+            "definition_id": "cnc-definition", "pose": {"translation_mm": [0, 0, 0],
+            "rotation_xyzw": [0, 0, 0, 1]}}],
+        "part_definitions": [{"definition_id": "cnc-definition",
+            "manufacturing": {"process": "cnc"}}],
+        "geometry": {"parts": [part]}, "drawing_annotations": annotations,
+    }
+
+    projections, statuses = _step_dimension_annotations(project, step_shape)
+
+    assert [item["axis"] for item in projections] == [0, 1]
+    assert all(item["subshape_kind"] == "pocket-bottom" for item in projections)
+    assert all(item["shape"].geomType() == "PLANE" for item in projections)
+    assert all(item["model_size"] == (8, 10) for item in projections)
+    assert statuses == {"pocket-length": "已唯一映射 1 个同版 STEP 子形状",
+                        "pocket-width": "已唯一映射 1 个同版 STEP 子形状"}
+    fig = _draw_step_dimension_page(projections[0], _font(), project, "a" * 64)
+    try:
+        pdf_path = tmp_path / "pocket-projection.pdf"
+        fig.savefig(pdf_path)
+        assert pdf_path.read_bytes().startswith(b"%PDF-")
+    finally:
+        plt.close(fig)
+
+
+def test_duplicate_pocket_features_refuse_to_claim_the_same_step_bottom_face():
+    stock = cq.Solid.makeBox(50, 40, 20)
+    shape = stock.cut(cq.Solid.makeBox(8, 10, 3, cq.Vector(1, 2, 17))).clean()
+    solid = shape.Solids()[0]
+    parameters = {"x": 1, "y": 2, "length": 8, "width": 10,
+                  "depth": 3, "corner_radius": 0}
+    project = {
+        "features": [{"feature_id": feature_id, "name": feature_id, "type": "pocket",
+            "target_definition_id": "cnc-definition", "parameters": dict(parameters)}
+            for feature_id in ("pocket-a", "pocket-b")],
+        "instances": [{"instance_id": "cnc-1", "definition_id": "cnc-definition",
+            "pose": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]}}],
+        "part_definitions": [{"definition_id": "cnc-definition",
+            "manufacturing": {"process": "cnc"}}],
+        "geometry": {"parts": [{"part_id": "cnc-1", "feature_ids": ["pocket-a", "pocket-b"],
+            "name": "CNC 件", "kind": "manufactured", "bbox": {
+                "min": [0, 0, 0], "max": [50, 40, 20]},
+            "volume_mm3": solid.Volume(), "solid_count": 1}]},
+        "drawing_annotations": [{"annotation_id": "pocket-a-length", "feature_id": "pocket-a",
+            "parameter": "length", "kind": "linear", "value": 0.1}],
+    }
+
+    projections, statuses = _step_dimension_annotations(project, shape)
+
+    assert projections == []
+    assert statuses["pocket-a-length"] == "仅参数索引：多个腔槽特征对应同一 STEP 底面"
 
 
 def test_drawing_pdf_requires_geometry(tmp_path):
