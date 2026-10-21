@@ -391,6 +391,23 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         }})
         assert counterbore.status_code == 200, counterbore.text
         project = counterbore.json()["project"]
+        sketch = _tool(client, project["id"], "create_sketch", project["current_version"], {"sketch": {
+            "sketch_id": "four-cnc-through-hole-sketch", "name": "CNC 通孔",
+            "plane": "XY", "origin": [0, 0, -5],
+            "entities": [{"entity_id": "hole-circle", "type": "circle",
+                          "center": [0, 0], "radius": 1, "construction": False}],
+            "constraints": [],
+        }})
+        assert sketch.status_code == 200, sketch.text
+        project = sketch.json()["project"]
+        hole = _tool(client, project["id"], "create_feature", project["current_version"], {"feature": {
+            "feature_id": "four-cnc-sketch-hole", "name": "CNC 草图通孔", "type": "hole",
+            "parameters": {"sketch_id": "four-cnc-through-hole-sketch", "length": 10,
+                           "reverse": False},
+            "depends_on": [], "target_definition_id": cnc["definition_id"],
+        }})
+        assert hole.status_code == 200, hole.text
+        project = hole.json()["project"]
         version = project["current_version"]
         blank = _tool(client, project["id"], "create_feature", version, {"feature": {
             "feature_id": "four-sheet-blank", "name": "显式钣金平板", "type": "sheet_blank",
@@ -439,6 +456,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "parameter": "depth", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-sketch-hole-length", "feature_id": "four-cnc-sketch-hole",
+             "parameter": "length", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
         ]
         for annotation in annotations:
             annotated = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
@@ -477,15 +498,20 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         drawing_step = cq.importers.importStep(str(
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
-        assert len(projection_pages) == 4, projection_status
+        assert len(projection_pages) == 6, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
         }
         assert {item["part"]["part_id"] for item in projection_pages} == cnc_instance_ids
         assert {item["feature"]["feature_id"] for item in projection_pages} == {
-            "four-cnc-pocket", "four-cnc-counterbore",
+            "four-cnc-pocket", "four-cnc-counterbore", "four-cnc-sketch-hole",
         }
+        sketch_holes = [item for item in projection_pages
+                        if item["feature"]["feature_id"] == "four-cnc-sketch-hole"]
+        assert len(sketch_holes) == 2
+        assert all(item["model_size"] == (10, 2) for item in sketch_holes)
+        assert all(item["subshape_kind"] == "sketch-hole-wall" for item in sketch_holes)
         annotation_rows = _drawing_annotation_rows(project, projection_status)
 
         timestamp = "2026-10-21T12:00:00+00:00"

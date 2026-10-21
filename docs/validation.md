@@ -578,3 +578,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 定向 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **14 passed / 1 Starlette/httpx 弃用提醒 / 46.13s**；覆盖真实多工艺 STEP 导入、重复 CNC 实例 pocket/counterbore 子形状和完整 PDF 输出。`git diff --check` 通过。完整 `make test` → **264 backend passed / 1 warning / 167.39s；18 solver checks / 0.035s；139 frontend passed / 5 files / 0.418s**。`make build` → TypeScript/Vite通过 / 1.30s，主 JS 1002.24kB、gzip 268.28kB，保留既有 >500kB 提醒。
 - `.artifacts/pdf-qa/cnc-pocket-bottom.pdf` 是单页 A3（1190.88×841.68 pt、51,493 bytes）；`.artifacts/pdf-qa/cnc-counterbore-cylinder.pdf` 是单页 A3（1190.88×841.68 pt、54,530 bytes）；`.artifacts/pdf-qa/cnc-counterbore-depth.pdf` 是单页 A3（1190.88×841.68 pt、52,729 bytes）。三页均转成 PNG 并人工检查实际 B-rep 轮廓、尺寸箭头、来源、SHA/修订信息、比例与排版；PDF/PNG/STEP 均由忽略规则排除在 Git 之外。合成 STEP 用例不代表所有导入件拓扑、圆角或工艺细节都已验证。
 - P7.4 保持 `[ ]`。复杂 sketch/sweep/loft、完整 GD&T 控制框和几何公差计算尚未实现/验收；局部 CNC 圆柱映射只验证当前 +Z、圆柱面唯一的受支持特征。歧义时继续只列来源索引。
+
+## 2026-10-22：P7.4 CNC 圆形草图孔 STEP 映射（进行中）
+
+- 为导入 CNC 零件的 `cut`/`hole` 单圆草图添加 `length` 映射。仅支持一个非 construction circle、XY 草图、实例与所有父级无旋转；将圆心、草图平面和切深按实例累计平移变换到最终装配坐标，并要求同版 STEP 中只有一个匹配的竖直圆柱壁，其半径、XY 位置、Z 端点和侧面积都与草图/特征参数一致。重复 cutter 或圆柱壁长度与 `feature.length` 不相等时只保留参数索引。
+- A3 局部页从最终 STEP 圆柱壁生成侧投影，分别显示 `feature.length` 与 STEP 圆孔直径、公差来源、实例/特征 ID、修订和 STEP SHA。真实混合装配回归包含两个 CNC 平移实例、参数 pocket、counterbore 和圆形草图通孔；三类特征各自映射至两个实例的实体，共6张 STEP 局部页，并通过完整 PDF 导出及分页验收。
+- 定向 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **14 passed / 1 Starlette/httpx 弃用提醒 / 49.19s**；`git diff --check` 通过。完整 `make test` → **264 backend passed / 1 warning / 170.49s；18 solver checks / 0.062s；139 frontend passed / 5 files / 0.409s**。`make build` → TypeScript/Vite通过 / 1.30s；JS 1002.24kB、gzip268.28kB，保留既有 >500kB 提醒。
+- `.artifacts/pdf-qa/cnc-sketch-hole.pdf` 为单页 A3（1190.88×841.68 pt、51,017 bytes），已渲染检查孔壁侧投影、Ø2 直径标识、10 mm 长度箭头、来源、SHA/修订和比例。PDF/PNG/STEP 样件由忽略规则排除在 Git 之外。
+- P7.4 保持 `[ ]`。当前只验证匹配最终圆柱壁的单圆 XY 草图孔；非圆轮廓、多轮廓、XZ/YZ 草图、旋转祖先、重复相同切削及完整 GD&T 几何验算尚未支持/验收。下一步研究四条直线闭合矩形 XY 草图切削的直壁唯一映射，拒绝圆角或其他无法唯一绑定的情况。
