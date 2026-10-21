@@ -3,9 +3,32 @@ import re
 from fastapi.testclient import TestClient
 
 from app.artifact_files import file_record
-from app.drawing import create_drawing_pdf
+from app.drawing import _drawing_schedules, create_drawing_pdf
 from app.main import create_app
 from auth_helpers import login
+
+
+def test_drawing_schedules_use_explicit_feature_sketch_and_part_datum_sources():
+    dimensions, datums = _drawing_schedules({
+        "geometry": {"parts": [{"name": "底座", "feature_ids": ["shell", "extrude"]}]},
+        "features": [
+            {"feature_id": "shell", "name": "壳体", "parameters": {"length": 150, "draft_angle": 1}},
+            {"feature_id": "extrude", "name": "拉伸", "parameters": {"sketch_id": "profile", "length": 20}},
+        ],
+        "sketches": [{"sketch_id": "profile", "name": "轮廓", "constraints": [{
+            "constraint_id": "dim-1", "kind": "length", "value": 18,
+            "entity_ids": ["edge-1"],
+        }]}],
+        "part_definitions": [{"definition_id": "base", "name": "底座定义", "datums": [{
+            "datum_id": "datum-a", "name": "基准 A", "kind": "plane", "status": "valid",
+            "pose": {"translation_mm": [1, 2, 3], "rotation_xyzw": [0, 0, 0, 1]},
+        }]}],
+        "instances": [{"instance_id": "base-1", "definition_id": "base", "name": "底座实例"}],
+    })
+    assert ["底座", "壳体", "shell", "长度", "150 mm"] in dimensions
+    assert ["底座", "拉伸", "profile:dim-1", "轮廓 · 线长 · edge-1", "18 mm"] in dimensions
+    assert datums == [["底座实例", "基准 A", "datum-a", "plane / valid",
+                       "局部位置 1, 2, 3 mm；局部姿态 xyzw 0, 0, 0, 1"]]
 
 
 def test_drawing_pdf_uses_the_requested_design_revision_and_tolerance(tmp_path):
@@ -20,6 +43,7 @@ def test_drawing_pdf_uses_the_requested_design_revision_and_tolerance(tmp_path):
         assert response.headers["content-disposition"] == 'attachment; filename="design-v1.pdf"'
         assert response.content.startswith(b"%PDF-")
         assert len(response.content) > 10_000
+        assert len(re.findall(rb"/Type\s*/Page\b", response.content)) >= 4
         assert client.get(f"/api/v1/projects/{project['id']}/export/pdf?version=1&tolerance_mm=0").status_code == 422
 
 
@@ -39,6 +63,16 @@ def test_drawing_pdf_continues_long_material_lists_and_includes_analysis_conditi
         store = client.app.state.service.store
         project_model = store.load(project["id"], 1)
         snapshot = project_model.model_dump(mode="json")
+        datum = {
+            "datum_id": "drawing-datum-a", "name": "基准面 A", "kind": "plane",
+            "pose": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+            "status": "valid", "invalid_reason": None,
+        }
+        if snapshot["part_definitions"]:
+            snapshot["part_definitions"][0]["datums"] = [datum]
+        else:
+            snapshot["part_definitions"].append({"definition_id": "drawing-definition",
+                                                  "name": "基准测试零件", "datums": [datum]})
         parts = snapshot["geometry"]["parts"]
         while len(parts) <= 12:
             part = dict(parts[-1])
@@ -58,5 +92,5 @@ def test_drawing_pdf_continues_long_material_lists_and_includes_analysis_conditi
             "result": {"maximum_von_mises_mpa": 2.5, "safety_factor": None},
         }
         pdf = create_drawing_pdf(snapshot, step_path, file_record(step_path)["sha256"], 0.2, dynamics, static)
-        assert len(re.findall(rb"/Type\s*/Page\b", pdf)) == 2
+        assert len(re.findall(rb"/Type\s*/Page\b", pdf)) >= 5
         assert pdf.startswith(b"%PDF-")

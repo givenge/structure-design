@@ -25,6 +25,25 @@ FONT_PATHS = (
     Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
 )
 PATH_TOKEN = re.compile(r"[ML]|[-+]?(?:\d*\.)?\d+(?:[eE][-+]?\d+)?")
+PARAMETER_LABELS = {
+    "x": "X 坐标", "y": "Y 坐标", "z": "Z 坐标", "length": "长度", "width": "宽度",
+    "height": "高度", "thickness": "厚度", "wall_thickness": "壁厚", "floor_thickness": "底厚",
+    "corner_radius": "圆角半径", "draft_angle": "拔模角", "angle_degrees": "旋转角",
+    "axis_position": "旋转轴位置", "gap": "间隙", "hole_clearance": "孔间隙",
+    "outer_diameter": "外径", "hole_diameter": "孔径", "screw_shank_diameter": "螺钉杆径",
+    "screw_head_diameter": "螺钉头径", "screw_length": "螺钉长度", "depth": "深度",
+    "counterbore_diameter": "沉孔直径", "counterbore_depth": "沉孔深度", "spacing": "间距",
+    "count": "数量", "inside_radius": "内圆角", "position": "位置", "pin_diameter": "销直径",
+    "pin_length": "销长度", "beam_width": "梁宽", "beam_thickness": "梁厚", "beam_length": "梁长",
+    "hook_depth": "钩深", "hook_height": "钩高", "hook_overhang": "钩伸出量", "min_wall_thickness": "最小壁厚",
+    "min_engagement_length": "最小啮合长度", "seal_groove_width": "密封槽宽", "seal_groove_depth": "密封槽深",
+    "seal_groove_inset": "密封槽内缩", "tool_diameter": "刀具直径", "tool_length": "刀具长度",
+    "min_edge_distance": "最小边距", "corner_relief": "转角避空",
+}
+SKETCH_DIMENSION_LABELS = {
+    "length": "线长", "distance": "间距", "radius": "半径", "angle": "夹角",
+    "orientation": "方向角", "arc_angle": "圆弧角",
+}
 
 
 def _font():
@@ -92,6 +111,67 @@ def _append_wrapped(lines, label, value, width=48):
                                break_on_hyphens=False) or [prefix])
 
 
+def _drawing_schedules(project):
+    """List only dimensions and datums explicitly stored by the selected design revision."""
+    geometry = project.get("geometry") or {}
+    part_by_feature = {}
+    for part in geometry.get("parts", []):
+        for feature_id in part.get("feature_ids", []):
+            part_by_feature.setdefault(feature_id, part["name"])
+
+    features = {feature["feature_id"]: feature for feature in project.get("features", [])}
+    dimension_rows = []
+    referenced_sketches = {}
+    for feature in features.values():
+        parameters = feature.get("parameters") or {}
+        part_name = part_by_feature.get(feature["feature_id"], "项目特征")
+        for key, value in parameters.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            unit = "°" if key in ("draft_angle", "angle_degrees") else "项" if key == "count" else "mm"
+            dimension_rows.append([part_name[:20], feature.get("name", feature["feature_id"]),
+                                   feature["feature_id"], PARAMETER_LABELS.get(key, key), f"{value:g} {unit}"])
+        feature_label = feature.get("name", feature["feature_id"])
+        for key in ("sketch_id", "profile_sketch_id", "path_sketch_id"):
+            if parameters.get(key):
+                referenced_sketches[parameters[key]] = (part_name, feature_label)
+        for sketch_id in parameters.get("section_sketch_ids", []):
+            referenced_sketches[sketch_id] = (part_name, feature_label)
+
+    sketch_names = {sketch["sketch_id"]: sketch["name"] for sketch in project.get("sketches", [])}
+    for sketch in project.get("sketches", []):
+        owner = referenced_sketches.get(sketch["sketch_id"], ("草图", sketch["name"]))
+        for constraint in sketch.get("constraints", []):
+            kind = constraint.get("kind")
+            value = constraint.get("value")
+            if kind not in ("length", "distance", "radius", "angle", "orientation", "arc_angle") or value is None:
+                continue
+            unit = "°" if kind in ("angle", "orientation", "arc_angle") else "mm"
+            label = f"{sketch_names[sketch['sketch_id']]} · {SKETCH_DIMENSION_LABELS[kind]} · {','.join(constraint['entity_ids'])}"
+            dimension_rows.append([owner[0][:20], owner[1],
+                                   f"{sketch['sketch_id']}:{constraint['constraint_id']}", label,
+                                   f"{value:g} {unit}"])
+
+    definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
+    instances = project.get("instances", [])
+    datum_rows = []
+    for definition in definitions.values():
+        placements = [item for item in instances if item["definition_id"] == definition["definition_id"]]
+        owners = [item["name"] for item in placements] or [definition["name"]]
+        for owner in owners:
+            for datum in definition.get("datums", []):
+                pose = datum.get("pose") or {}
+                position = ", ".join(f"{value:g}" for value in pose.get("translation_mm", [0, 0, 0]))
+                rotation = ", ".join(f"{value:g}" for value in pose.get("rotation_xyzw", [0, 0, 0, 1]))
+                datum_rows.append([owner[:20], datum["name"], datum["datum_id"],
+                                   f"{datum['kind']} / {datum.get('status', 'valid')}",
+                                   f"局部位置 {position} mm；局部姿态 xyzw {rotation}"])
+    if len(dimension_rows) + len(datum_rows) > 5000:
+        # shortcut: cap drawing schedule size at 5000 entries; revisit after production-scale PDF benchmarks.
+        raise ValueError("尺寸与基准条目超过 PDF 当前上限5000项，请缩小图纸范围")
+    return dimension_rows, datum_rows
+
+
 def _same_version_analysis(store, project_id, version, analysis_type):
     summaries = store.list_analysis_runs(project_id, limit=20, analysis_type=analysis_type)
     item = next((run for run in summaries if run["design_version"] == version
@@ -122,6 +202,7 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
         ("正视 / XZ", (0, -1, 0), label("L", dimensions[0]), label("H", dimensions[2])),
         ("侧视 / YZ", (1, 0, 0), label("W", dimensions[1]), label("H", dimensions[2])),
     ]
+    dimension_rows, datum_rows = _drawing_schedules(project)
 
     stream = BytesIO()
     with PdfPages(stream, metadata={"Title": f"{project['name']} 工程图",
@@ -250,6 +331,46 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                  fontsize=7, fontproperties=font, color="#71899a")
         pdf.savefig(fig)
         plt.close(fig)
+
+        schedule_specs = (
+            (dimension_rows, "参数尺寸索引", ["零件", "特征", "特征 ID", "尺寸参数", "值"],
+             [0.14, 0.18, 0.24, 0.23, 0.21],
+             "仅列当前修订中显式保存的数值参数和草图尺寸约束；未指定公差不代表默认制造公差。"),
+            (datum_rows, "基准引用索引", ["零件/实例", "基准名称", "基准 ID", "类型/状态", "局部位置与姿态"],
+             [0.14, 0.18, 0.17, 0.15, 0.36],
+             "姿态使用当前零件定义的局部坐标和 xyzw 四元数；不代表形位公差或装配公差。"),
+        )
+        for schedule_rows, title, columns, widths, note in schedule_specs:
+            displayed_rows = schedule_rows
+            for start in range(0, max(1, len(displayed_rows)), 36):
+                page_rows = displayed_rows[start:start + 36]
+                fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
+                fig.text(0.055, 0.945, f"{project['name']} · {title}", fontsize=18,
+                         fontproperties=font, weight="bold", color="#233c4c")
+                fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
+                         fontsize=13, fontproperties=font, color="#233c4c")
+                fig.text(0.055, 0.91, note, fontsize=8, fontproperties=font, color="#668093")
+                if page_rows:
+                    ax = fig.add_axes([0.055, 0.12, 0.89, 0.75])
+                    ax.axis("off")
+                    table_height = min(0.75, (len(page_rows) + 1) * 0.035)
+                    table = ax.table(cellText=page_rows, colLabels=columns, colWidths=widths,
+                                     bbox=[0, 1 - table_height / 0.75, 1, table_height / 0.75],
+                                     cellLoc="left", colLoc="left")
+                    table.auto_set_font_size(False)
+                    table.set_fontsize(6.5)
+                    for cell in table.get_celld().values():
+                        cell.get_text().set_fontproperties(font)
+                        cell.set_edgecolor("#d5e0e7")
+                        cell.set_linewidth(0.35)
+                else:
+                    fig.text(0.055, 0.82, f"当前修订没有已定义的{title}条目。",
+                             fontsize=12, fontproperties=font, color="#334b5b")
+                fig.text(0.945, 0.045,
+                         f"Project {project['id']}  ·  STEP SHA-256 {step_sha256}  ·  {start + 1}–{min(start + 36, len(schedule_rows)) if schedule_rows else 0} / {len(schedule_rows)}",
+                         ha="right", fontsize=6.5, fontproperties=font, color="#71899a")
+                pdf.savefig(fig)
+                plt.close(fig)
 
         for start in range(12, len(rows), 32):
             continuation = plt.figure(figsize=(16.54, 11.69), facecolor="white")
