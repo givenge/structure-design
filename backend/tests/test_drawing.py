@@ -131,7 +131,7 @@ def test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf(tmp_pa
         assert project["current_version"] == 2
         assert project["geometry"]["design_version"] == 2
         assert project["schema_version"] == "1.0"
-        assert project["drawing_annotations"] == [annotation]
+        assert project["drawing_annotations"] == [{**annotation, "sketch_id": None, "constraint_id": None}]
         store = client.app.state.service.store
         step_path = store.artifact_dir(project["id"], 2) / "model.step"
         step_shape = cq.importers.importStep(str(step_path)).val()

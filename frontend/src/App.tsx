@@ -2541,8 +2541,11 @@ function AccessManager({ onClose }: { onClose: () => void }) {
 }
 function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onClose: () => void }) {
   const state = useDesign();
-  const [featureId, setFeatureId] = useState(project.features[0]?.feature_id ?? ""),
+  const [targetMode, setTargetMode] = useState<"feature_parameter" | "sketch_constraint">("feature_parameter"),
+    [featureId, setFeatureId] = useState(project.features[0]?.feature_id ?? ""),
     [parameter, setParameter] = useState(""),
+    [sketchId, setSketchId] = useState(""),
+    [constraintId, setConstraintId] = useState(""),
     [kind, setKind] = useState<DrawingAnnotation["kind"]>("linear"),
     [symbol, setSymbol] = useState<NonNullable<DrawingAnnotation["symbol"]>>("parallelism"),
     [value, setValue] = useState("0.1"),
@@ -2555,26 +2558,59 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
       typeof current === "number" && Number.isFinite(current) && name !== "count"
       && (kind === "angular" ? angularParameters.has(name) : !angularParameters.has(name))),
     selectedParameter = parameters.some(([name]) => name === parameter) ? parameter : parameters[0]?.[0] ?? "",
-    definition = project.part_definitions.find((item) => item.definition_id === feature?.target_definition_id),
+    sketchTargets = project.sketches.flatMap((sketch) => {
+      const profile = sketch.entities.filter((entity) => !entity.construction),
+        consumers = project.features.filter((item) => (item.type === "cut" || item.type === "hole")
+          && item.parameters.sketch_id === sketch.sketch_id
+          && project.part_definitions.find((part) => part.definition_id === item.target_definition_id)
+            ?.manufacturing?.process === "cnc");
+      if (sketch.plane !== "XY" || profile.length !== 4 || !profile.every((entity) => entity.type === "line")
+        || consumers.length !== 1 || consumers[0].type !== "cut"
+        || sketch.constraints.some((constraint) => constraint.kind !== "length")) return [];
+      const lineIds = new Set(profile.map((entity) => entity.entity_id));
+      return sketch.constraints.filter((constraint) => constraint.kind === "length" && constraint.value !== null
+        && constraint.entity_ids.length === 1 && lineIds.has(constraint.entity_ids[0]))
+        .map((constraint) => ({ sketch, constraint, feature: consumers[0] }));
+    }),
+    sketchOptions = [...new Map(sketchTargets.map((item) => [item.sketch.sketch_id, item.sketch])).values()],
+    selectedSketch = sketchOptions.find((item) => item.sketch_id === sketchId) ?? sketchOptions[0],
+    sketchConstraints = sketchTargets.filter((item) => item.sketch.sketch_id === selectedSketch?.sketch_id),
+    selectedSketchTarget = sketchConstraints.find((item) => item.constraint.constraint_id === constraintId)
+      ?? sketchConstraints[0],
+    targetFeature = targetMode === "sketch_constraint" ? selectedSketchTarget?.feature : feature,
+    definition = project.part_definitions.find((item) => item.definition_id === targetFeature?.target_definition_id),
     datums = definition?.datums.filter((item) => item.status === "valid") ?? [],
-    requiresDatum = kind === "geometric" && symbol !== "flatness";
+    annotationKind = targetMode === "sketch_constraint" ? "linear" : kind,
+    requiresDatum = annotationKind === "geometric" && symbol !== "flatness";
 
   return (
     <Modal title="图纸公差与 GD&T" onClose={onClose}>
       <div className="modal-content">
-        <p className="drawing-annotation-note">仅记录你明确提供的值与来源，引用当前特征参数和已定义基准；不自动推断或验算制造要求。</p>
+        <p className="drawing-annotation-note">记录你明确提供的值与来源；尺寸可引用特征参数或 CNC 草图线长约束，几何公差可引用已定义基准；不自动推断或验算制造要求。</p>
         <form onSubmit={async (event) => {
           event.preventDefault();
-          if (!selectedParameter) return;
+          if (targetMode === "feature_parameter" && !selectedParameter) return;
+          if (targetMode === "sketch_constraint" && !selectedSketchTarget) return;
+          const target = targetMode === "feature_parameter"
+            ? { feature_id: featureId, parameter: selectedParameter }
+            : { sketch_id: selectedSketchTarget!.sketch.sketch_id,
+                constraint_id: selectedSketchTarget!.constraint.constraint_id };
           const annotation: DrawingAnnotation = {
             annotation_id: `drawing-${crypto.randomUUID().replaceAll("-", "")}`,
-            feature_id: featureId, parameter: selectedParameter, kind, value: Number(value),
-            symbol: kind === "geometric" ? symbol : null,
+            ...target, kind: annotationKind, value: Number(value),
+            symbol: annotationKind === "geometric" ? symbol : null,
             datum_ids: requiresDatum && datumId ? [datumId] : [],
             source_kind: sourceKind, source_reference: sourceReference.trim(),
           };
           if (await state.addDrawingAnnotation(annotation)) setSourceReference("");
         }}>
+          <label className="stacked-label">
+            标注目标
+            <select value={targetMode} onChange={(event) => setTargetMode(event.target.value as typeof targetMode)}>
+              <option value="feature_parameter">特征参数</option><option value="sketch_constraint">CNC 草图线长度约束</option>
+            </select>
+          </label>
+          {targetMode === "feature_parameter" ? <>
           <label className="stacked-label">
             特征
             <select value={featureId} onChange={(event) => { setFeatureId(event.target.value); setParameter(""); }}>
@@ -2609,8 +2645,24 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
               </select>
             </label>}
           </>}
+          </> : <>
+            <label className="stacked-label">
+              草图
+              <select value={selectedSketch?.sketch_id ?? ""} onChange={(event) => { setSketchId(event.target.value); setConstraintId(""); }}>
+                {sketchOptions.map((item) => <option key={item.sketch_id} value={item.sketch_id}>{item.name} · {item.sketch_id}</option>)}
+              </select>
+            </label>
+            <label className="stacked-label">
+              线长约束
+              <select value={selectedSketchTarget?.constraint.constraint_id ?? ""} onChange={(event) => setConstraintId(event.target.value)}>
+                {sketchConstraints.map((item) => <option key={item.constraint.constraint_id} value={item.constraint.constraint_id}>
+                  {item.constraint.entity_ids[0]} · {item.constraint.value} mm
+                </option>)}
+              </select>
+            </label>
+          </>}
           <label className="stacked-label">
-            公差值（{kind === "angular" ? "°" : "mm"}）
+            公差值（{annotationKind === "angular" ? "°" : "mm"}）
             <input required type="number" min="0.000001" max="1000" step="any" value={value} onChange={(event) => setValue(event.target.value)} />
           </label>
           <label className="stacked-label">
@@ -2623,13 +2675,15 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
             来源与条款
             <input required maxLength={120} value={sourceReference} onChange={(event) => setSourceReference(event.target.value)} placeholder="例如：用户指定；标准号、版本与条款；文件名与页码" />
           </label>
-          <button className="primary" disabled={!!state.busy || !selectedParameter || !sourceReference.trim() || (requiresDatum && (!datumId || !datums.length))}>
+          <button className="primary" disabled={!!state.busy
+            || (targetMode === "feature_parameter" ? !selectedParameter : !selectedSketchTarget)
+            || !sourceReference.trim() || (requiresDatum && (!datumId || !datums.length))}>
             保存到新设计修订
           </button>
         </form>
         {project.drawing_annotations.length > 0 && <ul className="drawing-annotation-list">
           {project.drawing_annotations.map((item) => <li key={item.annotation_id}>
-            <span><strong>{item.feature_id}.{item.parameter}</strong><small>{item.kind === "geometric" ? `${item.symbol} ${item.value} mm` : `±${item.value}${item.kind === "angular" ? "°" : " mm"}`} · {item.source_reference}</small></span>
+            <span><strong>{item.feature_id ? `${item.feature_id}.${item.parameter}` : `${item.sketch_id}.${item.constraint_id}`}</strong><small>{item.kind === "geometric" ? `${item.symbol} ${item.value} mm` : `±${item.value}${item.kind === "angular" ? "°" : " mm"}`} · {item.source_reference}</small></span>
             <button className="text-button" disabled={!!state.busy} onClick={() => void state.deleteDrawingAnnotation(item.annotation_id)}>移除</button>
           </li>)}
         </ul>}

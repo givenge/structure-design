@@ -416,7 +416,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                 {"entity_id": "rect-right", "type": "line", "start": [10, -12], "end": [10, -8]},
                 {"entity_id": "rect-top", "type": "line", "start": [10, -8], "end": [5, -8]},
                 {"entity_id": "rect-left", "type": "line", "start": [5, -8], "end": [5, -12]},
-            ], "constraints": [],
+            ], "constraints": [
+                {"constraint_id": "rect-width", "kind": "length", "entity_ids": ["rect-bottom"], "value": 5},
+                {"constraint_id": "rect-height", "kind": "length", "entity_ids": ["rect-right"], "value": 4},
+            ],
         }})
         assert rectangle_sketch.status_code == 200, rectangle_sketch.text
         project = rectangle_sketch.json()["project"]
@@ -484,6 +487,14 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "parameter": "length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-rectangle-width", "sketch_id": "four-cnc-rectangle-sketch",
+             "constraint_id": "rect-width", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-rectangle-height", "sketch_id": "four-cnc-rectangle-sketch",
+             "constraint_id": "rect-height", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
         ]
         for annotation in annotations:
             annotated = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
@@ -491,6 +502,12 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             })
             assert annotated.status_code == 200, annotated.text
             project = annotated.json()
+        duplicate_constraint = {**annotations[-2], "annotation_id": "duplicate-rectangle-width"}
+        duplicate_response = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
+            "expected_version": project["current_version"], "annotation": duplicate_constraint,
+        })
+        assert duplicate_response.status_code == 422
+        assert client.get(f"/api/v1/projects/{project['id']}").json()["current_version"] == project["current_version"]
 
         processes = {row["process"] for row in client.get(
             f"/api/v1/projects/{project['id']}/bom?version={project['current_version']}"
@@ -522,7 +539,8 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         drawing_step = cq.importers.importStep(str(
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
-        assert len(projection_pages) == 8, projection_status
+        assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
+        assert len(projection_pages) == 12, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -538,10 +556,19 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert all(item["model_size"] == (10, 2) for item in sketch_holes)
         assert all(item["subshape_kind"] == "sketch-hole-wall" for item in sketch_holes)
         rectangle_cuts = [item for item in projection_pages
-                          if item["feature"]["feature_id"] == "four-cnc-rectangle-cut"]
+                          if item["subshape_kind"] == "sketch-rect-cut"]
         assert len(rectangle_cuts) == 2
         assert all(item["model_size"] == (10, 4) for item in rectangle_cuts)
         assert all(item["subshape_kind"] == "sketch-rect-cut" for item in rectangle_cuts)
+        constraint_projections = [item for item in projection_pages
+                                  if (item.get("sketch_constraint") or {}).get("constraint_id")
+                                  in ("rect-width", "rect-height")]
+        assert len(constraint_projections) == 4
+        assert {(item["sketch_constraint"]["constraint_id"], item["axis"], item["model_size"])
+                for item in constraint_projections} == {
+                    ("rect-width", 0, (5, 4)), ("rect-height", 1, (5, 4)),
+                }
+        assert all(item["subshape_kind"] == "sketch-rect-profile" for item in constraint_projections)
         annotation_rows = _drawing_annotation_rows(project, projection_status)
 
         timestamp = "2026-10-21T12:00:00+00:00"

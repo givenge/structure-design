@@ -1142,7 +1142,7 @@ class DesignService:
         try:
             project = Project.model_validate(project.model_dump())
         except ValidationError:
-            raise DesignError("invalid_drawing_annotation", "目标参数/基准无效，或该目标已有同类型标注", 422) from None
+            raise DesignError("invalid_drawing_annotation", "目标参数/草图约束/基准无效，或该目标已有同类型标注", 422) from None
         return await self.commit(project, expected_version, set(), "add_drawing_annotation", "user",
                                  f"添加图纸标注 {annotation.annotation_id}",
                                  {"drawing_annotation_id": annotation.annotation_id}, recompute=False,

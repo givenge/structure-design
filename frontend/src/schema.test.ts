@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseProject, optimizationSchema, featureSchema, jointSchema, specSchema, dynamicsRunSchema, staticAnalysisRunSchema } from "./schema";
+import { parseProject, optimizationSchema, featureSchema, jointSchema, specSchema, dynamicsRunSchema, staticAnalysisRunSchema, drawingAnnotationSchema } from "./schema";
 import { manufacturingSettingsSchema, sheetMetalBendDataSchema } from "./materials";
 import { compareProjects } from "./compare";
 import { projectFixture } from "./schema.fixture";
@@ -13,7 +13,18 @@ describe("versioned CAD response boundary", () => {
     }];
     expect(parseProject(project).drawing_annotations[0].source_reference).toContain("ISO 2768");
     project.drawing_annotations[0].feature_id = "missing";
-    expect(() => parseProject(project)).toThrow("引用不存在的特征");
+    expect(() => parseProject(project)).toThrow("引用不存在的目标");
+  });
+  it("accepts a linear tolerance tied to one sketch constraint", () => {
+    const annotation = drawingAnnotationSchema.parse({
+      annotation_id: "profile-width", sketch_id: "cut-profile", constraint_id: "width",
+      kind: "linear", value: 0.1, symbol: null, datum_ids: [],
+      source_kind: "user_instruction", source_reference: "用户明确指定 ±0.1 mm",
+    });
+    expect(annotation.constraint_id).toBe("width");
+    expect(() => drawingAnnotationSchema.parse({
+      ...annotation, feature_id: "cut", parameter: "length",
+    })).toThrow("必须且只能引用一个");
   });
   it("parses list-valued loft feature parameters for the generic editor", () => {
     const feature = featureSchema.parse({

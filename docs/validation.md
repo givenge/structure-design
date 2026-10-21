@@ -594,3 +594,12 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 定向 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **14 passed / 1 Starlette/httpx 弃用提醒 / 52.51s**；`git diff --check` 通过。完整 `make test` → **264 backend passed / 1 warning / 173.18s；18 solver checks / 0.035s；139 frontend passed / 5 files / 0.450s**。`make build` → TypeScript/Vite通过 / 1.27s；JS 1002.24kB、gzip 268.28kB，保留既有 >500kB 提醒。
 - `.artifacts/pdf-qa/cnc-sketch-rectangle.pdf` 为单页 A3（1190.88×841.68 pt、50,471 bytes），已渲染检查四直壁 STEP 投影、切削长度、横向宽度、来源、公差、SHA/修订和比例；样例由忽略规则排除在 Git 之外。
 - P7.4 仍为 `[ ]`。目前没有从四边反推高度/宽度作为新公差目标；无约束矩形槽页仅直接标注 feature.length 和真实 STEP 截面宽度。下一步须为 profile 宽高加入明确的 sketch constraint 目标来源，并验证约束值与最终 STEP 唯一几何对应；不能唯一匹配继续只列索引。
+
+## 2026-10-22：P7.4 草图约束来源及宽高公差投影（进行中）
+
+- 当前 `DrawingAnnotation` 目标支持两种互斥引用：`feature_id + parameter` 或 `sketch_id + constraint_id`。没有新增 API 路径、schema 版本或兼容适配；同一单一 Project 直接保存目标。草图引用当前仅允许绑定一条线长约束，且 sketch 必须由唯一的 CNC `cut` 使用；重复同一目标返回 422，不创建新修订。草图目标只接受线性公差，不接受角度/GD&T datum。
+- PDF 公差来源索引显示草图名、约束 ID、实体 ID 和名义尺寸。对四条直线构成、所有已存线长约束均与源线段长度一致的矩形 XY 草图，从 STEP 最终几何中匹配四个平面侧壁，并将宽度/高度约束分别投影到矩形 profile 的 X/Y 方向；两个平移 CNC 实例都得到独立页面。其他草图约束保留索引状态。
+- 前端同一对话框现在可选“特征参数”或“CNC 草图线长度约束”；候选目标只从当前被一个 CNC cut 使用的矩形草图中列出。Project Zod 和 Pydantic 都验证唯一目标、当前 sketch/constraint 和线性单位。原有 feature.parameter 目标继续使用同一个对象与接口，不引入旧 API/第二模型。
+- 定向 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **14 passed / 1 Starlette/httpx 弃用提醒 / 52.80s**；重复约束目标回归 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 25.69s**。完整 `make test` → **264 backend passed / 1 warning / 174.72s；18 solver checks / 0.034s；140 frontend passed / 5 files / 0.408s**。`make build` → TypeScript/Vite通过 / 1.29s；JS 1006.26kB、gzip269.43kB，保留既有 >500kB 提醒；`git diff --check` 通过。
+- `.artifacts/pdf-qa/cnc-sketch-constraint-rect-width.pdf` 与 `...-rect-height.pdf` 分别为单页 A3（1190.88×841.68 pt，52,282 / 51,368 bytes），均已渲染并复核约束目标、公差箭头方向、另一轴 STEP 尺寸、来源、SHA/修订和比例；PDF/PNG/STEP 均由忽略规则排除在 Git 之外。
+- P7.4 保持 `[ ]`。草图约束映射当前只覆盖四直边矩形的 `length`；圆/弧半径、distance、其他轮廓、其他特征消费者和完整 GD&T 控制框/几何验算尚未实现/验收。下一步评估单圆 XY CNC 孔的半径约束，只有能够从最终 STEP 面绘制真实径向引线时才显示。

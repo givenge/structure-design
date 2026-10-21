@@ -188,6 +188,7 @@ def _drawing_schedules(project):
 
 def _drawing_annotation_rows(project, projection_status=None):
     features = {item["feature_id"]: item for item in project.get("features", [])}
+    sketches = {item["sketch_id"]: item for item in project.get("sketches", [])}
     definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
     owners = _feature_part_names(project)
     source_labels = {"user_instruction": "用户明确要求", "standard": "标准", "document": "来源文件"}
@@ -196,11 +197,26 @@ def _drawing_annotation_rows(project, projection_status=None):
     projection_status = projection_status or {}
     rows = []
     for item in project.get("drawing_annotations", []):
-        feature = features[item["feature_id"]]
-        owner_names = owners.get(item["feature_id"], [])
-        owner = owner_names[0] if owner_names else definitions.get(feature.get("target_definition_id"), {}).get("name", "项目特征")
-        if len(owner_names) > 1:
-            owner += f" 等{len(owner_names)}个实例"
+        if item.get("feature_id"):
+            feature = features[item["feature_id"]]
+            owner_names = owners.get(item["feature_id"], [])
+            owner = owner_names[0] if owner_names else definitions.get(feature.get("target_definition_id"), {}).get("name", "项目特征")
+            target = f"{feature['feature_id']}.{item['parameter']}"
+            if len(owner_names) > 1:
+                owner += f" 等{len(owner_names)}个实例"
+        else:
+            sketch = sketches[item["sketch_id"]]
+            constraint = next(value for value in sketch["constraints"]
+                              if value["constraint_id"] == item["constraint_id"])
+            feature = next(value for value in features.values()
+                           if value.get("type") == "cut"
+                           and value.get("parameters", {}).get("sketch_id") == sketch["sketch_id"])
+            owner_names = owners.get(feature["feature_id"], [])
+            owner = owner_names[0] if owner_names else definitions.get(feature.get("target_definition_id"), {}).get("name", "项目特征")
+            target = (f"{sketch['name']} · {constraint['constraint_id']} · "
+                      f"{','.join(constraint['entity_ids'])} · {constraint['value']:g} mm")
+            if len(owner_names) > 1:
+                owner += f" 等{len(owner_names)}个实例"
         unit = "°" if item["kind"] == "angular" else "mm"
         if item["kind"] == "geometric":
             value = f"{symbol_labels[item['symbol']]} {item['value']:g} mm"
@@ -208,7 +224,7 @@ def _drawing_annotation_rows(project, projection_status=None):
             value = f"±{item['value']:g} {unit}"
         datums = "、".join(item.get("datum_ids", [])) or "—"
         source = f"{source_labels[item['source_kind']]}：{item['source_reference']}"
-        rows.append([textwrap.fill(f"{owner} · {feature['feature_id']}.{item['parameter']}", 40), value,
+        rows.append([textwrap.fill(f"{owner} · {target}", 40), value,
                      textwrap.fill(datums, 20), textwrap.fill(source, 30),
                      textwrap.fill(projection_status.get(item["annotation_id"], "仅参数索引"), 22)])
     return rows
@@ -304,6 +320,7 @@ def _counterbore_cylinder_face(solid, part, parameters, parameter):
     return matches[0] if len(matches) == 1 else None
 
 
+# shortcut: map only exact XY circles/rectangles until the solver exposes resolved entities with stable IDs.
 def _sketch_hole_face(solid, feature, sketch, instance, instances):
     if sketch.get("plane") != "XY" or sketch.get("constraints"):
         return None
@@ -352,11 +369,19 @@ def _sketch_hole_face(solid, feature, sketch, instance, instances):
 
 
 def _sketch_rectangle_faces(solid, feature, sketch, instance, instances):
-    if sketch.get("plane") != "XY" or sketch.get("constraints"):
+    if sketch.get("plane") != "XY":
         return None
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     if len(profile) != 4 or any(item.get("type") != "line" for item in profile):
         return None
+    lines = {item["entity_id"]: item for item in profile}
+    for constraint in sketch.get("constraints", []):
+        line = lines.get(constraint.get("entity_ids", [None])[0])
+        if (constraint.get("kind") != "length" or line is None or constraint.get("value") is None
+                or not math.isclose(math.hypot(line["end"][0] - line["start"][0],
+                                               line["end"][1] - line["start"][1]),
+                                    constraint["value"], rel_tol=1e-7, abs_tol=1e-4)):
+            return None
     x_values = sorted(point[0] for item in profile for point in (item["start"], item["end"]))
     y_values = sorted(point[1] for item in profile for point in (item["start"], item["end"]))
     xs, ys = [], []
@@ -467,8 +492,27 @@ def _step_dimension_annotations(project, step_shape):
     solids = step_shape.Solids()
     pages, statuses = [], {}
     for annotation in project.get("drawing_annotations", []):
-        feature = features.get(annotation["feature_id"], {})
-        parameter = annotation.get("parameter")
+        projection_annotation = annotation
+        sketch_constraint = None
+        if annotation.get("feature_id"):
+            feature = features.get(annotation["feature_id"], {})
+            parameter = annotation["parameter"]
+            value = feature.get("parameters", {}).get(parameter)
+        else:
+            sketch = sketches.get(annotation.get("sketch_id"))
+            sketch_constraint = next((item for item in sketch.get("constraints", [])
+                                      if item["constraint_id"] == annotation.get("constraint_id")), None) if sketch else None
+            consumers = [item for item in features.values() if item.get("type") == "cut"
+                         and item.get("parameters", {}).get("sketch_id") == annotation.get("sketch_id")]
+            if sketch is None or sketch_constraint is None or len(consumers) != 1:
+                statuses[annotation["annotation_id"]] = "仅参数索引：草图约束没有唯一的当前切削实体"
+                continue
+            feature = consumers[0]
+            parameter = "length"
+            value = sketch_constraint.get("value")
+            projection_annotation = {**annotation, "feature_id": feature["feature_id"],
+                                     "parameter": parameter, "sketch_constraint": sketch_constraint,
+                                     "sketch_name": sketch["name"]}
         is_overall = (feature.get("target_definition_id") is None
                       and parameter in _STEP_SPAN_PARAMETERS.get(feature.get("type"), set()))
         is_pocket = (feature.get("type") == "pocket" and parameter in ("length", "width")
@@ -481,7 +525,7 @@ def _step_dimension_annotations(project, step_shape):
         reason = "仅参数索引：当前没有该参数的 STEP 尺寸映射"
         candidates = []
         if annotation.get("kind") == "linear" and (is_overall or is_pocket or is_counterbore or is_sketch_cut):
-            owner_parts = [part for part in parts if annotation["feature_id"] in part.get("feature_ids", [])
+            owner_parts = [part for part in parts if feature["feature_id"] in part.get("feature_ids", [])
                            and part.get("kind") in ("manufactured", "purchased")
                            and (not (is_pocket or is_counterbore or is_sketch_cut)
                                 or instances.get(part.get("part_id"), {}).get("definition_id")
@@ -504,7 +548,6 @@ def _step_dimension_annotations(project, step_shape):
                         break
                     bbox = part["bbox"]
                     spans = [bbox["max"][axis] - bbox["min"][axis] for axis in range(3)]
-                    value = feature["parameters"][annotation["parameter"]]
                     subshape = solid
                     if is_pocket:
                         parameters = feature["parameters"]
@@ -557,15 +600,39 @@ def _step_dimension_annotations(project, step_shape):
                         if _duplicate_feature(features.values(), feature, ("sketch_id", "length", "reverse")):
                             reason = "仅参数索引：多个切削特征对应相同 STEP 局部面"
                             break
-                        subshape = _sketch_hole_face(solid, feature, sketch,
-                                                     instances.get(part.get("part_id"), {}), instances)
-                        if subshape is not None:
+                        if sketch_constraint is not None:
+                            if (sketch_constraint.get("kind") != "length"
+                                    or len(sketch_constraint.get("entity_ids", [])) != 1):
+                                reason = "仅参数索引：当前只映射单线段长度约束"
+                                break
+                            faces = _sketch_rectangle_faces(solid, feature, sketch,
+                                                            instances.get(part.get("part_id"), {}), instances)
+                            entity = next((item for item in sketch["entities"]
+                                           if item["entity_id"] == sketch_constraint["entity_ids"][0]), None)
+                            if faces is None or entity is None or entity.get("type") != "line":
+                                reason = "仅参数索引：草图约束不能唯一映射到 STEP 矩形轮廓"
+                                break
+                            subshape = cq.Compound.makeCompound(faces)
+                            xs_profile = [point[0] for item in sketch["entities"]
+                                          for point in (item["start"], item["end"])]
+                            ys_profile = [point[1] for item in sketch["entities"]
+                                          for point in (item["start"], item["end"])]
+                            model_size = (max(xs_profile) - min(xs_profile),
+                                          max(ys_profile) - min(ys_profile))
+                            axis = (0 if math.isclose(entity["start"][1], entity["end"][1],
+                                                      rel_tol=0, abs_tol=1e-7) else 1)
+                            direction, view_name = (0, 0, 1), "俯视 / XY 草图尺寸约束"
+                            subshape_kind = "sketch-rect-profile"
+                        else:
+                            subshape = _sketch_hole_face(solid, feature, sketch,
+                                                         instances.get(part.get("part_id"), {}), instances)
+                        if sketch_constraint is None and subshape is not None:
                             radius = next(item["radius"] for item in sketch["entities"]
                                           if item.get("type") == "circle" and not item.get("construction"))
                             model_size = (feature["parameters"]["length"], 2 * radius)
                             subshape_kind = "sketch-hole-wall"
                             view_name = "侧视 / YZ 圆孔壁"
-                        else:
+                        elif sketch_constraint is None:
                             faces = _sketch_rectangle_faces(solid, feature, sketch,
                                                             instances.get(part.get("part_id"), {}), instances)
                             if faces is None:
@@ -577,7 +644,8 @@ def _step_dimension_annotations(project, step_shape):
                             model_size = (feature["parameters"]["length"], max(y_values) - min(y_values))
                             subshape_kind = "sketch-rect-cut"
                             view_name = "侧视 / YZ 矩形切削壁"
-                        axis, direction = 0, (1, 0, 0)
+                        if sketch_constraint is None:
+                            axis, direction = 0, (1, 0, 0)
                     else:
                         matching_axes = [axis for axis, span in enumerate(spans)
                                          if math.isclose(span, value, rel_tol=1e-7, abs_tol=1e-4)]
@@ -598,13 +666,18 @@ def _step_dimension_annotations(project, step_shape):
                         paths = [[(y, x) for x, y in path] for path in paths]
                     xs = [x for path in paths for x, _ in path]
                     ys = [y for path in paths for _, y in path]
-                    if (not xs or not ys or max(xs) <= min(xs) or max(ys) <= min(ys)
-                            or not math.isclose((max(xs) - min(xs)) / (max(ys) - min(ys)),
-                                                model_size[0] / model_size[1], rel_tol=0.03, abs_tol=0.02)):
+                    if not xs or not ys or max(xs) <= min(xs) or max(ys) <= min(ys):
                         reason = "仅参数索引：STEP 投影视图与外形尺寸不一致"
                         break
+                    projection_ratio = (max(xs) - min(xs)) / (max(ys) - min(ys))
+                    model_ratio = model_size[0] / model_size[1]
+                    if not math.isclose(projection_ratio, model_ratio, rel_tol=0.03, abs_tol=0.02):
+                        reason = (f"仅参数索引：STEP 投影视图与外形尺寸不一致"
+                                  f"（投影宽高比 {projection_ratio:.6g}，预期 {model_ratio:.6g}）")
+                        break
                     staged.append((solid_index, {
-                        "annotation": annotation, "feature": feature, "part": part,
+                        "annotation": projection_annotation, "feature": feature, "part": part,
+                        "sketch_constraint": sketch_constraint,
                         "shape": subshape, "axis": axis, "spans": spans, "paths": paths,
                         "view_name": view_name, "model_size": model_size,
                         "subshape_kind": ("pocket-bottom" if is_pocket else
@@ -927,9 +1000,18 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     feature = detail["feature"]
     part = detail["part"]
     spans = detail["spans"]
-    value = feature["parameters"][annotation["parameter"]]
-    target = f"{feature['name']}.{annotation['parameter']} {value:g} ±{annotation['value']:g} mm"
-    if detail.get("subshape_kind") in ("sketch-hole-wall", "sketch-rect-cut"):
+    constraint = detail.get("sketch_constraint")
+    if constraint is None:
+        value = feature["parameters"][annotation["parameter"]]
+        target = f"{feature['name']}.{annotation['parameter']} {value:g} ±{annotation['value']:g} mm"
+    else:
+        value = constraint["value"]
+        target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
+                  f"{constraint['entity_ids'][0]} 长度 {value:g} ±{annotation['value']:g} mm")
+    if detail.get("subshape_kind") == "sketch-rect-profile":
+        horizontal = target if detail["axis"] == 0 else f"STEP 外形 X {detail['model_size'][0]:g} mm"
+        vertical = target if detail["axis"] == 1 else f"STEP 外形 Y {detail['model_size'][1]:g} mm"
+    elif detail.get("subshape_kind") in ("sketch-hole-wall", "sketch-rect-cut"):
         vertical = (f"STEP 圆孔直径 Ø{detail['model_size'][1]:g} mm"
                     if detail["subshape_kind"] == "sketch-hole-wall"
                     else f"STEP 切削宽度 {detail['model_size'][1]:g} mm")
@@ -953,7 +1035,9 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         horizontal = f"STEP 外形 X {spans[0]:g} mm"
         vertical = target
     fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
-    fig.text(0.055, 0.945, f"{part['name']} · {feature['name']}.{annotation['parameter']} · STEP 子形状投影",
+    title_target = (f"{annotation['sketch_name']}.{constraint['constraint_id']}"
+                    if constraint is not None else f"{feature['name']}.{annotation['parameter']}")
+    fig.text(0.055, 0.945, f"{part['name']} · {title_target} · STEP 子形状投影",
              fontsize=18, fontproperties=font, weight="bold", color="#233c4c")
     fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
              fontsize=13, fontproperties=font, color="#233c4c")
@@ -978,7 +1062,7 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     scale = _scale_label((scale_x + scale_y) / 2)
     source_kinds = {"user_instruction": "用户明确要求", "standard": "标准", "document": "来源文件"}
     fig.text(0.055, 0.11,
-             f"比例 {scale} · 尺寸箭头仅在参数与同版 STEP 局部几何唯一匹配后生成 · 来源：{source_kinds[annotation['source_kind']]}：{annotation['source_reference']}",
+             f"比例 {scale} · 尺寸箭头仅在标注目标与同版 STEP 局部几何唯一匹配后生成 · 来源：{source_kinds[annotation['source_kind']]}：{annotation['source_reference']}",
              fontsize=8, fontproperties=font, color="#334b5b")
     fig.text(0.055, 0.075,
              "视图由保存修订的 STEP 实体生成；不能唯一映射的标注只保留在参数来源索引，不伪造引线。",

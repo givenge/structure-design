@@ -369,8 +369,10 @@ export const designBriefSchema = z.object({
 });
 export const drawingAnnotationSchema = z.object({
   annotation_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
-  feature_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
-  parameter: z.string().min(1).max(100).regex(/^[A-Za-z0-9_]+$/),
+  feature_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/).nullable().optional(),
+  parameter: z.string().min(1).max(100).regex(/^[A-Za-z0-9_]+$/).nullable().optional(),
+  sketch_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/).nullable().optional(),
+  constraint_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/).nullable().optional(),
   kind: z.enum(["linear", "angular", "geometric"]),
   value: number.positive().max(1000),
   symbol: z.enum(["flatness", "parallelism", "perpendicularity", "position"]).nullable(),
@@ -378,6 +380,13 @@ export const drawingAnnotationSchema = z.object({
   source_kind: z.enum(["user_instruction", "standard", "document"]),
   source_reference: z.string().min(1).max(120),
 }).strict().superRefine((annotation, ctx) => {
+  const featureTarget = !!annotation.feature_id && !!annotation.parameter;
+  const sketchTarget = !!annotation.sketch_id && !!annotation.constraint_id;
+  if (featureTarget === sketchTarget || (!!annotation.feature_id !== !!annotation.parameter)
+    || (!!annotation.sketch_id !== !!annotation.constraint_id))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "必须且只能引用一个特征参数或草图约束" });
+  if (sketchTarget && (annotation.kind !== "linear" || annotation.symbol !== null || annotation.datum_ids.length > 0))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "草图尺寸约束只支持线性公差" });
   if ((annotation.kind === "geometric") !== (annotation.symbol !== null)
     || (annotation.kind !== "geometric" && annotation.datum_ids.length > 0)
     || (annotation.symbol === "flatness" && annotation.datum_ids.length > 0)
@@ -472,11 +481,32 @@ export const projectSchema = z
     if (new Set(ids).size !== ids.length)
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "重复的特征标识" });
     const annotationTargets = project.drawing_annotations.map((item) =>
-      JSON.stringify([item.feature_id, item.parameter, item.kind, item.symbol, item.datum_ids]));
+      JSON.stringify([item.feature_id ? "feature" : "sketch", item.feature_id ?? item.sketch_id,
+        item.parameter ?? item.constraint_id, item.kind, item.symbol, item.datum_ids]));
+    const sketchIds = new Set(project.sketches.map((item) => item.sketch_id));
+    const featureSketchReferences = new Map(project.features.flatMap((feature) =>
+      typeof feature.parameters.sketch_id === "string" ? [[feature.parameters.sketch_id, feature.feature_id] as const] : []));
+    const invalidAnnotationTarget = project.drawing_annotations.some((item) => {
+      if (item.feature_id) return !ids.includes(item.feature_id);
+      const sketch = project.sketches.find((entry) => entry.sketch_id === item.sketch_id);
+      const constraint = sketch?.constraints.find((entry) => entry.constraint_id === item.constraint_id);
+      const entity = sketch?.entities.find((entry) => entry.entity_id === constraint?.entity_ids[0]);
+      const consumers = project.features.filter((feature) => (feature.type === "cut" || feature.type === "hole")
+        && feature.parameters.sketch_id === item.sketch_id);
+      const definition = consumers.length === 1
+        ? project.part_definitions.find((part) => part.definition_id === consumers[0].target_definition_id)
+        : undefined;
+      return !sketch || sketch.plane !== "XY" || !constraint || constraint.kind !== "length"
+        || constraint.value === null || !entity || entity.type !== "line"
+        || sketch.constraints.some((entry) => entry.kind !== "length" || entry.value === null)
+        || consumers.length !== 1 || consumers[0].type !== "cut" || definition?.manufacturing?.process !== "cnc";
+    });
     if (new Set(project.drawing_annotations.map((item) => item.annotation_id)).size !== project.drawing_annotations.length
       || new Set(annotationTargets).size !== annotationTargets.length
-      || project.drawing_annotations.some((item) => !ids.includes(item.feature_id)))
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["drawing_annotations"], message: "图纸标注标识重复或引用不存在的特征" });
+      || invalidAnnotationTarget
+      || project.drawing_annotations.some((item) => !item.feature_id && (!item.sketch_id || !sketchIds.has(item.sketch_id)
+        || !featureSketchReferences.has(item.sketch_id))))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["drawing_annotations"], message: "图纸标注标识重复或引用不存在的目标" });
     const definitions = new Map(project.part_definitions.map((part) => [part.definition_id, part]));
     if (definitions.size !== project.part_definitions.length ||
         new Set(project.part_definitions.flatMap((part) => part.source_part_id ? [part.source_part_id] : [])).size !== project.part_definitions.filter((part) => part.source_part_id).length)

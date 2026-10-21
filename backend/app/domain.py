@@ -921,8 +921,10 @@ class Feature(StrictModel):
 class DrawingAnnotation(StrictModel):
     annotation_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1, max_length=100,
                                pattern=r"^[a-zA-Z0-9_-]+$")
-    feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
-    parameter: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_]+$")
+    feature_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    parameter: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_]+$")
+    sketch_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    constraint_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     kind: Literal["linear", "angular", "geometric"]
     value: float = Field(gt=0, le=1000)
     symbol: Literal["flatness", "parallelism", "perpendicularity", "position"] | None = None
@@ -933,6 +935,12 @@ class DrawingAnnotation(StrictModel):
     @model_validator(mode="after")
     def explicit_reference(self):
         self.source_reference = self.source_reference.strip()
+        feature_target = self.feature_id is not None and self.parameter is not None
+        sketch_target = self.sketch_id is not None and self.constraint_id is not None
+        if (feature_target == sketch_target
+                or (self.feature_id is None) != (self.parameter is None)
+                or (self.sketch_id is None) != (self.constraint_id is None)):
+            raise ValueError("A drawing annotation requires one feature parameter or sketch constraint target")
         if (not self.source_reference or any(ord(char) < 32 or ord(char) == 127 for char in self.source_reference)
                 or len(set(self.datum_ids)) != len(self.datum_ids)):
             raise ValueError("Drawing annotations require a source and unique datum references")
@@ -1033,19 +1041,46 @@ class Project(StrictModel):
         definitions = {part.definition_id: part for part in self.part_definitions}
         if len({item.annotation_id for item in self.drawing_annotations}) != len(self.drawing_annotations):
             raise ValueError("Drawing annotation IDs must be unique")
-        annotation_targets = [(item.feature_id, item.parameter, item.kind, item.symbol, tuple(item.datum_ids))
-                             for item in self.drawing_annotations]
+        annotation_targets = [(("feature", item.feature_id, item.parameter)
+                               if item.feature_id is not None else
+                               ("sketch", item.sketch_id, item.constraint_id),
+                               item.kind, item.symbol, tuple(item.datum_ids))
+                              for item in self.drawing_annotations]
         if len(set(annotation_targets)) != len(annotation_targets):
             raise ValueError("A drawing target cannot have duplicate tolerance annotations")
         for annotation in self.drawing_annotations:
-            feature = next((item for item in self.features if item.feature_id == annotation.feature_id), None)
-            target = feature.parameters.get(annotation.parameter) if feature else None
-            if feature is None or type(target) is not float:
-                raise ValueError("Drawing annotation must reference a current numeric feature parameter")
-            is_angle = annotation.parameter in {"draft_angle", "angle_degrees"}
+            if annotation.feature_id is not None:
+                feature = next((item for item in self.features if item.feature_id == annotation.feature_id), None)
+                target = feature.parameters.get(annotation.parameter) if feature else None
+                if feature is None or type(target) is not float:
+                    raise ValueError("Drawing annotation must reference a current numeric feature parameter")
+                is_angle = annotation.parameter in {"draft_angle", "angle_degrees"}
+            else:
+                sketch = next((item for item in self.sketches if item.sketch_id == annotation.sketch_id), None)
+                constraint = next((item for item in sketch.constraints
+                                   if item.constraint_id == annotation.constraint_id), None) if sketch else None
+                entity = next((item for item in sketch.entities
+                               if constraint is not None and item.entity_id == constraint.entity_ids[0]), None) if sketch else None
+                if (constraint is None or constraint.kind != "length" or constraint.value is None
+                        or entity is None or entity.type != "line"):
+                    raise ValueError("Sketch annotations currently require a line length constraint")
+                consumers = ([item for item in self.features if item.type in ("cut", "hole")
+                              and item.parameters.get("sketch_id") == sketch.sketch_id]
+                             if sketch else [])
+                consumer_definition = (definitions.get(consumers[0].target_definition_id)
+                                       if len(consumers) == 1 and consumers[0].type == "cut"
+                                       and consumers[0].target_definition_id else None)
+                if (consumer_definition is None or consumer_definition.manufacturing is None
+                        or consumer_definition.manufacturing.process != "cnc"
+                        or sketch.plane != "XY" or not sketch.constraints
+                        or any(item.kind != "length" or item.value is None for item in sketch.constraints)):
+                    raise ValueError("Sketch constraint annotations require a CNC cut with line length constraints")
+                if annotation.kind != "linear" or annotation.symbol is not None or annotation.datum_ids:
+                    raise ValueError("Sketch line length annotations support only linear tolerances")
+                is_angle = False
             if (annotation.kind == "angular") != is_angle:
-                raise ValueError("Drawing annotation units must match the referenced feature parameter")
-            if annotation.kind == "geometric":
+                raise ValueError("Drawing annotation units must match the referenced target")
+            if annotation.kind == "geometric" and annotation.feature_id is not None:
                 definition = definitions.get(feature.target_definition_id)
                 valid_datums = {datum.datum_id for datum in definition.datums if datum.status == "valid"} if definition else set()
                 if not set(annotation.datum_ids) <= valid_datums:
