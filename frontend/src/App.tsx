@@ -2566,12 +2566,27 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
         cnc = !!consumer && project.part_definitions.find((part) => part.definition_id === consumer.target_definition_id)
           ?.manufacturing?.process === "cnc",
         lines = profile.length === 4 && profile.every((entity) => entity.type === "line"),
+        lineEntities = new Map(profile.filter((entity) => entity.type === "line")
+          .map((entity) => [entity.entity_id, entity])),
+        linearConstraints = sketch.constraints.length > 0 && sketch.constraints.every((item) =>
+          (item.kind === "length" || item.kind === "distance") && item.value !== null),
         circle = profile.length === 1 && profile[0].type === "circle" ? profile[0] : undefined;
       if (sketch.plane !== "XY" || !cnc) return [];
       return sketch.constraints.filter((constraint) => {
-        if (lines && consumer?.type === "cut" && constraint.kind === "length"
-          && sketch.constraints.every((item) => item.kind === "length" && item.value !== null))
+        if (lines && linearConstraints && consumer?.type === "cut" && constraint.kind === "length")
           return profile.some((entity) => entity.entity_id === constraint.entity_ids[0]);
+        if (lines && linearConstraints && consumer?.type === "cut" && constraint.kind === "distance"
+          && constraint.entity_ids.length === 2) {
+          const positions = constraint.positions ?? [1, 0];
+          const points = constraint.entity_ids.map((id, index) => {
+            const line = lineEntities.get(id), position = positions[index];
+            return line?.start.map((value, axis) => value + position * (line.end[axis] - value));
+          });
+          if (!points[0] || !points[1]) return false;
+          const dx = points[0][0] - points[1][0], dy = points[0][1] - points[1][1];
+          return Math.abs(Math.hypot(dx, dy) - constraint.value!) <= Math.max(1e-4, constraint.value! * 1e-7)
+            && (Math.abs(dx) <= 1e-7 || Math.abs(dy) <= 1e-7);
+        }
         return !!circle && constraint.kind === "radius" && constraint.value !== null
           && constraint.entity_ids[0] === circle.entity_id && sketch.constraints.length > 0
           && sketch.constraints.every((item) => item.kind === "radius"
@@ -2594,7 +2609,7 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
   return (
     <Modal title="图纸公差与 GD&T" onClose={onClose}>
       <div className="modal-content">
-        <p className="drawing-annotation-note">记录你明确提供的值与来源；尺寸可引用特征参数或 CNC 草图线长/半径约束，几何公差可引用已定义基准；不自动推断或验算制造要求。</p>
+        <p className="drawing-annotation-note">记录你明确提供的值与来源；尺寸可引用特征参数或 CNC 草图线长/定位间距/半径约束，几何公差可引用已定义基准；不自动推断或验算制造要求。</p>
         <form onSubmit={async (event) => {
           event.preventDefault();
           if (targetMode === "feature_parameter" && !selectedParameter) return;
@@ -2664,7 +2679,8 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
               草图约束
               <select value={selectedSketchTarget?.constraint.constraint_id ?? ""} onChange={(event) => setConstraintId(event.target.value)}>
                 {sketchConstraints.map((item) => <option key={item.constraint.constraint_id} value={item.constraint.constraint_id}>
-                  {item.constraint.kind === "radius" ? "半径" : "线长"} · {item.constraint.entity_ids[0]} · {item.constraint.value} mm
+                  {item.constraint.kind === "radius" ? "半径" : item.constraint.kind === "distance" ? "定位间距" : "线长"}
+                  · {item.constraint.entity_ids.join(" / ")} · {item.constraint.value} mm
                 </option>)}
               </select>
             </label>

@@ -611,3 +611,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 定向 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **13 passed / 1 Starlette/httpx 弃用提醒 / 30.30s**；真实多工艺 STEP 与完整 PDF `sh scripts/test-backend.sh -q backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 27.42s**。`cd frontend && npm test -- --run` → **141 passed / 5 files / 0.418s**；`cd frontend && npm run build` → TypeScript/Vite通过 / 1.36s，主 JS 1007.21kB / gzip269.68kB，保留既有 >500kB 提醒。`git diff --check` 通过；本次未重跑完整 `make test`。
 - `.artifacts/pdf-qa/cnc-sketch-radius.pdf` 为 1 页 A3（1190.88×841.68 pt，52,326 bytes），从最终 STEP 单圆柱投影生成；转为 PNG 后复核 R1.5 ±0.1 mm 径向箭头、圆弧落点、来源、公差、SHA/修订与排版。PDF、PNG、STEP 均在忽略的 `.artifacts/pdf-qa/`。
 - P7.4 仍为 `[ ]`。目前只映射 XY 单圆 CNC 孔；旋转祖先、重复 cutter、不同位置/半径无法唯一匹配、弧半径、其他草图约束和完整 GD&T 几何验算未支持。不能匹配时仍只显示来源索引，不生成近似引线。下一步评估矩形 XY profile `SketchConstraint.distance` 的定位尺寸投影。
+
+## 2026-10-22：P7.4 矩形草图定位间距 STEP 尺寸线（进行中）
+
+- 草图公差目标现在也接受 CNC `cut` 所用矩形 XY profile 的 `SketchConstraint.distance`。只有约束两端都落在 profile 直线上、指定曲线位置之间的距离与约束值吻合，且方向严格水平或垂直时才候选投影。映射再次要求最终同版 STEP 的四个唯一侧壁与矩形坐标、边长、切削深度和实体范围完全匹配；实例层级只允许累计平移。斜向距离、无法满足的约束值或不能唯一对应实体的目标仅显示来源索引。
+- PDF 用最终 STEP 侧壁的俯视投影，在约束两端点外延绘制双向尺寸箭头，注明 `constraint_id`、实体 ID、公差来源、实例、修订与 STEP SHA。混合装配集成回归在已有宽/高 length 约束矩形上增加两侧线段中点的 5 mm 定位距离；两个 CNC 实例均得到定位尺寸页，完整只读 PDF 的页数与来源索引通过。回归检查实际点坐标、`5 ±0.1 mm` 标签和箭头；负向单测确认 5×4 mm 矩形的对角 6.403… mm 约束不进入轴向尺寸投影。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **14 passed / 1 Starlette/httpx 弃用提醒 / 29.90s**；真实多工艺 STEP 与完整 PDF `sh scripts/test-backend.sh -q backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 27.71s**。`cd frontend && npm test -- --run` → **141 passed / 5 files / 0.538s**；`cd frontend && npm run build` → TypeScript/Vite通过 / 1.21s，主 JS 1008.16kB / gzip270.03kB，保留既有 >500kB 提醒。`git diff --check` 通过；本次未重跑完整 `make test`。
+- `.artifacts/pdf-qa/cnc-sketch-distance.pdf` 为 1 页 A3（1190.88×841.68 pt，50,148 bytes）。PNG 目视复核两条实测草图端点、尺寸界线、双向箭头、5 mm、公差、来源、STEP SHA/修订、比例和排版；样例 PDF/PNG/STEP 仅在忽略的 `.artifacts/pdf-qa/`。
+- P7.4 仍为 `[ ]`。当前不支持斜向草图距离、旋转祖先、不同 profile 类型、圆弧半径或完整 GD&T 几何验算；不能证明唯一映射时只保留来源索引。下一步评估矩形 XY profile `SketchConstraint.angle` 的角度公差投影。

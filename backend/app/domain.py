@@ -1067,10 +1067,17 @@ class Project(StrictModel):
                 consumer_definition = (definitions.get(consumers[0].target_definition_id)
                                        if len(consumers) == 1 and consumers[0].target_definition_id else None)
                 profile = ([item for item in sketch.entities if not item.construction] if sketch else [])
+                line_ids = {item.entity_id for item in profile if item.type == "line"}
+                linear_constraints = (bool(sketch and sketch.constraints)
+                                      and all(item.kind in ("length", "distance") and item.value is not None
+                                              for item in sketch.constraints))
                 line_target = (constraint is not None and constraint.kind == "length" and entity is not None
                                and entity.type == "line" and consumers and consumers[0].type == "cut"
-                               and all(item.kind == "length" and item.value is not None
-                                       for item in sketch.constraints))
+                               and linear_constraints)
+                distance_target = (constraint is not None and constraint.kind == "distance"
+                                   and len(profile) == 4 and len(line_ids) == 4
+                                   and set(constraint.entity_ids) <= line_ids and consumers
+                                   and consumers[0].type == "cut" and linear_constraints)
                 circle_target = (constraint is not None and constraint.kind == "radius" and entity is not None
                                  and entity.type == "circle" and len(profile) == 1 and profile[0] == entity
                                  and all(item.kind == "radius" and item.entity_ids == [entity.entity_id]
@@ -1080,8 +1087,8 @@ class Project(StrictModel):
                                          for item in sketch.constraints))
                 if (consumer_definition is None or consumer_definition.manufacturing is None
                         or consumer_definition.manufacturing.process != "cnc" or sketch.plane != "XY"
-                        or not sketch.constraints or not (line_target or circle_target)):
-                    raise ValueError("Sketch annotations require a CNC rectangular line length or single-circle radius target")
+                        or not sketch.constraints or not (line_target or distance_target or circle_target)):
+                    raise ValueError("Sketch annotations require a CNC rectangular length/distance or single-circle radius target")
                 if annotation.kind != "linear" or annotation.symbol is not None or annotation.datum_ids:
                     raise ValueError("Sketch dimensional annotations support only linear tolerances")
                 is_angle = False

@@ -7,12 +7,25 @@ from fastapi.testclient import TestClient
 
 from app.artifact_files import file_record
 from app.drawing import (_draw_feature_detail, _draw_step_dimension_page, _drawing_annotation_rows,
-                         _drawing_schedules, _feature_detail_pages, _font,
+                         _drawing_schedules, _feature_detail_pages, _font, _sketch_distance_points,
                          _step_dimension_annotations, create_drawing_pdf)
 import matplotlib.pyplot as plt
 from matplotlib.font_manager import FontProperties
 from app.main import create_app
 from auth_helpers import login
+
+
+def test_sketch_distance_projection_only_accepts_axis_aligned_rectangle_points():
+    sketch = {"entities": [
+        {"entity_id": "left", "type": "line", "start": [0, 0], "end": [0, 4]},
+        {"entity_id": "right", "type": "line", "start": [5, 0], "end": [5, 4]},
+    ]}
+    assert _sketch_distance_points(sketch, {
+        "kind": "distance", "entity_ids": ["left", "right"], "value": 5, "positions": [0.5, 0.5],
+    }) == ((0.0, 2.0), (5.0, 2.0))
+    assert _sketch_distance_points(sketch, {
+        "kind": "distance", "entity_ids": ["left", "right"], "value": math.sqrt(41), "positions": [0, 1],
+    }) is None
 
 
 def test_drawing_schedules_use_explicit_feature_sketch_and_part_datum_sources():

@@ -71,6 +71,30 @@ describe("versioned CAD response boundary", () => {
       source_kind: "user_instruction", source_reference: "用户指定 ±0.1 mm",
     }];
     expect(parseProject(project).drawing_annotations[0].constraint_id).toBe("radius");
+    project.features.push({
+      feature_id: "cnc-cut", name: "矩形切槽", type: "cut",
+      parameters: { sketch_id: "slot-sketch", length: 10, reverse: false }, depends_on: [],
+      target_definition_id: "cnc-part", status: "valid", diagnostics: [],
+      created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
+    });
+    project.sketches.push({
+      sketch_id: "slot-sketch", name: "矩形槽", plane: "XY", origin: [0, 0, 0],
+      entities: [
+        { entity_id: "left", type: "line", start: [0, 0], end: [0, 4], construction: false },
+        { entity_id: "right", type: "line", start: [5, 0], end: [5, 4], construction: false },
+        { entity_id: "top", type: "line", start: [5, 4], end: [0, 4], construction: false },
+        { entity_id: "bottom", type: "line", start: [0, 0], end: [5, 0], construction: false },
+      ],
+      constraints: [{ constraint_id: "position", kind: "distance", entity_ids: ["left", "right"],
+        value: 5, positions: [0.5, 0.5] }],
+      created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
+    });
+    project.drawing_annotations = [{
+      annotation_id: "slot-position-tolerance", sketch_id: "slot-sketch", constraint_id: "position",
+      kind: "linear", value: 0.1, symbol: null, datum_ids: [],
+      source_kind: "user_instruction", source_reference: "用户指定 ±0.1 mm",
+    }];
+    expect(parseProject(project).drawing_annotations[0].constraint_id).toBe("position");
   });
   it("parses list-valued loft feature parameters for the generic editor", () => {
     const feature = featureSchema.parse({

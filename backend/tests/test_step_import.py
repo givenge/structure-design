@@ -422,6 +422,8 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             ], "constraints": [
                 {"constraint_id": "rect-width", "kind": "length", "entity_ids": ["rect-bottom"], "value": 5},
                 {"constraint_id": "rect-height", "kind": "length", "entity_ids": ["rect-right"], "value": 4},
+                {"constraint_id": "rect-position", "kind": "distance",
+                 "entity_ids": ["rect-left", "rect-right"], "value": 5, "positions": [0.5, 0.5]},
             ],
         }})
         assert rectangle_sketch.status_code == 200, rectangle_sketch.text
@@ -502,6 +504,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "constraint_id": "rect-height", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-rectangle-position", "sketch_id": "four-cnc-rectangle-sketch",
+             "constraint_id": "rect-position", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
         ]
         for annotation in annotations:
             annotated = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
@@ -548,7 +554,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 14, projection_status
+        assert len(projection_pages) == 16, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -576,6 +582,21 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             assert len(labels) == 1 and labels[0].arrow_patch is not None
         finally:
             plt.close(radius_fig)
+        distance_pages = [item for item in projection_pages
+                          if (item.get("sketch_constraint") or {}).get("constraint_id") == "rect-position"]
+        assert len(distance_pages) == 2
+        assert all(item["subshape_kind"] == "sketch-rect-distance"
+                   and math.dist(*item["constraint_points"]) == pytest.approx(5)
+                   for item in distance_pages)
+        distance_fig = _draw_step_dimension_page(distance_pages[0], _font(), project, "a" * 64)
+        try:
+            distance_fig.canvas.draw()
+            labels = [item for item in distance_fig.axes[0].texts if item.get_text() == "5 ±0.1 mm"]
+            assert len(labels) == 1 and labels[0].get_rotation() == pytest.approx(0)
+            assert any(item.get_text() == "" and item.arrow_patch is not None
+                       for item in distance_fig.axes[0].texts)
+        finally:
+            plt.close(distance_fig)
         rectangle_cuts = [item for item in projection_pages
                           if item["subshape_kind"] == "sketch-rect-cut"]
         assert len(rectangle_cuts) == 2
