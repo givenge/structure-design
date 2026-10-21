@@ -586,3 +586,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 定向 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **14 passed / 1 Starlette/httpx 弃用提醒 / 49.19s**；`git diff --check` 通过。完整 `make test` → **264 backend passed / 1 warning / 170.49s；18 solver checks / 0.062s；139 frontend passed / 5 files / 0.409s**。`make build` → TypeScript/Vite通过 / 1.30s；JS 1002.24kB、gzip268.28kB，保留既有 >500kB 提醒。
 - `.artifacts/pdf-qa/cnc-sketch-hole.pdf` 为单页 A3（1190.88×841.68 pt、51,017 bytes），已渲染检查孔壁侧投影、Ø2 直径标识、10 mm 长度箭头、来源、SHA/修订和比例。PDF/PNG/STEP 样件由忽略规则排除在 Git 之外。
 - P7.4 保持 `[ ]`。当前只验证匹配最终圆柱壁的单圆 XY 草图孔；非圆轮廓、多轮廓、XZ/YZ 草图、旋转祖先、重复相同切削及完整 GD&T 几何验算尚未支持/验收。下一步研究四条直线闭合矩形 XY 草图切削的直壁唯一映射，拒绝圆角或其他无法唯一绑定的情况。
+
+## 2026-10-22：P7.4 矩形草图切削 STEP 映射（进行中）
+
+- 为 CNC `cut`/`hole` 的 feature.length 映射增加一类受限矩形轮廓：XY 草图无约束，恰有四条非 construction 直线，端点形成两个 X、两个 Y 坐标的四个角，四条线各自只连接相邻角组成的四条边。目标最终 STEP 必须含四个唯一的直壁面；逐面核对平面法向、XY 位置、轮廓边长、Z 起止和面面积，合并四个真实 STEP Face 作侧投影。
+- 只有圆孔/矩形槽的草图 profile 和 feature.length 所描述的轴向壁长与同版 STEP 面完全吻合才出图。特征、草图经两个平移 CNC 实例复制后分别映射到两组实体；真实混合装配回归在 pocket、counterbore、圆孔之外新增矩形槽尺寸，共生成并验证8张局部 STEP 投影页及完整 PDF 分页。非矩形轮廓、圆角/多个轮廓、草图约束会改变求解实体、旋转祖先、重复 cutter 或切深不一致均只保留参数索引。
+- 定向 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **14 passed / 1 Starlette/httpx 弃用提醒 / 52.51s**；`git diff --check` 通过。完整 `make test` → **264 backend passed / 1 warning / 173.18s；18 solver checks / 0.035s；139 frontend passed / 5 files / 0.450s**。`make build` → TypeScript/Vite通过 / 1.27s；JS 1002.24kB、gzip 268.28kB，保留既有 >500kB 提醒。
+- `.artifacts/pdf-qa/cnc-sketch-rectangle.pdf` 为单页 A3（1190.88×841.68 pt、50,471 bytes），已渲染检查四直壁 STEP 投影、切削长度、横向宽度、来源、公差、SHA/修订和比例；样例由忽略规则排除在 Git 之外。
+- P7.4 仍为 `[ ]`。目前没有从四边反推高度/宽度作为新公差目标；无约束矩形槽页仅直接标注 feature.length 和真实 STEP 截面宽度。下一步须为 profile 宽高加入明确的 sketch constraint 目标来源，并验证约束值与最终 STEP 唯一几何对应；不能唯一匹配继续只列索引。

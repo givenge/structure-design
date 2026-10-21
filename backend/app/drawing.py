@@ -305,7 +305,7 @@ def _counterbore_cylinder_face(solid, part, parameters, parameter):
 
 
 def _sketch_hole_face(solid, feature, sketch, instance, instances):
-    if sketch.get("plane") != "XY":
+    if sketch.get("plane") != "XY" or sketch.get("constraints"):
         return None
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     if len(profile) != 1 or profile[0].get("type") != "circle":
@@ -351,6 +351,90 @@ def _sketch_hole_face(solid, feature, sketch, instance, instances):
     return matches[0] if len(matches) == 1 else None
 
 
+def _sketch_rectangle_faces(solid, feature, sketch, instance, instances):
+    if sketch.get("plane") != "XY" or sketch.get("constraints"):
+        return None
+    profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
+    if len(profile) != 4 or any(item.get("type") != "line" for item in profile):
+        return None
+    x_values = sorted(point[0] for item in profile for point in (item["start"], item["end"]))
+    y_values = sorted(point[1] for item in profile for point in (item["start"], item["end"]))
+    xs, ys = [], []
+    for value in x_values:
+        if not xs or not math.isclose(value, xs[-1], rel_tol=0, abs_tol=1e-7):
+            xs.append(value)
+    for value in y_values:
+        if not ys or not math.isclose(value, ys[-1], rel_tol=0, abs_tol=1e-7):
+            ys.append(value)
+    if len(xs) != 2 or len(ys) != 2:
+        return None
+    corners = {(x, y) for x in xs for y in ys}
+
+    def corner(point):
+        matches = [value for value in corners
+                   if math.isclose(point[0], value[0], rel_tol=0, abs_tol=1e-7)
+                   and math.isclose(point[1], value[1], rel_tol=0, abs_tol=1e-7)]
+        return matches[0] if len(matches) == 1 else None
+
+    actual_edges = []
+    for item in profile:
+        start, end = corner(item["start"]), corner(item["end"])
+        if start is None or end is None or (start[0] != end[0] and start[1] != end[1]):
+            return None
+        actual_edges.append(frozenset((start, end)))
+    expected_edges = {
+        frozenset(((xs[0], ys[0]), (xs[1], ys[0]))),
+        frozenset(((xs[1], ys[0]), (xs[1], ys[1]))),
+        frozenset(((xs[1], ys[1]), (xs[0], ys[1]))),
+        frozenset(((xs[0], ys[1]), (xs[0], ys[0]))),
+    }
+    if len(set(actual_edges)) != 4 or set(actual_edges) != expected_edges:
+        return None
+    translation = [0, 0, 0]
+    parent = instance
+    while parent is not None:
+        if not _instance_axes_are_unrotated(parent, instances):
+            return None
+        pose = parent.get("pose") or {}
+        translation = [translation[index] + pose.get("translation_mm", [0, 0, 0])[index]
+                       for index in range(3)]
+        parent_id = parent.get("parent_instance_id")
+        parent = instances.get(parent_id)
+    origin = sketch.get("origin", [0, 0, 0])
+    x0, x1 = origin[0] + xs[0] + translation[0], origin[0] + xs[1] + translation[0]
+    y0, y1 = origin[1] + ys[0] + translation[1], origin[1] + ys[1] + translation[1]
+    z_start = origin[2] + translation[2]
+    z_end = z_start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
+    z0, z1 = min(z_start, z_end), max(z_start, z_end)
+    edges = (("x", x0, y0, y1, y1 - y0), ("x", x1, y0, y1, y1 - y0),
+             ("y", y0, x0, x1, x1 - x0), ("y", y1, x0, x1, x1 - x0))
+    faces = []
+    for axis, position, low, high, edge_length in edges:
+        expected = ((position, low, z0, position, high, z1) if axis == "x"
+                    else (low, position, z0, high, position, z1))
+        matches = []
+        for face in solid.Faces():
+            if face.geomType() != "PLANE":
+                continue
+            try:
+                normal = face.normalAt().toTuple()
+            except Exception:
+                continue
+            if abs(abs(normal[0 if axis == "x" else 1]) - 1) > 1e-7:
+                continue
+            box = face.BoundingBox()
+            actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
+            if (all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+                    for a, b in zip(actual, expected))
+                    and math.isclose(face.Area(), edge_length * feature["parameters"]["length"],
+                                     rel_tol=1e-7, abs_tol=1e-4)):
+                matches.append(face)
+        if len(matches) != 1:
+            return None
+        faces.append(matches[0])
+    return faces if len(faces) == 4 else None
+
+
 def _duplicate_feature(features, feature, parameter_names):
     parameters = feature.get("parameters") or {}
     return any(item["feature_id"] != feature["feature_id"]
@@ -392,14 +476,14 @@ def _step_dimension_annotations(project, step_shape):
         is_counterbore = (feature.get("type") == "counterbore"
                           and parameter in ("hole_diameter", "depth", "counterbore_diameter", "counterbore_depth")
                           and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
-        is_sketch_hole = (feature.get("type") in ("cut", "hole") and parameter == "length"
-                          and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
+        is_sketch_cut = (feature.get("type") in ("cut", "hole") and parameter == "length"
+                         and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
         reason = "仅参数索引：当前没有该参数的 STEP 尺寸映射"
         candidates = []
-        if annotation.get("kind") == "linear" and (is_overall or is_pocket or is_counterbore or is_sketch_hole):
+        if annotation.get("kind") == "linear" and (is_overall or is_pocket or is_counterbore or is_sketch_cut):
             owner_parts = [part for part in parts if annotation["feature_id"] in part.get("feature_ids", [])
                            and part.get("kind") in ("manufactured", "purchased")
-                           and (not (is_pocket or is_counterbore or is_sketch_hole)
+                           and (not (is_pocket or is_counterbore or is_sketch_cut)
                                 or instances.get(part.get("part_id"), {}).get("definition_id")
                                 == feature.get("target_definition_id"))]
             if owner_parts:
@@ -465,23 +549,35 @@ def _step_dimension_annotations(project, step_shape):
                         axis = 0 if parameter in ("counterbore_depth", "depth") else 1
                         direction, view_name = (1, 0, 0), "侧视 / YZ 圆柱壁"
                         model_size = (axial_length, diameter)
-                    elif is_sketch_hole:
+                    elif is_sketch_cut:
                         sketch = sketches.get(feature["parameters"]["sketch_id"])
                         if sketch is None:
                             reason = "仅参数索引：圆孔特征引用的草图不存在"
                             break
                         if _duplicate_feature(features.values(), feature, ("sketch_id", "length", "reverse")):
-                            reason = "仅参数索引：多个切削特征对应同一 STEP 圆柱面"
+                            reason = "仅参数索引：多个切削特征对应相同 STEP 局部面"
                             break
                         subshape = _sketch_hole_face(solid, feature, sketch,
                                                      instances.get(part.get("part_id"), {}), instances)
-                        if subshape is None:
-                            reason = "仅参数索引：圆形草图切削不能唯一映射到 STEP 圆柱"
-                            break
-                        radius = next(item["radius"] for item in sketch["entities"]
-                                      if item.get("type") == "circle" and not item.get("construction"))
-                        axis, direction, view_name = 0, (1, 0, 0), "侧视 / YZ 圆孔壁"
-                        model_size = (feature["parameters"]["length"], 2 * radius)
+                        if subshape is not None:
+                            radius = next(item["radius"] for item in sketch["entities"]
+                                          if item.get("type") == "circle" and not item.get("construction"))
+                            model_size = (feature["parameters"]["length"], 2 * radius)
+                            subshape_kind = "sketch-hole-wall"
+                            view_name = "侧视 / YZ 圆孔壁"
+                        else:
+                            faces = _sketch_rectangle_faces(solid, feature, sketch,
+                                                            instances.get(part.get("part_id"), {}), instances)
+                            if faces is None:
+                                reason = "仅参数索引：草图切削不能唯一映射到 STEP 圆柱或四个直壁"
+                                break
+                            subshape = cq.Compound.makeCompound(faces)
+                            y_values = [point[1] for item in sketch["entities"]
+                                        for point in (item["start"], item["end"])]
+                            model_size = (feature["parameters"]["length"], max(y_values) - min(y_values))
+                            subshape_kind = "sketch-rect-cut"
+                            view_name = "侧视 / YZ 矩形切削壁"
+                        axis, direction = 0, (1, 0, 0)
                     else:
                         matching_axes = [axis for axis, span in enumerate(spans)
                                          if math.isclose(span, value, rel_tol=1e-7, abs_tol=1e-4)]
@@ -514,7 +610,7 @@ def _step_dimension_annotations(project, step_shape):
                         "subshape_kind": ("pocket-bottom" if is_pocket else
                                            "counterbore-depth" if is_counterbore and parameter == "depth" else
                                            "counterbore-cylinder" if is_counterbore else
-                                           "sketch-hole-wall" if is_sketch_hole else "part-solid"),
+                                           subshape_kind if is_sketch_cut else "part-solid"),
                     }))
                 else:
                     candidates = [item[1] for item in staged]
@@ -833,8 +929,11 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     spans = detail["spans"]
     value = feature["parameters"][annotation["parameter"]]
     target = f"{feature['name']}.{annotation['parameter']} {value:g} ±{annotation['value']:g} mm"
-    if detail.get("subshape_kind") == "sketch-hole-wall":
-        horizontal, vertical = target, f"STEP 圆孔直径 Ø{detail['model_size'][1]:g} mm"
+    if detail.get("subshape_kind") in ("sketch-hole-wall", "sketch-rect-cut"):
+        vertical = (f"STEP 圆孔直径 Ø{detail['model_size'][1]:g} mm"
+                    if detail["subshape_kind"] == "sketch-hole-wall"
+                    else f"STEP 切削宽度 {detail['model_size'][1]:g} mm")
+        horizontal = target
     elif detail.get("subshape_kind") in ("counterbore-cylinder", "counterbore-depth"):
         parameter = annotation["parameter"]
         target = (f"{feature['name']}.{PARAMETER_LABELS[parameter]} "

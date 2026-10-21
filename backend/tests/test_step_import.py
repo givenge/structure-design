@@ -408,6 +408,26 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         }})
         assert hole.status_code == 200, hole.text
         project = hole.json()["project"]
+        rectangle_sketch = _tool(client, project["id"], "create_sketch", project["current_version"], {"sketch": {
+            "sketch_id": "four-cnc-rectangle-sketch", "name": "CNC 矩形通槽",
+            "plane": "XY", "origin": [0, 0, -5],
+            "entities": [
+                {"entity_id": "rect-bottom", "type": "line", "start": [5, -12], "end": [10, -12]},
+                {"entity_id": "rect-right", "type": "line", "start": [10, -12], "end": [10, -8]},
+                {"entity_id": "rect-top", "type": "line", "start": [10, -8], "end": [5, -8]},
+                {"entity_id": "rect-left", "type": "line", "start": [5, -8], "end": [5, -12]},
+            ], "constraints": [],
+        }})
+        assert rectangle_sketch.status_code == 200, rectangle_sketch.text
+        project = rectangle_sketch.json()["project"]
+        rectangle_cut = _tool(client, project["id"], "create_feature", project["current_version"], {"feature": {
+            "feature_id": "four-cnc-rectangle-cut", "name": "CNC 矩形切槽", "type": "cut",
+            "parameters": {"sketch_id": "four-cnc-rectangle-sketch", "length": 10,
+                           "reverse": False},
+            "depends_on": [], "target_definition_id": cnc["definition_id"],
+        }})
+        assert rectangle_cut.status_code == 200, rectangle_cut.text
+        project = rectangle_cut.json()["project"]
         version = project["current_version"]
         blank = _tool(client, project["id"], "create_feature", version, {"feature": {
             "feature_id": "four-sheet-blank", "name": "显式钣金平板", "type": "sheet_blank",
@@ -460,6 +480,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "parameter": "length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-rectangle-cut-length", "feature_id": "four-cnc-rectangle-cut",
+             "parameter": "length", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
         ]
         for annotation in annotations:
             annotated = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
@@ -498,7 +522,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         drawing_step = cq.importers.importStep(str(
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
-        assert len(projection_pages) == 6, projection_status
+        assert len(projection_pages) == 8, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -506,12 +530,18 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert {item["part"]["part_id"] for item in projection_pages} == cnc_instance_ids
         assert {item["feature"]["feature_id"] for item in projection_pages} == {
             "four-cnc-pocket", "four-cnc-counterbore", "four-cnc-sketch-hole",
+            "four-cnc-rectangle-cut",
         }
         sketch_holes = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-sketch-hole"]
         assert len(sketch_holes) == 2
         assert all(item["model_size"] == (10, 2) for item in sketch_holes)
         assert all(item["subshape_kind"] == "sketch-hole-wall" for item in sketch_holes)
+        rectangle_cuts = [item for item in projection_pages
+                          if item["feature"]["feature_id"] == "four-cnc-rectangle-cut"]
+        assert len(rectangle_cuts) == 2
+        assert all(item["model_size"] == (10, 4) for item in rectangle_cuts)
+        assert all(item["subshape_kind"] == "sketch-rect-cut" for item in rectangle_cuts)
         annotation_rows = _drawing_annotation_rows(project, projection_status)
 
         timestamp = "2026-10-21T12:00:00+00:00"
