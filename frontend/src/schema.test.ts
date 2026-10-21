@@ -26,6 +26,52 @@ describe("versioned CAD response boundary", () => {
       ...annotation, feature_id: "cut", parameter: "length",
     })).toThrow("必须且只能引用一个");
   });
+  it("accepts a radius tolerance tied to a CNC hole circle constraint", () => {
+    const project = projectFixture();
+    project.geometry = null;
+    project.step_imports = [{
+      import_id: "import", original_name: "part.step", file_name: "step-import.step", source_version: 1,
+      size: 1, sha256: "a".repeat(64), source_units: ["MM"], assumed_unit: "MM", unit_assumed: false,
+    }];
+    project.part_definitions = [{
+      definition_id: "cnc-part", name: "CNC 零件", kind: "manufactured", source_part_id: null,
+      source_feature_ids: [], import_id: "import", source_node_id: "node", source_has_geometry: true,
+      manufacturing: {
+        process: "cnc", sheet_metal_bend_data: null,
+        material: {
+          material_id: "test-cnc", revision: "1", family: "metal", grade: "6061", condition: "T6",
+          process: "cnc", data_scope: "unspecified", density_g_cm3: null, young_modulus_mpa: null,
+          poisson_ratio: null, allowable_stress_mpa: null, allowable_source: null,
+          source: { kind: "user", title: "Test", publisher: "User", revision: "1",
+            retrieved_on: null, url: null, sha256: null },
+          test_conditions: "未提供", notes: [], price: null,
+        },
+      },
+      datums: [],
+    }];
+    project.instances = [{ instance_id: "cnc-instance", definition_id: "cnc-part", name: "CNC 零件",
+      pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: null }];
+    project.features.push({
+      feature_id: "cnc-hole", name: "通孔", type: "hole",
+      parameters: { sketch_id: "hole-sketch", length: 10, reverse: false }, depends_on: [],
+      target_definition_id: "cnc-part", status: "valid", diagnostics: [],
+      created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
+    });
+    project.sketches = [{
+      sketch_id: "hole-sketch", name: "孔轮廓", plane: "XY", origin: [0, 0, 0],
+      entities: [{ entity_id: "circle", type: "circle", center: [0, 0], radius: 1,
+        construction: false }],
+      constraints: [{ constraint_id: "radius", kind: "radius", entity_ids: ["circle"],
+        value: 1.5, positions: null }],
+      created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
+    }];
+    project.drawing_annotations = [{
+      annotation_id: "hole-radius-tolerance", sketch_id: "hole-sketch", constraint_id: "radius",
+      kind: "linear", value: 0.1, symbol: null, datum_ids: [],
+      source_kind: "user_instruction", source_reference: "用户指定 ±0.1 mm",
+    }];
+    expect(parseProject(project).drawing_annotations[0].constraint_id).toBe("radius");
+  });
   it("parses list-valued loft feature parameters for the generic editor", () => {
     const feature = featureSchema.parse({
       feature_id: "loft", name: "放样", type: "loft",

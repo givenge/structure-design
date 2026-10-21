@@ -10,12 +10,14 @@ from uuid import uuid4
 
 import cadquery as cq
 import ezdxf
+import matplotlib.pyplot as plt
 import pytest
 from fastapi.testclient import TestClient
 
 from app.cad import GeometryFailure, _step_nodes, build_geometry
-from app.drawing import (_drawing_annotation_rows, _drawing_schedules, _feature_detail_pages,
-                         _same_version_analysis, _step_dimension_annotations)
+from app.drawing import (_draw_step_dimension_page, _drawing_annotation_rows, _drawing_schedules,
+                         _feature_detail_pages, _font, _same_version_analysis,
+                         _step_dimension_annotations)
 from app.domain import MAX_STEP_IMPORT_BYTES
 from app.main import create_app
 from app.service import _write_step_upload
@@ -396,7 +398,8 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             "plane": "XY", "origin": [0, 0, -5],
             "entities": [{"entity_id": "hole-circle", "type": "circle",
                           "center": [0, 0], "radius": 1, "construction": False}],
-            "constraints": [],
+            "constraints": [{"constraint_id": "hole-radius", "kind": "radius",
+                             "entity_ids": ["hole-circle"], "value": 1.5}],
         }})
         assert sketch.status_code == 200, sketch.text
         project = sketch.json()["project"]
@@ -483,6 +486,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "parameter": "length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-sketch-hole-radius", "sketch_id": "four-cnc-through-hole-sketch",
+             "constraint_id": "hole-radius", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
             {"annotation_id": "four-cnc-rectangle-cut-length", "feature_id": "four-cnc-rectangle-cut",
              "parameter": "length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
@@ -502,7 +509,8 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             })
             assert annotated.status_code == 200, annotated.text
             project = annotated.json()
-        duplicate_constraint = {**annotations[-2], "annotation_id": "duplicate-rectangle-width"}
+        width_annotation = next(item for item in annotations if item["annotation_id"] == "four-cnc-rectangle-width")
+        duplicate_constraint = {**width_annotation, "annotation_id": "duplicate-rectangle-width"}
         duplicate_response = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
             "expected_version": project["current_version"], "annotation": duplicate_constraint,
         })
@@ -540,7 +548,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 12, projection_status
+        assert len(projection_pages) == 14, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -552,9 +560,22 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         }
         sketch_holes = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-sketch-hole"]
-        assert len(sketch_holes) == 2
-        assert all(item["model_size"] == (10, 2) for item in sketch_holes)
-        assert all(item["subshape_kind"] == "sketch-hole-wall" for item in sketch_holes)
+        assert len(sketch_holes) == 4
+        length_pages = [item for item in sketch_holes if item.get("sketch_constraint") is None]
+        radius_pages = [item for item in sketch_holes
+                        if (item.get("sketch_constraint") or {}).get("constraint_id") == "hole-radius"]
+        assert len(length_pages) == len(radius_pages) == 2
+        assert all(item["model_size"] == (10, 3) and item["subshape_kind"] == "sketch-hole-wall"
+                   for item in length_pages)
+        assert all(item["model_size"] == (3, 3) and item["subshape_kind"] == "sketch-hole-radius"
+                   for item in radius_pages)
+        radius_fig = _draw_step_dimension_page(radius_pages[0], _font(), project, "a" * 64)
+        try:
+            radius_fig.canvas.draw()
+            labels = [item for item in radius_fig.axes[0].texts if item.get_text() == "R1.5 ±0.1 mm"]
+            assert len(labels) == 1 and labels[0].arrow_patch is not None
+        finally:
+            plt.close(radius_fig)
         rectangle_cuts = [item for item in projection_pages
                           if item["subshape_kind"] == "sketch-rect-cut"]
         assert len(rectangle_cuts) == 2

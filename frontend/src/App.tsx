@@ -2561,15 +2561,23 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
     sketchTargets = project.sketches.flatMap((sketch) => {
       const profile = sketch.entities.filter((entity) => !entity.construction),
         consumers = project.features.filter((item) => (item.type === "cut" || item.type === "hole")
-          && item.parameters.sketch_id === sketch.sketch_id
-          && project.part_definitions.find((part) => part.definition_id === item.target_definition_id)
-            ?.manufacturing?.process === "cnc");
-      if (sketch.plane !== "XY" || profile.length !== 4 || !profile.every((entity) => entity.type === "line")
-        || consumers.length !== 1 || consumers[0].type !== "cut"
-        || sketch.constraints.some((constraint) => constraint.kind !== "length")) return [];
-      const lineIds = new Set(profile.map((entity) => entity.entity_id));
-      return sketch.constraints.filter((constraint) => constraint.kind === "length" && constraint.value !== null
-        && constraint.entity_ids.length === 1 && lineIds.has(constraint.entity_ids[0]))
+          && item.parameters.sketch_id === sketch.sketch_id),
+        consumer = consumers.length === 1 ? consumers[0] : undefined,
+        cnc = !!consumer && project.part_definitions.find((part) => part.definition_id === consumer.target_definition_id)
+          ?.manufacturing?.process === "cnc",
+        lines = profile.length === 4 && profile.every((entity) => entity.type === "line"),
+        circle = profile.length === 1 && profile[0].type === "circle" ? profile[0] : undefined;
+      if (sketch.plane !== "XY" || !cnc) return [];
+      return sketch.constraints.filter((constraint) => {
+        if (lines && consumer?.type === "cut" && constraint.kind === "length"
+          && sketch.constraints.every((item) => item.kind === "length" && item.value !== null))
+          return profile.some((entity) => entity.entity_id === constraint.entity_ids[0]);
+        return !!circle && constraint.kind === "radius" && constraint.value !== null
+          && constraint.entity_ids[0] === circle.entity_id && sketch.constraints.length > 0
+          && sketch.constraints.every((item) => item.kind === "radius"
+            && item.entity_ids[0] === circle.entity_id && item.value !== null
+            && Math.abs(item.value - constraint.value!) <= Math.max(1e-4, constraint.value! * 1e-7));
+      })
         .map((constraint) => ({ sketch, constraint, feature: consumers[0] }));
     }),
     sketchOptions = [...new Map(sketchTargets.map((item) => [item.sketch.sketch_id, item.sketch])).values()],
@@ -2586,7 +2594,7 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
   return (
     <Modal title="图纸公差与 GD&T" onClose={onClose}>
       <div className="modal-content">
-        <p className="drawing-annotation-note">记录你明确提供的值与来源；尺寸可引用特征参数或 CNC 草图线长约束，几何公差可引用已定义基准；不自动推断或验算制造要求。</p>
+        <p className="drawing-annotation-note">记录你明确提供的值与来源；尺寸可引用特征参数或 CNC 草图线长/半径约束，几何公差可引用已定义基准；不自动推断或验算制造要求。</p>
         <form onSubmit={async (event) => {
           event.preventDefault();
           if (targetMode === "feature_parameter" && !selectedParameter) return;
@@ -2607,7 +2615,7 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
           <label className="stacked-label">
             标注目标
             <select value={targetMode} onChange={(event) => setTargetMode(event.target.value as typeof targetMode)}>
-              <option value="feature_parameter">特征参数</option><option value="sketch_constraint">CNC 草图线长度约束</option>
+              <option value="feature_parameter">特征参数</option><option value="sketch_constraint">CNC 草图尺寸约束</option>
             </select>
           </label>
           {targetMode === "feature_parameter" ? <>
@@ -2653,10 +2661,10 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
               </select>
             </label>
             <label className="stacked-label">
-              线长约束
+              草图约束
               <select value={selectedSketchTarget?.constraint.constraint_id ?? ""} onChange={(event) => setConstraintId(event.target.value)}>
                 {sketchConstraints.map((item) => <option key={item.constraint.constraint_id} value={item.constraint.constraint_id}>
-                  {item.constraint.entity_ids[0]} · {item.constraint.value} mm
+                  {item.constraint.kind === "radius" ? "半径" : "线长"} · {item.constraint.entity_ids[0]} · {item.constraint.value} mm
                 </option>)}
               </select>
             </label>

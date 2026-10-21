@@ -107,6 +107,21 @@ def _dimension(ax, paths, horizontal_label, vertical_label, font):
     ax.set_ylim(ymin - offset * 2, ymax + offset * 1.2)
 
 
+def _radius_leader(ax, paths, label, font):
+    xs = [x for path in paths for x, _ in path]
+    ys = [y for path in paths for _, y in path]
+    cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+    radius = ((max(xs) - min(xs)) + (max(ys) - min(ys))) / 4
+    direction = math.cos(math.radians(42)), math.sin(math.radians(42))
+    ax.annotate(label,
+                (cx + radius * direction[0], cy + radius * direction[1]),
+                (cx + radius * 1.55 * direction[0], cy + radius * 1.55 * direction[1]),
+                ha="left", va="bottom", fontsize=8, fontproperties=font, color="#334b5b",
+                arrowprops={"arrowstyle": "->", "linewidth": 0.7, "color": "#334b5b"})
+    ax.set_xlim(cx - 1.3 * radius, cx + 2.15 * radius)
+    ax.set_ylim(cy - 1.3 * radius, cy + 2.15 * radius)
+
+
 def _scale_label(scale):
     return f"{scale:g}:1" if scale >= 1 else f"1:{1 / scale:.2f}".rstrip("0").rstrip(".")
 
@@ -209,12 +224,13 @@ def _drawing_annotation_rows(project, projection_status=None):
             constraint = next(value for value in sketch["constraints"]
                               if value["constraint_id"] == item["constraint_id"])
             feature = next(value for value in features.values()
-                           if value.get("type") == "cut"
+                           if value.get("type") in ("cut", "hole")
                            and value.get("parameters", {}).get("sketch_id") == sketch["sketch_id"])
             owner_names = owners.get(feature["feature_id"], [])
             owner = owner_names[0] if owner_names else definitions.get(feature.get("target_definition_id"), {}).get("name", "项目特征")
+            dimension_kind = "半径" if constraint["kind"] == "radius" else "线长"
             target = (f"{sketch['name']} · {constraint['constraint_id']} · "
-                      f"{','.join(constraint['entity_ids'])} · {constraint['value']:g} mm")
+                      f"{','.join(constraint['entity_ids'])} · {dimension_kind} {constraint['value']:g} mm")
             if len(owner_names) > 1:
                 owner += f" 等{len(owner_names)}个实例"
         unit = "°" if item["kind"] == "angular" else "mm"
@@ -322,10 +338,20 @@ def _counterbore_cylinder_face(solid, part, parameters, parameter):
 
 # shortcut: map only exact XY circles/rectangles until the solver exposes resolved entities with stable IDs.
 def _sketch_hole_face(solid, feature, sketch, instance, instances):
-    if sketch.get("plane") != "XY" or sketch.get("constraints"):
+    if sketch.get("plane") != "XY":
         return None
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     if len(profile) != 1 or profile[0].get("type") != "circle":
+        return None
+    entity = profile[0]
+    constraints = sketch.get("constraints", [])
+    if any(constraint.get("kind") != "radius"
+           or constraint.get("entity_ids") != [entity["entity_id"]]
+           or constraint.get("value") is None for constraint in constraints):
+        return None
+    radius = constraints[0]["value"] if constraints else entity["radius"]
+    if any(not math.isclose(constraint["value"], radius, rel_tol=1e-7, abs_tol=1e-4)
+           for constraint in constraints):
         return None
     translation = [0, 0, 0]
     parent = instance
@@ -337,14 +363,12 @@ def _sketch_hole_face(solid, feature, sketch, instance, instances):
                        for index in range(3)]
         parent_id = parent.get("parent_instance_id")
         parent = instances.get(parent_id)
-    entity = profile[0]
     origin = sketch.get("origin", [0, 0, 0])
     x, y = (origin[0] + entity["center"][0] + translation[0],
             origin[1] + entity["center"][1] + translation[1])
     start = origin[2] + translation[2]
     end = start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
     zmin, zmax = min(start, end), max(start, end)
-    radius = entity["radius"]
     expected = (x - radius, y - radius, zmin, x + radius, y + radius, zmax)
     matches = []
     for face in solid.Faces():
@@ -502,13 +526,13 @@ def _step_dimension_annotations(project, step_shape):
             sketch = sketches.get(annotation.get("sketch_id"))
             sketch_constraint = next((item for item in sketch.get("constraints", [])
                                       if item["constraint_id"] == annotation.get("constraint_id")), None) if sketch else None
-            consumers = [item for item in features.values() if item.get("type") == "cut"
+            consumers = [item for item in features.values() if item.get("type") in ("cut", "hole")
                          and item.get("parameters", {}).get("sketch_id") == annotation.get("sketch_id")]
             if sketch is None or sketch_constraint is None or len(consumers) != 1:
                 statuses[annotation["annotation_id"]] = "仅参数索引：草图约束没有唯一的当前切削实体"
                 continue
             feature = consumers[0]
-            parameter = "length"
+            parameter = "radius" if sketch_constraint.get("kind") == "radius" else "length"
             value = sketch_constraint.get("value")
             projection_annotation = {**annotation, "feature_id": feature["feature_id"],
                                      "parameter": parameter, "sketch_constraint": sketch_constraint,
@@ -520,7 +544,8 @@ def _step_dimension_annotations(project, step_shape):
         is_counterbore = (feature.get("type") == "counterbore"
                           and parameter in ("hole_diameter", "depth", "counterbore_diameter", "counterbore_depth")
                           and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
-        is_sketch_cut = (feature.get("type") in ("cut", "hole") and parameter == "length"
+        is_sketch_cut = (feature.get("type") in ("cut", "hole")
+                         and (parameter == "length" or sketch_constraint is not None and parameter == "radius")
                          and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
         reason = "仅参数索引：当前没有该参数的 STEP 尺寸映射"
         candidates = []
@@ -601,34 +626,45 @@ def _step_dimension_annotations(project, step_shape):
                             reason = "仅参数索引：多个切削特征对应相同 STEP 局部面"
                             break
                         if sketch_constraint is not None:
-                            if (sketch_constraint.get("kind") != "length"
-                                    or len(sketch_constraint.get("entity_ids", [])) != 1):
-                                reason = "仅参数索引：当前只映射单线段长度约束"
+                            if sketch_constraint.get("kind") == "length":
+                                faces = _sketch_rectangle_faces(solid, feature, sketch,
+                                                                instances.get(part.get("part_id"), {}), instances)
+                                entity = next((item for item in sketch["entities"]
+                                               if item["entity_id"] == sketch_constraint["entity_ids"][0]), None)
+                                if faces is None or entity is None or entity.get("type") != "line":
+                                    reason = "仅参数索引：草图约束不能唯一映射到 STEP 矩形轮廓"
+                                    break
+                                subshape = cq.Compound.makeCompound(faces)
+                                xs_profile = [point[0] for item in sketch["entities"]
+                                              for point in (item["start"], item["end"])]
+                                ys_profile = [point[1] for item in sketch["entities"]
+                                              for point in (item["start"], item["end"])]
+                                model_size = (max(xs_profile) - min(xs_profile),
+                                              max(ys_profile) - min(ys_profile))
+                                axis = (0 if math.isclose(entity["start"][1], entity["end"][1],
+                                                          rel_tol=0, abs_tol=1e-7) else 1)
+                                direction, view_name = (0, 0, 1), "俯视 / XY 草图尺寸约束"
+                                subshape_kind = "sketch-rect-profile"
+                            elif sketch_constraint.get("kind") == "radius":
+                                subshape = _sketch_hole_face(solid, feature, sketch,
+                                                             instances.get(part.get("part_id"), {}), instances)
+                                if subshape is None:
+                                    reason = "仅参数索引：圆半径、位置和轴向范围不能唯一匹配 STEP 圆柱"
+                                    break
+                                model_size = (2 * value, 2 * value)
+                                axis, direction = 0, (0, 0, 1)
+                                view_name, subshape_kind = "俯视 / XY 草图圆半径", "sketch-hole-radius"
+                            else:
+                                reason = "仅参数索引：当前只映射直线长度或完整圆半径约束"
                                 break
-                            faces = _sketch_rectangle_faces(solid, feature, sketch,
-                                                            instances.get(part.get("part_id"), {}), instances)
-                            entity = next((item for item in sketch["entities"]
-                                           if item["entity_id"] == sketch_constraint["entity_ids"][0]), None)
-                            if faces is None or entity is None or entity.get("type") != "line":
-                                reason = "仅参数索引：草图约束不能唯一映射到 STEP 矩形轮廓"
-                                break
-                            subshape = cq.Compound.makeCompound(faces)
-                            xs_profile = [point[0] for item in sketch["entities"]
-                                          for point in (item["start"], item["end"])]
-                            ys_profile = [point[1] for item in sketch["entities"]
-                                          for point in (item["start"], item["end"])]
-                            model_size = (max(xs_profile) - min(xs_profile),
-                                          max(ys_profile) - min(ys_profile))
-                            axis = (0 if math.isclose(entity["start"][1], entity["end"][1],
-                                                      rel_tol=0, abs_tol=1e-7) else 1)
-                            direction, view_name = (0, 0, 1), "俯视 / XY 草图尺寸约束"
-                            subshape_kind = "sketch-rect-profile"
                         else:
                             subshape = _sketch_hole_face(solid, feature, sketch,
                                                          instances.get(part.get("part_id"), {}), instances)
                         if sketch_constraint is None and subshape is not None:
-                            radius = next(item["radius"] for item in sketch["entities"]
+                            circle = next(item for item in sketch["entities"]
                                           if item.get("type") == "circle" and not item.get("construction"))
+                            radius = next((item["value"] for item in sketch.get("constraints", [])
+                                           if item.get("kind") == "radius"), circle["radius"])
                             model_size = (feature["parameters"]["length"], 2 * radius)
                             subshape_kind = "sketch-hole-wall"
                             view_name = "侧视 / YZ 圆孔壁"
@@ -1004,11 +1040,18 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     if constraint is None:
         value = feature["parameters"][annotation["parameter"]]
         target = f"{feature['name']}.{annotation['parameter']} {value:g} ±{annotation['value']:g} mm"
+    elif constraint.get("kind") == "radius":
+        value = constraint["value"]
+        target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
+                  f"{constraint['entity_ids'][0]} 半径 R{value:g} ±{annotation['value']:g} mm")
     else:
         value = constraint["value"]
         target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
                   f"{constraint['entity_ids'][0]} 长度 {value:g} ±{annotation['value']:g} mm")
-    if detail.get("subshape_kind") == "sketch-rect-profile":
+    radius_detail = detail.get("subshape_kind") == "sketch-hole-radius"
+    if radius_detail:
+        horizontal = vertical = target
+    elif detail.get("subshape_kind") == "sketch-rect-profile":
         horizontal = target if detail["axis"] == 0 else f"STEP 外形 X {detail['model_size'][0]:g} mm"
         vertical = target if detail["axis"] == 1 else f"STEP 外形 Y {detail['model_size'][1]:g} mm"
     elif detail.get("subshape_kind") in ("sketch-hole-wall", "sketch-rect-cut"):
@@ -1048,7 +1091,10 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     for path in detail["paths"]:
         ax.plot([point[0] for point in path], [point[1] for point in path],
                 color="#263f4f", linewidth=0.7)
-    _dimension(ax, detail["paths"], horizontal, vertical, font)
+    if radius_detail:
+        _radius_leader(ax, detail["paths"], f"R{value:g} ±{annotation['value']:g} mm", font)
+    else:
+        _dimension(ax, detail["paths"], horizontal, vertical, font)
     ax.set_aspect("equal", adjustable="box")
     ax.axis("off")
     fig.canvas.draw()

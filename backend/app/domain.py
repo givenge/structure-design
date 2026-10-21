@@ -1061,22 +1061,29 @@ class Project(StrictModel):
                                    if item.constraint_id == annotation.constraint_id), None) if sketch else None
                 entity = next((item for item in sketch.entities
                                if constraint is not None and item.entity_id == constraint.entity_ids[0]), None) if sketch else None
-                if (constraint is None or constraint.kind != "length" or constraint.value is None
-                        or entity is None or entity.type != "line"):
-                    raise ValueError("Sketch annotations currently require a line length constraint")
                 consumers = ([item for item in self.features if item.type in ("cut", "hole")
                               and item.parameters.get("sketch_id") == sketch.sketch_id]
                              if sketch else [])
                 consumer_definition = (definitions.get(consumers[0].target_definition_id)
-                                       if len(consumers) == 1 and consumers[0].type == "cut"
-                                       and consumers[0].target_definition_id else None)
+                                       if len(consumers) == 1 and consumers[0].target_definition_id else None)
+                profile = ([item for item in sketch.entities if not item.construction] if sketch else [])
+                line_target = (constraint is not None and constraint.kind == "length" and entity is not None
+                               and entity.type == "line" and consumers and consumers[0].type == "cut"
+                               and all(item.kind == "length" and item.value is not None
+                                       for item in sketch.constraints))
+                circle_target = (constraint is not None and constraint.kind == "radius" and entity is not None
+                                 and entity.type == "circle" and len(profile) == 1 and profile[0] == entity
+                                 and all(item.kind == "radius" and item.entity_ids == [entity.entity_id]
+                                         and item.value is not None
+                                         and math.isclose(item.value, constraint.value or 0,
+                                                          rel_tol=1e-7, abs_tol=1e-4)
+                                         for item in sketch.constraints))
                 if (consumer_definition is None or consumer_definition.manufacturing is None
-                        or consumer_definition.manufacturing.process != "cnc"
-                        or sketch.plane != "XY" or not sketch.constraints
-                        or any(item.kind != "length" or item.value is None for item in sketch.constraints)):
-                    raise ValueError("Sketch constraint annotations require a CNC cut with line length constraints")
+                        or consumer_definition.manufacturing.process != "cnc" or sketch.plane != "XY"
+                        or not sketch.constraints or not (line_target or circle_target)):
+                    raise ValueError("Sketch annotations require a CNC rectangular line length or single-circle radius target")
                 if annotation.kind != "linear" or annotation.symbol is not None or annotation.datum_ids:
-                    raise ValueError("Sketch line length annotations support only linear tolerances")
+                    raise ValueError("Sketch dimensional annotations support only linear tolerances")
                 is_angle = False
             if (annotation.kind == "angular") != is_angle:
                 raise ValueError("Drawing annotation units must match the referenced target")

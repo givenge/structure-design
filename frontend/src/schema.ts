@@ -496,10 +496,20 @@ export const projectSchema = z
       const definition = consumers.length === 1
         ? project.part_definitions.find((part) => part.definition_id === consumers[0].target_definition_id)
         : undefined;
-      return !sketch || sketch.plane !== "XY" || !constraint || constraint.kind !== "length"
-        || constraint.value === null || !entity || entity.type !== "line"
-        || sketch.constraints.some((entry) => entry.kind !== "length" || entry.value === null)
-        || consumers.length !== 1 || consumers[0].type !== "cut" || definition?.manufacturing?.process !== "cnc";
+      const lineTarget = constraint?.kind === "length" && constraint.value !== null && entity?.type === "line"
+        && consumers[0]?.type === "cut"
+        && sketch?.constraints.every((entry) => entry.kind === "length" && entry.value !== null);
+      const profile = sketch?.entities.filter((entry) => !entry.construction) ?? [];
+      const circle = profile.length === 1 && profile[0].type === "circle" ? profile[0] : undefined;
+      const closeRadius = (value: number | null, target: number | null) => value !== null && target !== null
+        && Math.abs(value - target) <= Math.max(1e-4, Math.abs(target) * 1e-7);
+      const circleTarget = constraint?.kind === "radius" && constraint.value !== null
+        && entity?.type === "circle" && entity.entity_id === circle?.entity_id
+        && sketch?.constraints.length !== 0
+        && sketch?.constraints.every((entry) => entry.kind === "radius"
+          && entry.entity_ids[0] === circle?.entity_id && closeRadius(entry.value, constraint.value));
+      return !sketch || sketch.plane !== "XY" || !constraint || !(lineTarget || circleTarget)
+        || consumers.length !== 1 || definition?.manufacturing?.process !== "cnc";
     });
     if (new Set(project.drawing_annotations.map((item) => item.annotation_id)).size !== project.drawing_annotations.length
       || new Set(annotationTargets).size !== annotationTargets.length
