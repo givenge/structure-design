@@ -1,5 +1,6 @@
 import re
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.artifact_files import file_record
@@ -29,6 +30,16 @@ def test_drawing_schedules_use_explicit_feature_sketch_and_part_datum_sources():
     assert ["底座", "拉伸", "profile:dim-1", "轮廓 · 线长 · edge-1", "18 mm"] in dimensions
     assert datums == [["底座实例", "基准 A", "datum-a", "plane / valid",
                        "局部位置 1, 2, 3 mm；局部姿态 xyzw 0, 0, 0, 1"]]
+
+
+def test_drawing_schedule_rejects_unbounded_datum_lists():
+    definitions = [{
+        "definition_id": f"part-{part_index}", "name": f"零件 {part_index}",
+        "datums": [{"datum_id": f"datum-{part_index}-{index}", "name": "基准",
+                    "kind": "point", "status": "valid"} for index in range(1000)],
+    } for part_index in range(6)]
+    with pytest.raises(ValueError, match="5000"):
+        _drawing_schedules({"part_definitions": definitions})
 
 
 def test_drawing_pdf_uses_the_requested_design_revision_and_tolerance(tmp_path):

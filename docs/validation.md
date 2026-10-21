@@ -535,6 +535,6 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 
 - 同版 PDF 新增独立索引页：特征数值参数附完整 feature ID 和 mm/°/数量单位；显式草图 `length/distance/radius/angle/orientation/arc_angle` 约束附 sketch/constraint ID 与实体 ID。只列模型中现存的值，不从 B-rep 反推设计意图或分配公差。
 - 基准索引读取 PartDefinition 已有 datum 的名称、ID、类型、有效状态和零件局部平移/xyzw 姿态；无基准时明确显示空状态。多实例按实例名重复引用，姿态仍保持定义局部坐标，不假装为装配公差。PDF 尺寸/基准条目总数限5000，超过后拒绝生成，避免无界分页。
-- 定向测试 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py` → **4 passed / 1 Starlette/httpx 弃用提醒 / 23.45s**；覆盖显式特征参数、草图尺寸约束与局部 datum 来源、空图形、HTTP 公差边界、长材料表分页/同版分析摘要。人工 A3 PDF 检查：默认示例4页（汇总、两页尺寸索引、无基准状态），注入单条基准样例仍4页，单行基准表按内容收紧而非撑满页面；输出和图像仅在忽略目录 `.artifacts/pdf-qa/`。
-- 本轮完整 `make test` → **255 backend passed / 1 Starlette/httpx 弃用提醒 / 156.22s；18 solver checks / 0.036s；137 frontend passed / 5 files / 0.407s**。`make build` → TypeScript/Vite通过 / 1.41s，主 JS 993.55kB / gzip 265.99kB；保留 >500kB 提醒。
+- 定向测试 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py` → **5 passed / 1 Starlette/httpx 弃用提醒 / 24.36s**；覆盖显式特征参数、草图尺寸约束与局部 datum 来源、5000条目上限、HTTP 公差边界、长材料表分页/同版分析摘要。人工 A3 PDF 检查：默认示例4页（汇总、两页尺寸索引、无基准状态），注入单条基准样例仍4页，单行基准表按内容收紧而非撑满页面；输出和图像仅在忽略目录 `.artifacts/pdf-qa/`。
+- 本轮完整 `make test` → **256 backend passed / 1 Starlette/httpx 弃用提醒 / 159.94s；18 solver checks / 0.064s；137 frontend passed / 5 files / 0.486s**。`make build` → TypeScript/Vite通过 / 1.41s，主 JS 993.55kB / gzip 265.99kB；保留 >500kB 提醒。
 - 视图中仍只有总体长宽高尺寸引线；参数索引不是图面局部尺寸引线。缺少多视图比例、来源明确的 GD&T/制造公差和签审，复杂多实例+有效分析组合也未完整验收，因此 P7.4 仍为 `[ ]`，PDF 只用于方案审阅。
