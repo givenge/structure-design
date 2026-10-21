@@ -250,10 +250,12 @@ def test_cnc_pocket_dimensions_map_to_the_unique_step_bottom_face(tmp_path):
         "source_kind": "user_instruction", "source_reference": "测试尺寸",
     } for parameter in ("length", "width")]
     project = {
-        "current_version": 2,
-        "features": [pocket], "instances": [{"instance_id": "cnc-1",
-            "definition_id": "cnc-definition", "pose": {"translation_mm": [0, 0, 0],
-            "rotation_xyzw": [0, 0, 0, 1]}}],
+        "current_version": 2, "features": [pocket],
+        "instances": [{"instance_id": "assembly-root", "pose": {
+            "translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]}},
+            {"instance_id": "cnc-1", "definition_id": "cnc-definition",
+             "parent_instance_id": "assembly-root", "pose": {"translation_mm": [0, 0, 0],
+             "rotation_xyzw": [0, 0, 0, 1]}}],
         "part_definitions": [{"definition_id": "cnc-definition",
             "manufacturing": {"process": "cnc"}}],
         "geometry": {"parts": [part]}, "drawing_annotations": annotations,
@@ -274,6 +276,10 @@ def test_cnc_pocket_dimensions_map_to_the_unique_step_bottom_face(tmp_path):
         assert pdf_path.read_bytes().startswith(b"%PDF-")
     finally:
         plt.close(fig)
+    project["instances"][0]["pose"]["rotation_xyzw"] = [0, 0, math.sqrt(0.5), math.sqrt(0.5)]
+    projections, statuses = _step_dimension_annotations(project, step_shape)
+    assert projections == []
+    assert "局部轴" in statuses["pocket-length"]
 
 
 def test_duplicate_pocket_features_refuse_to_claim_the_same_step_bottom_face():
@@ -302,6 +308,63 @@ def test_duplicate_pocket_features_refuse_to_claim_the_same_step_bottom_face():
 
     assert projections == []
     assert statuses["pocket-a-length"] == "仅参数索引：多个腔槽特征对应同一 STEP 底面"
+
+
+def test_cnc_counterbore_dimensions_map_to_unique_step_cylinder_faces(tmp_path):
+    stock = cq.Solid.makeBox(50, 40, 20, cq.Vector(10, 20, 30))
+    drill = cq.Solid.makeCylinder(2, 12.001, cq.Vector(20, 30, 38))
+    counterbore = cq.Solid.makeCylinder(5, 4.001, cq.Vector(20, 30, 46))
+    step_path = tmp_path / "counterbore.step"
+    cq.exporters.export(stock.cut(drill.fuse(counterbore).clean()).clean(), str(step_path))
+    step_shape = cq.importers.importStep(str(step_path)).val()
+    solid = step_shape.Solids()[0]
+    part = {
+        "part_id": "cnc-1", "feature_ids": ["counterbore"], "name": "CNC 件",
+        "kind": "manufactured", "bbox": {
+            "min": [10, 20, 30], "max": [60, 60, 50],
+        }, "volume_mm3": solid.Volume(), "solid_count": 1,
+    }
+    feature = {
+        "feature_id": "counterbore", "name": "安装沉孔", "type": "counterbore",
+        "target_definition_id": "cnc-definition",
+        "parameters": {"x": 10, "y": 10, "hole_diameter": 4, "depth": 12,
+                       "counterbore_diameter": 10, "counterbore_depth": 4},
+    }
+    annotations = [{
+        "annotation_id": f"counterbore-{parameter}", "feature_id": "counterbore",
+        "parameter": parameter, "kind": "linear", "value": 0.1,
+        "source_kind": "user_instruction", "source_reference": "测试尺寸",
+    } for parameter in ("hole_diameter", "counterbore_diameter", "counterbore_depth")]
+    project = {
+        "current_version": 2, "features": [feature],
+        "instances": [{"instance_id": "cnc-1", "definition_id": "cnc-definition",
+            "pose": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]}}],
+        "part_definitions": [{"definition_id": "cnc-definition",
+            "manufacturing": {"process": "cnc"}}],
+        "geometry": {"parts": [part]}, "drawing_annotations": annotations,
+    }
+
+    projections, statuses = _step_dimension_annotations(project, step_shape)
+
+    assert [item["axis"] for item in projections] == [1, 1, 0]
+    assert [item["model_size"] for item in projections] == [(8, 4), (4, 10), (4, 10)]
+    assert all(item["subshape_kind"] == "counterbore-cylinder" for item in projections)
+    assert all(item["shape"].geomType() == "CYLINDER" for item in projections)
+    assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
+    fig = _draw_step_dimension_page(projections[0], _font(), project, "a" * 64)
+    try:
+        pdf_path = tmp_path / "counterbore-projection.pdf"
+        fig.savefig(pdf_path)
+        assert pdf_path.read_bytes().startswith(b"%PDF-")
+    finally:
+        plt.close(fig)
+
+    duplicate = {**feature, "feature_id": "counterbore-copy"}
+    ambiguous = {**project, "features": [feature, duplicate],
+                 "geometry": {"parts": [{**part, "feature_ids": ["counterbore", "counterbore-copy"]}]}}
+    projections, statuses = _step_dimension_annotations(ambiguous, step_shape)
+    assert projections == []
+    assert statuses["counterbore-hole_diameter"] == "仅参数索引：多个沉孔特征对应同一 STEP 圆柱面"
 
 
 def test_drawing_pdf_requires_geometry(tmp_path):

@@ -14,7 +14,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.cad import GeometryFailure, _step_nodes, build_geometry
-from app.drawing import _drawing_schedules, _feature_detail_pages, _same_version_analysis
+from app.drawing import (_drawing_annotation_rows, _drawing_schedules, _feature_detail_pages,
+                         _same_version_analysis, _step_dimension_annotations)
 from app.domain import MAX_STEP_IMPORT_BYTES
 from app.main import create_app
 from app.service import _write_step_upload
@@ -420,6 +421,17 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         })
         assert copied.status_code == 200, copied.text
         project = copied.json()["project"]
+        annotation = {
+            "annotation_id": "four-cnc-pocket-length", "feature_id": "four-cnc-pocket",
+            "parameter": "length", "kind": "linear", "value": 0.1,
+            "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+            "source_reference": "集成回归 ±0.1 mm",
+        }
+        annotated = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
+            "expected_version": project["current_version"], "annotation": annotation,
+        })
+        assert annotated.status_code == 200, annotated.text
+        project = annotated.json()
 
         processes = {row["process"] for row in client.get(
             f"/api/v1/projects/{project['id']}/bom?version={project['current_version']}"
@@ -448,6 +460,16 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert sheet_detail["views"][0]["data"]["circles"] == [(8, "孔 Ø8 mm")]
 
         store = client.app.state.service.store
+        drawing_step = cq.importers.importStep(str(
+            store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
+        projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
+        assert len(projection_pages) == 2, projection_status
+        assert {item["part"]["part_id"] for item in projection_pages} == {
+            item["instance_id"] for item in project["instances"]
+            if item["definition_id"] == cnc["definition_id"]
+        }
+        annotation_rows = _drawing_annotation_rows(project, projection_status)
+
         timestamp = "2026-10-21T12:00:00+00:00"
 
         def store_completed_run(analysis_type, request, result):
@@ -480,8 +502,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert drawing.content.startswith(b"%PDF-")
         dimension_rows, datum_rows = _drawing_schedules(project)
         material_pages = math.ceil(max(0, len(project["geometry"]["parts"]) - 12) / 32)
-        expected_pages = (1 + len(details) + max(1, (len(dimension_rows) + 35) // 36)
-                          + max(1, (len(datum_rows) + 35) // 36) + material_pages)
+        expected_pages = (1 + len(details) + len(projection_pages)
+                          + max(1, (len(dimension_rows) + 35) // 36)
+                          + max(1, (len(datum_rows) + 35) // 36) + material_pages
+                          + math.ceil(len(annotation_rows) / 6))
         assert len(re.findall(rb"/Type\s*/Page\b", drawing.content)) == expected_pages
 
 

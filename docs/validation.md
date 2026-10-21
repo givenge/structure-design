@@ -571,10 +571,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 用隔离项目生成13页A3批准样例 `.artifacts/pdf-qa/drawing-source-approval.pdf`；`pdfinfo` 确认纸张1190.88×841.68 pt、13页、221,950 bytes。渲染第12页来源索引和第13页批准记录复核文字、两组完整SHA、页码与布局。样例不进入源代码。
 - P7.4 仍为 `[ ]`：local GD&T 属用户源记录，不形成完整标准特征控制框或几何验算；参数标注还没有唯一映射到 B-rep 子形状，导入 counterbore/复杂草图等真实局部几何详图未验收。保持方案/设计评审用途，不输出制造放行结论。
 
-## 2026-10-21：P7.4 CNC 腔槽底面 STEP 映射（进行中）
+## 2026-10-21：P7.4 CNC 腔槽/沉孔 STEP 映射（进行中）
 
-- 将可投影的参数标注限制在可证明唯一的当前 STEP 形状：现有 shell/stock/sheet_blank 总体尺寸需唯一匹配同版 STEP 实体及唯一包围盒轴；新增导入 CNC pocket 的 `length`/`width` 映射，要求目标制造零件属于 CNC、实体通过体积/包围盒匹配、实例无旋转/父级，并且腔槽底面只有一个平面候选，其高度、XY 范围和面积与该特征的位置/尺寸/深度/圆角参数相符。
-- 底面投影直接从最终 STEP 中的平面 Face 生成；A3 投影页显示零件实例、特征 ID、同版 STEP SHA、公差来源、底面另一边尺寸及实算比例。用长方形切槽生成 STEP、再读回验证长度与宽度映射和实际 PDF 页绘制；同一目标定义下重复参数腔槽拒绝映射。方形腔槽、多个实体/面、旋转或父级实例，以及其他不能按受支持语义定位的特征均保留参数来源索引，不生成猜测引线。
-- 定向 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py` → **12 passed / 1 Starlette/httpx 弃用提醒 / 29.11s**。`git diff --check` 通过。完整 `make test` → **263 backend passed / 1 Starlette/httpx 弃用提醒 / 164.89s；18 solver checks / 0.034s；139 frontend passed / 5 files / 0.471s**。`make build` → TypeScript/Vite通过 / 1.32s，主 JS 1002.24kB / gzip 268.28kB；保留既有 >500kB 提醒。
-- `.artifacts/pdf-qa/cnc-pocket-bottom.pdf` 是单页 A3（1190.88×841.68 pt、51,493 bytes），已转成 PNG 并人工检查视图轮廓、长度/宽度箭头、来源、摘要和比例；PDF/PNG/STEP 均由忽略规则排除在 Git 之外。测试用本地合成 stock/cutter STEP，不代表所有导入件拓扑、圆角或工艺细节都已验证。
-- P7.4 保持 `[ ]`。当前真实局部 B-rep 只覆盖上述 pocket 底面长度/宽度；counterbore、复杂 sketch/sweep/loft、完整 GD&T 控制框及几何公差计算尚未实现/验收。后续先为导入 CNC counterbore 增加唯一圆柱或环形底面映射，并验证同版 PDF；歧义时继续只列来源索引。
+- 将可投影的参数标注限制在可证明唯一的当前 STEP 形状：shell/stock/sheet_blank 总体尺寸需唯一匹配同版 STEP 实体及唯一包围盒轴；导入 CNC pocket 的 `length`/`width` 要求实体通过体积/包围盒匹配，腔槽底面只有一个平面候选且高度、XY 范围和面积与特征参数相符。导入 CNC counterbore 的 `hole_diameter`、`counterbore_diameter` 和 `counterbore_depth` 分别匹配钻孔/沉孔圆柱面，核对半径、位置、轴向范围及圆柱面积。目标零件及其所有父级只允许平移；任何旋转祖先均拒绝映射。
+- A3 实投影从最终 STEP 的 Face 生成，标有实例、特征 ID、同版 STEP SHA、公差来源、关联横/纵向尺寸及实算比例。合成 box/cutter STEP 导出再读回覆盖 pocket 与沉孔圆柱面，重复特征拒绝映射；真实混合导入装配回归为同一 CNC 定义创建平移副本后新增 pocket 长度公差，两个实例分别映射到自己的底面，并通过完整 PDF API 和分页验收。方形腔槽、多个实体/面、重复 cutter，以及旋转祖先或其他不唯一情况只保留参数来源索引。
+- 定向 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **14 passed / 1 Starlette/httpx 弃用提醒 / 44.08s**；覆盖真实多工艺 STEP 导入、重复 CNC 实例和完整 PDF 输出。`git diff --check` 通过。完整 `make test` → **264 backend passed / 1 warning / 165.44s；18 solver checks / 0.033s；139 frontend passed / 5 files / 0.416s**。`make build` → TypeScript/Vite通过 / 1.28s，主 JS 1002.24kB、gzip 268.28kB，保留既有 >500kB 提醒。
+- `.artifacts/pdf-qa/cnc-pocket-bottom.pdf` 是单页 A3（1190.88×841.68 pt、51,493 bytes）；`.artifacts/pdf-qa/cnc-counterbore-cylinder.pdf` 是单页 A3（1190.88×841.68 pt、54,530 bytes）。两页均转成 PNG 并人工检查实际 B-rep 轮廓、尺寸箭头、来源、SHA/修订信息、比例与排版；PDF/PNG/STEP 均由忽略规则排除在 Git 之外。合成 STEP 用例不代表所有导入件拓扑、圆角或工艺细节都已验证。
+- P7.4 保持 `[ ]`。钻孔总深度投影、复杂 sketch/sweep/loft、完整 GD&T 控制框和几何公差计算未实现/验收；局部圆柱映射只验证当前 +Z、圆柱面唯一的受支持 counterbore。歧义时继续只列来源索引。

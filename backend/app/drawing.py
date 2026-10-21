@@ -266,6 +266,63 @@ def _pocket_bottom_face(solid, part, parameters):
     return matches[0] if len(matches) == 1 else None
 
 
+def _counterbore_cylinder_face(solid, part, parameters, parameter):
+    counterbore = parameters["counterbore_diameter"] > 0
+    if parameter in ("counterbore_diameter", "counterbore_depth") and not counterbore:
+        return None
+    radius = (parameters["hole_diameter"] if parameter == "hole_diameter"
+              else parameters["counterbore_diameter"]) / 2
+    top = part["bbox"]["max"][2]
+    x = part["bbox"]["min"][0] + parameters["x"]
+    y = part["bbox"]["min"][1] + parameters["y"]
+    zmin = top - parameters["depth"]
+    zmax = top - parameters["counterbore_depth"] if counterbore else top
+    if parameter != "hole_diameter":
+        zmin = top - parameters["counterbore_depth"]
+        zmax = top
+    height = zmax - zmin
+    expected = (x - radius, y - radius, zmin, x + radius, y + radius, zmax)
+    matches = []
+    for face in solid.Faces():
+        if face.geomType() != "CYLINDER":
+            continue
+        try:
+            if not math.isclose(face._geomAdaptor().Radius(), radius, rel_tol=1e-7, abs_tol=1e-4):
+                continue
+        except Exception:
+            continue
+        box = face.BoundingBox()
+        actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
+        if (all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+                for a, b in zip(actual, expected))
+                and math.isclose(face.Area(), 2 * math.pi * radius * height,
+                                 rel_tol=1e-7, abs_tol=1e-4)):
+            matches.append(face)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _duplicate_feature(features, feature, parameter_names):
+    parameters = feature.get("parameters") or {}
+    return any(item["feature_id"] != feature["feature_id"]
+               and item.get("type") == feature.get("type")
+               and item.get("target_definition_id") == feature.get("target_definition_id")
+               and all((item.get("parameters") or {}).get(key) == parameters.get(key)
+                       for key in parameter_names) for item in features)
+
+
+def _instance_axes_are_unrotated(instance, instances):
+    while instance is not None:
+        quaternion = (instance.get("pose") or {}).get("rotation_xyzw", [0, 0, 0, 1])
+        if (any(abs(quaternion[index]) > 1e-8 for index in range(3))
+                or abs(abs(quaternion[3]) - 1) > 1e-8):
+            return False
+        parent_id = instance.get("parent_instance_id")
+        if parent_id is not None and parent_id not in instances:
+            return False
+        instance = instances.get(parent_id)
+    return True
+
+
 def _step_dimension_annotations(project, step_shape):
     """Map supported parameters only when they resolve to a unique same-revision STEP shape."""
     features = {item["feature_id"]: item for item in project.get("features", [])}
@@ -281,22 +338,22 @@ def _step_dimension_annotations(project, step_shape):
                       and parameter in _STEP_SPAN_PARAMETERS.get(feature.get("type"), set()))
         is_pocket = (feature.get("type") == "pocket" and parameter in ("length", "width")
                      and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
+        is_counterbore = (feature.get("type") == "counterbore"
+                          and parameter in ("hole_diameter", "counterbore_diameter", "counterbore_depth")
+                          and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
         reason = "仅参数索引：当前没有该参数的 STEP 尺寸映射"
         candidates = []
-        if annotation.get("kind") == "linear" and (is_overall or is_pocket):
+        if annotation.get("kind") == "linear" and (is_overall or is_pocket or is_counterbore):
             owner_parts = [part for part in parts if annotation["feature_id"] in part.get("feature_ids", [])
                            and part.get("kind") in ("manufactured", "purchased")
-                           and (not is_pocket or instances.get(part.get("part_id"), {}).get("definition_id")
+                           and (not (is_pocket or is_counterbore)
+                                or instances.get(part.get("part_id"), {}).get("definition_id")
                                 == feature.get("target_definition_id"))]
             if owner_parts:
                 staged = []
                 for part in owner_parts:
                     instance = instances.get(part.get("part_id"), {})
-                    pose = instance.get("pose") or {}
-                    quaternion = pose.get("rotation_xyzw", [0, 0, 0, 1])
-                    if (instance.get("parent_instance_id") is not None
-                            or any(abs(quaternion[index]) > 1e-8 for index in range(3))
-                            or abs(abs(quaternion[3]) - 1) > 1e-8):
+                    if not _instance_axes_are_unrotated(instance, instances):
                         reason = "仅参数索引：零件局部轴未唯一映射到 STEP 方向"
                         break
                     matches = [(index, solid) for index, solid in enumerate(solids)
@@ -314,13 +371,8 @@ def _step_dimension_annotations(project, step_shape):
                     subshape = solid
                     if is_pocket:
                         parameters = feature["parameters"]
-                        duplicate = any(other["feature_id"] != feature["feature_id"]
-                                        and other.get("type") == "pocket"
-                                        and other.get("target_definition_id") == feature.get("target_definition_id")
-                                        and all((other.get("parameters") or {}).get(key) == parameters.get(key)
-                                                for key in ("x", "y", "length", "width", "depth", "corner_radius"))
-                                        for other in features.values())
-                        if duplicate:
+                        if _duplicate_feature(features.values(), feature,
+                                              ("x", "y", "length", "width", "depth", "corner_radius")):
                             reason = "仅参数索引：多个腔槽特征对应同一 STEP 底面"
                             break
                         subshape = _pocket_bottom_face(solid, part, parameters)
@@ -330,6 +382,23 @@ def _step_dimension_annotations(project, step_shape):
                         axis = 0 if parameter == "length" else 1
                         direction, view_name = (0, 0, 1), "俯视 / XY 腔槽底面"
                         model_size = (parameters["length"], parameters["width"])
+                    elif is_counterbore:
+                        parameters = feature["parameters"]
+                        if _duplicate_feature(features.values(), feature, (
+                                "x", "y", "hole_diameter", "depth", "counterbore_diameter", "counterbore_depth")):
+                            reason = "仅参数索引：多个沉孔特征对应同一 STEP 圆柱面"
+                            break
+                        subshape = _counterbore_cylinder_face(solid, part, parameters, parameter)
+                        if subshape is None:
+                            reason = "仅参数索引：沉孔圆柱面不能唯一映射到 STEP 圆柱"
+                            break
+                        counterbore = parameter != "hole_diameter"
+                        diameter = parameters["counterbore_diameter"] if counterbore else parameters["hole_diameter"]
+                        axial_length = (parameters["counterbore_depth"] if counterbore
+                                        else parameters["depth"] - parameters["counterbore_depth"])
+                        axis = 0 if parameter == "counterbore_depth" else 1
+                        direction, view_name = (1, 0, 0), "侧视 / YZ 圆柱壁"
+                        model_size = (axial_length, diameter)
                     else:
                         matching_axes = [axis for axis, span in enumerate(spans)
                                          if math.isclose(span, value, rel_tol=1e-7, abs_tol=1e-4)]
@@ -359,7 +428,8 @@ def _step_dimension_annotations(project, step_shape):
                         "annotation": annotation, "feature": feature, "part": part,
                         "shape": subshape, "axis": axis, "spans": spans, "paths": paths,
                         "view_name": view_name, "model_size": model_size,
-                        "subshape_kind": "pocket-bottom" if is_pocket else "part-solid",
+                        "subshape_kind": ("pocket-bottom" if is_pocket else
+                                           "counterbore-cylinder" if is_counterbore else "part-solid"),
                     }))
                 else:
                     candidates = [item[1] for item in staged]
@@ -678,7 +748,16 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     spans = detail["spans"]
     value = feature["parameters"][annotation["parameter"]]
     target = f"{feature['name']}.{annotation['parameter']} {value:g} ±{annotation['value']:g} mm"
-    if detail.get("subshape_kind") == "pocket-bottom":
+    if detail.get("subshape_kind") == "counterbore-cylinder":
+        parameter = annotation["parameter"]
+        target = (f"{feature['name']}.{PARAMETER_LABELS[parameter]} "
+                  f"{'Ø' if 'diameter' in parameter else ''}{value:g} ±{annotation['value']:g} mm")
+        if detail["axis"] == 0:
+            horizontal, vertical = target, f"STEP 圆柱直径 Ø{detail['model_size'][1]:g} mm"
+        else:
+            horizontal = f"STEP 圆柱轴向长度 {detail['model_size'][0]:g} mm"
+            vertical = target
+    elif detail.get("subshape_kind") == "pocket-bottom":
         horizontal = target if detail["axis"] == 0 else f"腔槽底面长度 {detail['model_size'][0]:g} mm"
         vertical = target if detail["axis"] == 1 else f"腔槽底面宽度 {detail['model_size'][1]:g} mm"
     elif detail["axis"] == 0:
