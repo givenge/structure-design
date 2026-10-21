@@ -501,7 +501,8 @@ export const projectSchema = z
       const lines = new Map(profile.filter((entry) => entry.type === "line").map((entry) => [entry.entity_id, entry]));
       const rectangle = profile.length === 4 && lines.size === 4;
       const dimensionConstraints = sketch?.constraints.length !== 0
-        && sketch?.constraints.every((entry) => (entry.kind === "length" || entry.kind === "distance" || entry.kind === "angle")
+        && sketch?.constraints.every((entry) => (entry.kind === "length" || entry.kind === "distance"
+          || entry.kind === "angle" || entry.kind === "orientation")
           && entry.value !== null);
       const lineTarget = constraint?.kind === "length" && constraint.value !== null && entity?.type === "line"
         && consumers[0]?.type === "cut" && dimensionConstraints;
@@ -511,6 +512,15 @@ export const projectSchema = z
       const angleTarget = constraint?.kind === "angle" && constraint.value !== null
         && consumers[0]?.type === "cut" && rectangle && dimensionConstraints
         && constraint.entity_ids.length === 2 && constraint.entity_ids.every((id) => lines.has(id));
+      const orientationLine = constraint?.kind === "orientation" ? lines.get(constraint.entity_ids[0]) : undefined;
+      const orientationDegrees = orientationLine
+        ? Math.atan2(orientationLine.end[1] - orientationLine.start[1],
+          orientationLine.end[0] - orientationLine.start[0]) * 180 / Math.PI : null;
+      const orientationMatches = orientationDegrees !== null && constraint?.kind === "orientation"
+        && constraint.value !== null && Math.abs(constraint.value) < 360 - 1e-8
+        && Math.abs((orientationDegrees - constraint.value + 540) % 360 - 180) <= 1e-5;
+      const orientationTarget = constraint?.kind === "orientation" && constraint.value !== null
+        && consumers[0]?.type === "cut" && rectangle && dimensionConstraints && orientationMatches;
       const circle = profile.length === 1 && profile[0].type === "circle" ? profile[0] : undefined;
       const closeRadius = (value: number | null, target: number | null) => value !== null && target !== null
         && Math.abs(value - target) <= Math.max(1e-4, Math.abs(target) * 1e-7);
@@ -537,9 +547,10 @@ export const projectSchema = z
           || (Math.hypot(arc.start[0] - chord.end[0], arc.start[1] - chord.end[1]) <= 1e-7
             && Math.hypot(arc.end[0] - chord.start[0], arc.end[1] - chord.start[1]) <= 1e-7));
       const wrongSketchUnit = constraint !== undefined
-        && (constraint.kind === "angle" || constraint.kind === "arc_angle") !== (item.kind === "angular");
+        && (constraint.kind === "angle" || constraint.kind === "arc_angle" || constraint.kind === "orientation")
+        !== (item.kind === "angular");
       return !sketch || sketch.plane !== "XY" || !constraint
-        || !(lineTarget || distanceTarget || angleTarget || circleTarget || arcDimensionTarget) || wrongSketchUnit
+        || !(lineTarget || distanceTarget || angleTarget || orientationTarget || circleTarget || arcDimensionTarget) || wrongSketchUnit
         || consumers.length !== 1 || definition?.manufacturing?.process !== "cnc";
     });
     if (new Set(project.drawing_annotations.map((item) => item.annotation_id)).size !== project.drawing_annotations.length

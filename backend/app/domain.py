@@ -917,6 +917,18 @@ def _arc_dimension_profile(sketch, constraint):
             and math.dist(arcs[0].end, lines[0].start) <= 1e-7)
 
 
+def _rectangle_orientation_matches(sketch, constraint):
+    if constraint.kind != "orientation":
+        return False
+    lines = [item for item in sketch.entities if not item.construction and item.type == "line"]
+    line = next((item for item in lines if item.entity_id == constraint.entity_ids[0]), None)
+    if (len(lines) != 4 or line is None or constraint.value is None
+            or abs(constraint.value) >= 360 - 1e-8):
+        return False
+    degrees = math.degrees(math.atan2(line.end[1] - line.start[1], line.end[0] - line.start[0]))
+    return abs(math.remainder(degrees - constraint.value, 360)) <= 1e-5
+
+
 class Feature(StrictModel):
     feature_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     name: str = Field(min_length=1, max_length=100)
@@ -1090,7 +1102,7 @@ class Project(StrictModel):
                 profile = ([item for item in sketch.entities if not item.construction] if sketch else [])
                 line_ids = {item.entity_id for item in profile if item.type == "line"}
                 dimension_constraints = (bool(sketch and sketch.constraints)
-                                         and all(item.kind in ("length", "distance", "angle") and item.value is not None
+                                         and all(item.kind in ("length", "distance", "angle", "orientation") and item.value is not None
                                               for item in sketch.constraints))
                 line_target = (constraint is not None and constraint.kind == "length" and entity is not None
                                and entity.type == "line" and consumers and consumers[0].type == "cut"
@@ -1103,6 +1115,11 @@ class Project(StrictModel):
                                 and len(profile) == 4 and len(line_ids) == 4
                                 and set(constraint.entity_ids) <= line_ids and consumers
                                 and consumers[0].type == "cut" and dimension_constraints)
+                orientation_target = (constraint is not None and constraint.kind == "orientation"
+                                      and entity is not None and entity.type == "line"
+                                      and len(profile) == 4 and len(line_ids) == 4 and consumers
+                                      and consumers[0].type == "cut" and dimension_constraints
+                                      and _rectangle_orientation_matches(sketch, constraint))
                 circle_target = (constraint is not None and constraint.kind == "radius" and entity is not None
                                  and entity.type == "circle" and len(profile) == 1 and profile[0] == entity
                                  and all(item.kind == "radius" and item.entity_ids == [entity.entity_id]
@@ -1120,9 +1137,10 @@ class Project(StrictModel):
                 if (consumer_definition is None or consumer_definition.manufacturing is None
                         or consumer_definition.manufacturing.process != "cnc" or sketch.plane != "XY"
                         or not sketch.constraints or not (line_target or distance_target or angle_target
-                                                          or circle_target or arc_target or arc_angle_target)):
+                                                          or circle_target or arc_target or arc_angle_target
+                                                          or orientation_target)):
                     raise ValueError("Sketch annotations require a CNC rectangular dimension, circle or arc radius/angle target")
-                is_angle = constraint.kind in ("angle", "arc_angle")
+                is_angle = constraint.kind in ("angle", "arc_angle", "orientation")
                 if annotation.kind != ("angular" if is_angle else "linear") or annotation.symbol is not None or annotation.datum_ids:
                     raise ValueError("Sketch annotations support linear lengths, distances/radii or angular constraints")
             if (annotation.kind == "angular") != is_angle:

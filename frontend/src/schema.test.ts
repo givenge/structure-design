@@ -104,6 +104,20 @@ describe("versioned CAD response boundary", () => {
       source_kind: "user_instruction", source_reference: "用户指定 ±1°",
     }];
     expect(parseProject(project).drawing_annotations[0].kind).toBe("angular");
+    project.sketches[1].constraints.push({
+      constraint_id: "orientation", kind: "orientation", entity_ids: ["bottom"], value: 0, positions: null,
+    });
+    project.drawing_annotations = [{
+      annotation_id: "slot-orientation-tolerance", sketch_id: "slot-sketch", constraint_id: "orientation",
+      kind: "angular", value: 1, symbol: null, datum_ids: [],
+      source_kind: "user_instruction", source_reference: "用户指定 ±1°",
+    }];
+    expect(parseProject(project).drawing_annotations[0].constraint_id).toBe("orientation");
+    project.sketches[1].constraints.at(-1)!.value = 360;
+    expect(() => parseProject(project)).toThrow("图纸标注标识重复或引用不存在的目标");
+    project.sketches[1].constraints.at(-1)!.value = 90;
+    expect(() => parseProject(project)).toThrow("图纸标注标识重复或引用不存在的目标");
+    project.sketches[1].constraints.at(-1)!.value = 0;
     project.features.push({
       feature_id: "cnc-arc-cut", name: "半圆切口", type: "cut",
       parameters: { sketch_id: "arc-sketch", length: 10, reverse: false }, depends_on: [],

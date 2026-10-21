@@ -426,6 +426,8 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                  "entity_ids": ["rect-left", "rect-right"], "value": 5, "positions": [0.5, 0.5]},
                 {"constraint_id": "rect-angle", "kind": "angle",
                  "entity_ids": ["rect-bottom", "rect-right"], "value": -90},
+                {"constraint_id": "rect-orientation", "kind": "orientation",
+                 "entity_ids": ["rect-top"], "value": 180},
             ],
         }})
         assert rectangle_sketch.status_code == 200, rectangle_sketch.text
@@ -538,6 +540,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "constraint_id": "rect-angle", "kind": "angular", "value": 1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±1°"},
+            {"annotation_id": "four-cnc-rectangle-orientation", "sketch_id": "four-cnc-rectangle-sketch",
+             "constraint_id": "rect-orientation", "kind": "angular", "value": 1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±1°"},
             {"annotation_id": "four-cnc-arc-radius", "sketch_id": "four-cnc-arc-sketch",
              "constraint_id": "arc-radius", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
@@ -592,7 +598,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 22, projection_status
+        assert len(projection_pages) == 24, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -649,6 +655,20 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             assert len(labels) == 1 and len(arrows) == 2 and angle_fig.axes[0].patches
         finally:
             plt.close(angle_fig)
+        orientation_pages = [item for item in projection_pages
+                             if (item.get("sketch_constraint") or {}).get("constraint_id") == "rect-orientation"]
+        assert len(orientation_pages) == 2, projection_status
+        assert all(item["subshape_kind"] == "sketch-rect-orientation"
+                   and item["orientation_geometry"][4] == pytest.approx(math.pi)
+                   for item in orientation_pages)
+        orientation_fig = _draw_step_dimension_page(orientation_pages[0], _font(), project, "a" * 64)
+        try:
+            orientation_fig.canvas.draw()
+            labels = [item for item in orientation_fig.axes[0].texts if item.get_text() == "180° ±1°"]
+            assert len(labels) == 1 and any(line.get_linewidth() == pytest.approx(0.7)
+                                             for line in orientation_fig.axes[0].lines)
+        finally:
+            plt.close(orientation_fig)
         arc_pages = [item for item in projection_pages
                      if (item.get("sketch_constraint") or {}).get("constraint_id") == "arc-radius"]
         assert len(arc_pages) == 2, projection_status
@@ -693,6 +713,8 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         annotation_rows = _drawing_annotation_rows(project, projection_status)
         arc_angle_row = next(row for row in annotation_rows if "arc-angle" in row[0])
         assert "圆弧角 120 °" in " ".join(arc_angle_row[0].split())
+        orientation_row = next(row for row in annotation_rows
+                               if "方向角 180 °" in " ".join(row[0].split()))
 
         timestamp = "2026-10-21T12:00:00+00:00"
 

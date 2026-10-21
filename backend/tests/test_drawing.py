@@ -9,6 +9,7 @@ from app.artifact_files import file_record
 from app.drawing import (_draw_feature_detail, _draw_step_dimension_page, _drawing_annotation_rows,
                          _drawing_schedules, _feature_detail_pages, _font, _sketch_angle_geometry,
                          _sketch_arc_constraint_geometry, _sketch_distance_points,
+                         _sketch_orientation_geometry, _orientation_dimension,
                          _step_dimension_annotations, create_drawing_pdf)
 import matplotlib.pyplot as plt
 from matplotlib.font_manager import FontProperties
@@ -43,6 +44,32 @@ def test_sketch_angle_projection_uses_the_solver_direction_and_shared_corner():
     assert _sketch_angle_geometry(sketch, {
         "kind": "angle", "entity_ids": ["bottom", "right"], "value": 90,
     }) is None
+
+
+def test_rectangle_orientation_requires_the_directed_line_angle():
+    sketch = {"entities": [
+        {"entity_id": "bottom", "type": "line", "start": [0, 0], "end": [5, 0]},
+        {"entity_id": "right", "type": "line", "start": [5, 0], "end": [5, 4]},
+        {"entity_id": "top", "type": "line", "start": [5, 4], "end": [0, 4]},
+        {"entity_id": "left", "type": "line", "start": [0, 4], "end": [0, 0]},
+    ]}
+    constraint = {"kind": "orientation", "entity_ids": ["top"], "value": 180}
+    geometry = _sketch_orientation_geometry(sketch, constraint)
+    assert tuple(tuple(point) for point in geometry[:2]) == ((5, 4), (0, 4))
+    assert geometry[2] == 180
+    assert _sketch_orientation_geometry(sketch, {
+        "kind": "orientation", "entity_ids": ["bottom"], "value": 0,
+    }) is not None
+    assert _sketch_orientation_geometry(sketch, {
+        "kind": "orientation", "entity_ids": ["bottom"], "value": 360,
+    }) is None
+    figure, axis = plt.subplots()
+    try:
+        _orientation_dimension(axis, [[(0, 0), (5, 0), (5, 4), (0, 4), (0, 0)]],
+                              (0, 0, 1.5, 0, 0), "0° ±1°", _font())
+        assert [item.get_text() for item in axis.texts] == ["0° ±1°"]
+    finally:
+        plt.close(figure)
 
 
 def test_sketch_arc_dimensions_require_one_arc_chord_and_two_endpoint_joins():
