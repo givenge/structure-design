@@ -339,7 +339,7 @@ def _step_dimension_annotations(project, step_shape):
         is_pocket = (feature.get("type") == "pocket" and parameter in ("length", "width")
                      and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
         is_counterbore = (feature.get("type") == "counterbore"
-                          and parameter in ("hole_diameter", "counterbore_diameter", "counterbore_depth")
+                          and parameter in ("hole_diameter", "depth", "counterbore_diameter", "counterbore_depth")
                           and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
         reason = "仅参数索引：当前没有该参数的 STEP 尺寸映射"
         candidates = []
@@ -388,15 +388,28 @@ def _step_dimension_annotations(project, step_shape):
                                 "x", "y", "hole_diameter", "depth", "counterbore_diameter", "counterbore_depth")):
                             reason = "仅参数索引：多个沉孔特征对应同一 STEP 圆柱面"
                             break
-                        subshape = _counterbore_cylinder_face(solid, part, parameters, parameter)
+                        if parameter == "depth":
+                            faces = [_counterbore_cylinder_face(solid, part, parameters, "hole_diameter")]
+                            counterbore_face = _counterbore_cylinder_face(
+                                solid, part, parameters, "counterbore_diameter")
+                            if counterbore_face is not None:
+                                faces.append(counterbore_face)
+                            faces = [face for face in faces if face is not None]
+                            subshape = cq.Compound.makeCompound(faces) if faces else None
+                        else:
+                            subshape = _counterbore_cylinder_face(solid, part, parameters, parameter)
                         if subshape is None:
                             reason = "仅参数索引：沉孔圆柱面不能唯一映射到 STEP 圆柱"
                             break
-                        counterbore = parameter != "hole_diameter"
-                        diameter = parameters["counterbore_diameter"] if counterbore else parameters["hole_diameter"]
-                        axial_length = (parameters["counterbore_depth"] if counterbore
-                                        else parameters["depth"] - parameters["counterbore_depth"])
-                        axis = 0 if parameter == "counterbore_depth" else 1
+                        counterbore = parameter in ("counterbore_diameter", "counterbore_depth")
+                        diameter = (parameters["counterbore_diameter"] if counterbore
+                                    else parameters["hole_diameter"])
+                        axial_length = (parameters["depth"] if parameter == "depth" else
+                                        parameters["counterbore_depth"] if counterbore else
+                                        parameters["depth"] - parameters["counterbore_depth"])
+                        if parameter == "depth" and parameters["counterbore_diameter"] > 0:
+                            diameter = parameters["counterbore_diameter"]
+                        axis = 0 if parameter in ("counterbore_depth", "depth") else 1
                         direction, view_name = (1, 0, 0), "侧视 / YZ 圆柱壁"
                         model_size = (axial_length, diameter)
                     else:
@@ -429,6 +442,7 @@ def _step_dimension_annotations(project, step_shape):
                         "shape": subshape, "axis": axis, "spans": spans, "paths": paths,
                         "view_name": view_name, "model_size": model_size,
                         "subshape_kind": ("pocket-bottom" if is_pocket else
+                                           "counterbore-depth" if is_counterbore and parameter == "depth" else
                                            "counterbore-cylinder" if is_counterbore else "part-solid"),
                     }))
                 else:
@@ -748,12 +762,13 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     spans = detail["spans"]
     value = feature["parameters"][annotation["parameter"]]
     target = f"{feature['name']}.{annotation['parameter']} {value:g} ±{annotation['value']:g} mm"
-    if detail.get("subshape_kind") == "counterbore-cylinder":
+    if detail.get("subshape_kind") in ("counterbore-cylinder", "counterbore-depth"):
         parameter = annotation["parameter"]
         target = (f"{feature['name']}.{PARAMETER_LABELS[parameter]} "
                   f"{'Ø' if 'diameter' in parameter else ''}{value:g} ±{annotation['value']:g} mm")
         if detail["axis"] == 0:
-            horizontal, vertical = target, f"STEP 圆柱直径 Ø{detail['model_size'][1]:g} mm"
+            diameter_name = "孔径" if parameter == "depth" else "圆柱直径"
+            horizontal, vertical = target, f"STEP {diameter_name} Ø{detail['model_size'][1]:g} mm"
         else:
             horizontal = f"STEP 圆柱轴向长度 {detail['model_size'][0]:g} mm"
             vertical = target

@@ -37,7 +37,7 @@ def _assembly_file(path: Path, *, unit="MM", names=("Top", "Subassembly", "Part 
 
 def _four_process_step(path: Path) -> bytes:
     assembly = cq.Assembly(name="Four process components")
-    for name, size, x in (("CNC Part", (12, 16, 10), 180),
+    for name, size, x in (("CNC Part", (30, 30, 10), 180),
                           ("FDM Part", (2, 2, 2), 220),
                           ("Sheet Part", (5, 5, 2), 260)):
         assembly.add(cq.Workplane("XY").box(*size).val(), name=name,
@@ -382,6 +382,15 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         }})
         assert pocket.status_code == 200, pocket.text
         project = pocket.json()["project"]
+        counterbore = _tool(client, project["id"], "create_feature", project["current_version"], {"feature": {
+            "feature_id": "four-cnc-counterbore", "name": "CNC 安装沉孔", "type": "counterbore",
+            "parameters": {"x": 23, "y": 23, "hole_diameter": 3, "depth": 5,
+                           "tool_length": 6, "counterbore_diameter": 6, "counterbore_depth": 2,
+                           "min_edge_distance": 2},
+            "depends_on": [], "target_definition_id": cnc["definition_id"],
+        }})
+        assert counterbore.status_code == 200, counterbore.text
+        project = counterbore.json()["project"]
         version = project["current_version"]
         blank = _tool(client, project["id"], "create_feature", version, {"feature": {
             "feature_id": "four-sheet-blank", "name": "显式钣金平板", "type": "sheet_blank",
@@ -421,17 +430,22 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         })
         assert copied.status_code == 200, copied.text
         project = copied.json()["project"]
-        annotation = {
-            "annotation_id": "four-cnc-pocket-length", "feature_id": "four-cnc-pocket",
-            "parameter": "length", "kind": "linear", "value": 0.1,
-            "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
-            "source_reference": "集成回归 ±0.1 mm",
-        }
-        annotated = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
-            "expected_version": project["current_version"], "annotation": annotation,
-        })
-        assert annotated.status_code == 200, annotated.text
-        project = annotated.json()
+        annotations = [
+            {"annotation_id": "four-cnc-pocket-length", "feature_id": "four-cnc-pocket",
+             "parameter": "length", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-counterbore-depth", "feature_id": "four-cnc-counterbore",
+             "parameter": "depth", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
+        ]
+        for annotation in annotations:
+            annotated = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
+                "expected_version": project["current_version"], "annotation": annotation,
+            })
+            assert annotated.status_code == 200, annotated.text
+            project = annotated.json()
 
         processes = {row["process"] for row in client.get(
             f"/api/v1/projects/{project['id']}/bom?version={project['current_version']}"
@@ -463,10 +477,14 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         drawing_step = cq.importers.importStep(str(
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
-        assert len(projection_pages) == 2, projection_status
-        assert {item["part"]["part_id"] for item in projection_pages} == {
+        assert len(projection_pages) == 4, projection_status
+        cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
+        }
+        assert {item["part"]["part_id"] for item in projection_pages} == cnc_instance_ids
+        assert {item["feature"]["feature_id"] for item in projection_pages} == {
+            "four-cnc-pocket", "four-cnc-counterbore",
         }
         annotation_rows = _drawing_annotation_rows(project, projection_status)
 

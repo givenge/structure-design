@@ -334,7 +334,7 @@ def test_cnc_counterbore_dimensions_map_to_unique_step_cylinder_faces(tmp_path):
         "annotation_id": f"counterbore-{parameter}", "feature_id": "counterbore",
         "parameter": parameter, "kind": "linear", "value": 0.1,
         "source_kind": "user_instruction", "source_reference": "测试尺寸",
-    } for parameter in ("hole_diameter", "counterbore_diameter", "counterbore_depth")]
+    } for parameter in ("hole_diameter", "counterbore_diameter", "counterbore_depth", "depth")]
     project = {
         "current_version": 2, "features": [feature],
         "instances": [{"instance_id": "cnc-1", "definition_id": "cnc-definition",
@@ -346,14 +346,16 @@ def test_cnc_counterbore_dimensions_map_to_unique_step_cylinder_faces(tmp_path):
 
     projections, statuses = _step_dimension_annotations(project, step_shape)
 
-    assert [item["axis"] for item in projections] == [1, 1, 0]
-    assert [item["model_size"] for item in projections] == [(8, 4), (4, 10), (4, 10)]
-    assert all(item["subshape_kind"] == "counterbore-cylinder" for item in projections)
-    assert all(item["shape"].geomType() == "CYLINDER" for item in projections)
+    assert [item["axis"] for item in projections] == [1, 1, 0, 0]
+    assert [item["model_size"] for item in projections] == [(8, 4), (4, 10), (4, 10), (12, 10)]
+    assert all(item["subshape_kind"] == "counterbore-cylinder" for item in projections[:3])
+    assert projections[3]["subshape_kind"] == "counterbore-depth"
+    assert all(face.geomType() == "CYLINDER" for item in projections[:3] for face in item["shape"].Faces())
+    assert all(face.geomType() == "CYLINDER" for face in projections[3]["shape"].Faces())
     assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
-    fig = _draw_step_dimension_page(projections[0], _font(), project, "a" * 64)
+    fig = _draw_step_dimension_page(projections[3], _font(), project, "a" * 64)
     try:
-        pdf_path = tmp_path / "counterbore-projection.pdf"
+        pdf_path = tmp_path / "counterbore-depth-projection.pdf"
         fig.savefig(pdf_path)
         assert pdf_path.read_bytes().startswith(b"%PDF-")
     finally:
