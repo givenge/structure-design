@@ -16,6 +16,7 @@ matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.font_manager import FontProperties
+from matplotlib.patches import Circle, FancyBboxPatch, Polygon, Rectangle
 
 
 FONT_PATHS = (
@@ -25,6 +26,7 @@ FONT_PATHS = (
     Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
 )
 PATH_TOKEN = re.compile(r"[ML]|[-+]?(?:\d*\.)?\d+(?:[eE][-+]?\d+)?")
+DETAIL_SCALES = (10, 5, 2, 1, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005)
 PARAMETER_LABELS = {
     "x": "X 坐标", "y": "Y 坐标", "z": "Z 坐标", "length": "长度", "width": "宽度",
     "height": "高度", "thickness": "厚度", "wall_thickness": "壁厚", "floor_thickness": "底厚",
@@ -105,6 +107,10 @@ def _dimension(ax, paths, horizontal_label, vertical_label, font):
     ax.set_ylim(ymin - offset * 2, ymax + offset * 1.2)
 
 
+def _scale_label(scale):
+    return f"{scale:g}:1" if scale >= 1 else f"1:{1 / scale:.2f}".rstrip("0").rstrip(".")
+
+
 def _append_wrapped(lines, label, value, width=48):
     prefix = f"{label}："
     lines.extend(textwrap.wrap(prefix + value, width=width, break_long_words=True,
@@ -172,6 +178,296 @@ def _drawing_schedules(project):
     return dimension_rows, datum_rows
 
 
+def _feature_detail_pages(project):
+    geometry = project.get("geometry") or {}
+    part_by_feature = {feature_id: part["name"] for part in geometry.get("parts", [])
+                       for feature_id in part.get("feature_ids", [])}
+    features = project.get("features", [])
+    shell = next((item.get("parameters", {}) for item in features if item.get("type") == "shell"), {})
+    pages = []
+
+    def view(title, kind, width, height, data, horizontal=None, vertical=None):
+        return {"title": title, "kind": kind, "width": width, "height": height,
+                "data": data, "horizontal": horizontal, "vertical": vertical}
+
+    for feature in features:
+        kind, p = feature.get("type"), feature.get("parameters") or {}
+        name = feature.get("name", feature.get("feature_id", ""))
+        views, location = [], ""
+        if kind == "shell":
+            draft = math.tan(math.radians(p["draft_angle"]))
+            inner_length = p["length"] - 2 * p["wall_thickness"] - 2 * p["floor_thickness"] * draft
+            inner_height = p["height"] - p["floor_thickness"]
+            views = [view("纵向剖面示意", "shell-section", p["length"], p["height"], {
+                "length": p["length"], "height": p["height"], "wall": p["wall_thickness"],
+                "floor": p["floor_thickness"], "inner_length": inner_length,
+                "inner_height": inner_height, "draft": p["draft_angle"],
+            }, f"L {p['length']:g} mm", f"H {p['height']:g} mm")]
+            location = (f"壁厚 {p['wall_thickness']:g} mm；底厚 {p['floor_thickness']:g} mm；"
+                        f"圆角 R{p['corner_radius']:g} mm；拔模 {p['draft_angle']:g}°。")
+        elif kind in ("component", "stock", "sheet_blank"):
+            views = [
+                view("俯视", "rect", p["length"], p["width"], {},
+                     f"L {p['length']:g} mm", f"W {p['width']:g} mm"),
+                view("正视", "rect", p["length"], p.get("height", p.get("thickness")), {},
+                     f"L {p['length']:g} mm", f"H {p.get('height', p.get('thickness')):g} mm"),
+            ]
+            if kind == "component":
+                location = f"项目坐标位置：X {p['x']:g}，Y {p['y']:g}，Z {p['z']:g} mm。"
+        elif kind == "boss":
+            draft = math.tan(math.radians(shell.get("draft_angle", 0)))
+            top_diameter = p["outer_diameter"] - 2 * p["height"] * draft
+            top_hole = p["hole_diameter"] + 2 * p["height"] * draft
+            views = [
+                view("俯视", "circles", p["outer_diameter"], p["outer_diameter"], {
+                    "circles": [(p["outer_diameter"], f"外径 Ø{p['outer_diameter']:g} mm"),
+                                (p["hole_diameter"], f"孔径 Ø{p['hole_diameter']:g} mm")],
+                }),
+                view("径向剖面示意", "boss-section", p["outer_diameter"], p["height"], {
+                    "bottom_diameter": p["outer_diameter"], "top_diameter": top_diameter,
+                    "bottom_hole": p["hole_diameter"], "top_hole": top_hole,
+                    "height": p["height"], "draft": shell.get("draft_angle", 0),
+                }, f"Ø{p['outer_diameter']:g} mm", f"H {p['height']:g} mm"),
+            ]
+            location = f"母件局部参数坐标：X {p['x']:g}，Y {p['y']:g} mm；孔径按柱特征参数标注。"
+        elif kind == "rib":
+            length_x, length_y = ((p["length"], p["thickness"]) if p["axis"] == "x"
+                                  else (p["thickness"], p["length"]))
+            views = [
+                view("俯视", "rect", length_x, length_y, {},
+                     f"X 向 {length_x:g} mm", f"Y 向 {length_y:g} mm"),
+                view("横向剖面示意", "rib-section", p["thickness"], p["height"], {
+                    "width": p["thickness"], "height": p["height"], "draft": shell.get("draft_angle", 0),
+                }, f"厚 {p['thickness']:g} mm", f"高 {p['height']:g} mm"),
+            ]
+            location = f"母件局部参数坐标：X {p['x']:g}，Y {p['y']:g} mm；筋长方向 {p['axis']}。"
+        elif kind == "opening":
+            views = [view("墙面正视", "rect", p["width"], p["height"], {},
+                          f"宽 {p['width']:g} mm", f"高 {p['height']:g} mm")]
+            location = f"{p['side']} 面；母件局部参数坐标：X {p['x']:g}，Z {p['z']:g} mm。"
+        elif kind == "pocket":
+            views = [
+                view("俯视", "rounded-rect", p["length"], p["width"], {"radius": p["corner_radius"]},
+                     f"L {p['length']:g} mm", f"W {p['width']:g} mm"),
+                view("截面示意", "pocket-section", p["length"], p["depth"], {
+                    "length": p["length"], "depth": p["depth"],
+                }, f"L {p['length']:g} mm", f"深 {p['depth']:g} mm"),
+            ]
+            location = (f"起点 X {p['x']:g}，Y {p['y']:g} mm，相对目标 STEP 包围盒最小角；"
+                        f"R{p['corner_radius']:g} mm。")
+        elif kind == "counterbore":
+            top_diameter = p["counterbore_diameter"] or p["hole_diameter"]
+            views = [
+                view("俯视", "circles", top_diameter, top_diameter, {
+                    "circles": [(top_diameter,
+                                 f"{'沉孔' if p['counterbore_diameter'] else '孔'} Ø{top_diameter:g} mm")]
+                    + ([(p["hole_diameter"], f"孔 Ø{p['hole_diameter']:g} mm")]
+                       if p["counterbore_diameter"] else []),
+                }),
+                view("孔剖面示意", "counterbore-section", top_diameter,
+                     p["depth"], {"hole_diameter": p["hole_diameter"],
+                                  "counterbore_diameter": p["counterbore_diameter"],
+                                  "counterbore_depth": p["counterbore_depth"], "depth": p["depth"]},
+                     f"Ø{p['hole_diameter']:g} mm", f"深 {p['depth']:g} mm"),
+            ]
+            location = (f"起点 X {p['x']:g}，Y {p['y']:g} mm，相对目标 STEP 包围盒最小角；"
+                        f"沉孔深 {p['counterbore_depth']:g} mm。")
+        elif kind == "sheet_cutout":
+            if p["shape"] == "hole":
+                views = [view("平板视图", "circles", p["length"], p["length"], {
+                    "circles": [(p["length"], f"孔 Ø{p['length']:g} mm")],
+                })]
+            else:
+                views = [view("平板视图", "rounded-rect", p["length"], p["width"], {
+                    "radius": p["corner_radius"],
+                }, f"L {p['length']:g} mm", f"W {p['width']:g} mm")]
+            location = (f"展开毛坯坐标：X {p['x']:g}，Y {p['y']:g} mm；"
+                        f"最小边距 {p['min_edge_distance']:g} mm。")
+        if views:
+            pages.append({"part_name": part_by_feature.get(feature.get("feature_id"), "未映射零件"),
+                          "feature_id": feature.get("feature_id", ""), "feature_name": name,
+                          "feature_type": kind, "views": views, "location": location})
+    return pages
+
+
+def _dimension_line(ax, start, end, label, font, offset=(0, 0)):
+    ax.annotate("", xy=end, xytext=start,
+                arrowprops={"arrowstyle": "<->", "linewidth": 0.65, "color": "#42657b",
+                            "shrinkA": 0, "shrinkB": 0})
+    ax.text((start[0] + end[0]) / 2 + offset[0], (start[1] + end[1]) / 2 + offset[1],
+            label, ha="center", va="center", fontsize=7.5, fontproperties=font,
+            color="#334b5b", bbox={"facecolor": "white", "edgecolor": "none", "pad": 1})
+
+
+def _detail_limits(spec, scale):
+    w, h = spec["width"] * scale, spec["height"] * scale
+    span = max(w, h, 1)
+    if spec["kind"] == "circles":
+        outer = max(item[0] for item in spec["data"]["circles"]) * scale / 2
+        margin = outer * 1.8
+        return ((-outer - margin * 0.12, outer + margin * 1.4),
+                (-outer - margin * 0.5, outer + margin * 0.85))
+    margin = span * 0.42
+    x_min, x_max = (-w / 2, w / 2) if spec["kind"] in ("boss-section", "counterbore-section") else (0, w)
+    y_min, y_max = (-h, 0) if spec["kind"] in ("pocket-section", "counterbore-section") else (0, h)
+    return ((x_min - margin * 0.3, x_max + margin), (y_min - margin, y_max + margin * 0.55))
+
+
+def _draw_feature_detail(ax, spec, scale, font):
+    width, height = spec["width"], spec["height"]
+    data = spec["data"]
+    w, h = width * scale, height * scale
+    span = max(w, h, 1)
+    if spec["kind"] in ("rect", "rounded-rect"):
+        if spec["kind"] == "rect":
+            ax.add_patch(Rectangle((0, 0), w, h, fill=False, linewidth=0.9, edgecolor="#263f4f"))
+        else:
+            radius = data.get("radius", 0) * scale
+            ax.add_patch(FancyBboxPatch((0, 0), w, h,
+                                        boxstyle=f"round,pad=0,rounding_size={radius}",
+                                        fill=False, linewidth=0.9, edgecolor="#263f4f"))
+        _dimension_line(ax, (0, -span * 0.12), (w, -span * 0.12), spec["horizontal"], font)
+        _dimension_line(ax, (w + span * 0.12, 0), (w + span * 0.12, h), spec["vertical"], font,
+                        (span * 0.08, 0))
+    elif spec["kind"] == "circles":
+        for index, (diameter, label) in enumerate(data["circles"]):
+            radius = diameter * scale / 2
+            ax.add_patch(Circle((0, 0), radius, fill=False, linewidth=0.9 if index == 0 else 0.65,
+                                linestyle="-" if index == 0 else "--",
+                                edgecolor="#263f4f" if index == 0 else "#9a654a"))
+            ax.annotate(label, xy=(radius * 0.7, radius * 0.7),
+                        xytext=(radius * (1.15 + index * 0.38), radius * (1.15 - index * 0.35)),
+                        fontsize=7.5, fontproperties=font, color="#334b5b",
+                        arrowprops={"arrowstyle": "->", "linewidth": 0.6, "color": "#42657b"},
+                        bbox={"facecolor": "white", "edgecolor": "none", "pad": 1})
+    elif spec["kind"] == "boss-section":
+        bottom, top = data["bottom_diameter"] * scale / 2, data["top_diameter"] * scale / 2
+        half_height = h / 2
+        ax.add_patch(Polygon([(-bottom, -half_height), (bottom, -half_height),
+                              (top, half_height), (-top, half_height)], closed=True,
+                             fill=False, linewidth=0.9, edgecolor="#263f4f"))
+        hole_bottom, hole_top = data["bottom_hole"] * scale / 2, data["top_hole"] * scale / 2
+        ax.plot([-hole_bottom, -hole_top], [-half_height, half_height], linestyle="--", color="#9a654a")
+        ax.plot([hole_bottom, hole_top], [-half_height, half_height], linestyle="--", color="#9a654a")
+        _dimension_line(ax, (-bottom, -half_height - span * 0.13),
+                        (bottom, -half_height - span * 0.13), spec["horizontal"], font)
+        _dimension_line(ax, (bottom + span * 0.12, -half_height),
+                        (bottom + span * 0.12, half_height), spec["vertical"], font,
+                        (span * 0.12, 0))
+    elif spec["kind"] == "shell-section":
+        length, height = data["length"], data["height"]
+        draft = math.tan(math.radians(data["draft"]))
+        inner_left = data["wall"] + data["floor"] * draft
+        inner_bottom_right = inner_left + data["inner_length"]
+        inner_top_left = inner_left + data["inner_height"] * draft
+        inner_top_right = inner_top_left + data["inner_length"] - 2 * data["inner_height"] * draft
+        pts = [(0, 0), (length, 0), (length - height * draft, height),
+               (inner_top_right, height), (inner_bottom_right, data["floor"]),
+               (inner_left, data["floor"]), (inner_top_left, height), (height * draft, height)]
+        ax.add_patch(Polygon([(x * scale, y * scale) for x, y in pts], closed=True,
+                             fill=False, linewidth=0.9, edgecolor="#263f4f"))
+        _dimension_line(ax, (0, -height * scale * 0.14), (length * scale, -height * scale * 0.14),
+                        spec["horizontal"], font)
+        _dimension_line(ax, (length * scale + height * scale * 0.14, 0),
+                        (length * scale + height * scale * 0.14, height * scale),
+                        spec["vertical"], font, (height * scale * 0.14, 0))
+        _dimension_line(ax, (inner_left * scale, data["floor"] * scale * 0.45),
+                        ((inner_left + data["wall"]) * scale, data["floor"] * scale * 0.45),
+                        f"壁 {data['wall']:g} mm", font, (0, height * scale * 0.05))
+        _dimension_line(ax, (data["wall"] * scale * 0.45, 0),
+                        (data["wall"] * scale * 0.45, data["floor"] * scale),
+                        f"底 {data['floor']:g} mm", font, (-span * 0.1, 0))
+    elif spec["kind"] == "rib-section":
+        taper = height * math.tan(math.radians(data["draft"]))
+        ax.add_patch(Polygon([(0, 0), (w, 0), (w - taper * scale, h),
+                              (taper * scale, h)], closed=True, fill=False,
+                             linewidth=0.9, edgecolor="#263f4f"))
+        _dimension_line(ax, (0, -h * 0.13), (w, -h * 0.13), spec["horizontal"], font)
+        _dimension_line(ax, (w + h * 0.13, 0), (w + h * 0.13, h), spec["vertical"], font,
+                        (h * 0.12, 0))
+    elif spec["kind"] in ("pocket-section", "counterbore-section"):
+        if spec["kind"] == "pocket-section":
+            ax.plot([0, w], [0, 0], color="#9a654a", linewidth=0.8, linestyle="--")
+            ax.add_patch(Polygon([(0, 0), (w, 0), (w, -h), (0, -h)], closed=True,
+                                 fill=False, linewidth=0.9, edgecolor="#263f4f"))
+        else:
+            hole = data["hole_diameter"] * scale / 2
+            cbore = data["counterbore_diameter"] * scale / 2
+            cb_depth = data["counterbore_depth"] * scale
+            depth = data["depth"] * scale
+            section = ([(-hole, 0), (hole, 0), (hole, -depth), (-hole, -depth)]
+                       if cbore <= 0 else
+                       [(-cbore, 0), (cbore, 0), (cbore, -cb_depth),
+                        (hole, -cb_depth), (hole, -depth), (-hole, -depth),
+                        (-hole, -cb_depth), (-cbore, -cb_depth)])
+            ax.add_patch(Polygon(section, closed=True,
+                                 fill=False, linewidth=0.9, edgecolor="#263f4f"))
+            if cbore > 0:
+                _dimension_line(ax, (cbore + span * 0.12, 0), (cbore + span * 0.12, -cb_depth),
+                                f"沉深 {data['counterbore_depth']:g} mm", font, (span * 0.12, 0))
+            _dimension_line(ax, (hole + span * 0.18, -cb_depth), (hole + span * 0.18, -depth),
+                            f"总深 {data['depth']:g} mm", font, (span * 0.12, 0))
+        if spec["kind"] == "counterbore-section":
+            hole = data["hole_diameter"] * scale / 2
+            _dimension_line(ax, (-hole, -h * 1.14), (hole, -h * 1.14), spec["horizontal"], font)
+        else:
+            _dimension_line(ax, (0, -h * 1.14), (w, -h * 1.14), spec["horizontal"], font)
+        if spec["kind"] == "pocket-section":
+            _dimension_line(ax, (w + span * 0.12, 0), (w + span * 0.12, -h), spec["vertical"], font,
+                            (span * 0.1, 0))
+    else:
+        raise ValueError(f"Unsupported parameter detail view: {spec['kind']}")
+
+    x_limits, y_limits = _detail_limits(spec, scale)
+    ax.set_xlim(*x_limits)
+    ax.set_ylim(*y_limits)
+    ax.set_aspect("equal", adjustable="box")
+    ax.axis("off")
+
+
+def _draw_feature_detail_page(detail, font, project, step_sha256, tolerance_mm, scale_choices):
+    fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
+    fig.text(0.055, 0.945, f"{detail['part_name']} · {detail['feature_name']} · 参数详图",
+             fontsize=18, fontproperties=font, weight="bold", color="#233c4c")
+    fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
+             fontsize=13, fontproperties=font, color="#233c4c")
+    fig.text(0.055, 0.91,
+             f"特征 ID {detail['feature_id']} · {detail['feature_type']} · 同版 STEP SHA-256 {step_sha256}",
+             fontsize=8, fontproperties=font, color="#668093")
+    panels = ([0.055, 0.28, 0.42, 0.52], [0.525, 0.28, 0.42, 0.52])
+    for index, spec in enumerate(detail["views"]):
+        panel = panels[index] if len(detail["views"]) > 1 else [0.19, 0.22, 0.62, 0.60]
+        panel_width_mm = panel[2] * fig.get_figwidth() * 25.4 * 0.94
+        panel_height_mm = panel[3] * fig.get_figheight() * 25.4 * 0.94
+        scale = next((value for value in scale_choices
+                      if ((_detail_limits(spec, value)[0][1] - _detail_limits(spec, value)[0][0]) <= panel_width_mm
+                          and (_detail_limits(spec, value)[1][1] - _detail_limits(spec, value)[1][0]) <= panel_height_mm)),
+                     scale_choices[-1])
+        x_limits, y_limits = _detail_limits(spec, scale)
+        axis_width = (x_limits[1] - x_limits[0]) / (fig.get_figwidth() * 25.4)
+        axis_height = (y_limits[1] - y_limits[0]) / (fig.get_figheight() * 25.4)
+        position = [panel[0] + (panel[2] - axis_width) / 2,
+                    panel[1] + (panel[3] - axis_height) / 2, axis_width, axis_height]
+        ax = fig.add_axes(position)
+        _draw_feature_detail(ax, spec, scale, font)
+        scale_label = _scale_label(scale)
+        ax.set_title(spec["title"], loc="left", fontsize=10, fontproperties=font,
+                     color="#42657b", pad=8)
+        ax.text(0.98, 0.96, f"比例 {scale_label}", transform=ax.transAxes,
+                ha="right", va="top", fontsize=8, fontproperties=font, color="#668093")
+        for spine in ax.spines.values():
+            spine.set_visible(True)
+            spine.set_color("#d5e0e7")
+    fig.text(0.055, 0.18, detail["location"], fontsize=9, fontproperties=font, color="#334b5b")
+    tolerance_note = (f"未另注线性尺寸一般公差 ±{tolerance_mm:g} mm（本次导出输入）；角度公差与 GD&T 未指定。"
+                      if tolerance_mm is not None else "一般公差未指定；角度公差与 GD&T 未指定。")
+    fig.text(0.055, 0.145, tolerance_note, fontsize=8, fontproperties=font, color="#668093")
+    fig.text(0.055, 0.105,
+             "按当前特征参数绘制；位置使用特征所属的参数坐标系，未定义的基准与公差不作推断。",
+             fontsize=8, fontproperties=font, color="#875b43")
+    return fig
+
+
 def _same_version_analysis(store, project_id, version, analysis_type):
     summaries = store.list_analysis_runs(project_id, limit=20, analysis_type=analysis_type)
     item = next((run for run in summaries if run["design_version"] == version
@@ -203,6 +499,31 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
         ("侧视 / YZ", (1, 0, 0), label("W", dimensions[1]), label("H", dimensions[2])),
     ]
     dimension_rows, datum_rows = _drawing_schedules(project)
+    detail_pages = _feature_detail_pages(project)
+    parts = geometry.get("parts", [])
+    definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
+    instance_definitions = {item["instance_id"]: item["definition_id"]
+                            for item in project.get("instances", [])}
+    rows = []
+    process_labels = {"injection_molding": "注塑", "cnc": "CNC", "sheet_metal": "钣金", "fdm": "FDM"}
+    kind_labels = {"manufactured": "制造", "purchased": "采购", "envelope": "包络"}
+    for part in parts:
+        definition_id = instance_definitions.get(part["part_id"], part["part_id"])
+        definition = definitions.get(definition_id, {})
+        manufacturing = definition.get("manufacturing") or {}
+        material = manufacturing.get("material") or {}
+        grade = material.get("grade") or material.get("material_id") or "未指定"
+        if len(grade) > 24:
+            grade = " ".join(grade.split()[-2:])
+            if material.get("family"):
+                grade = f"{material['family']} / {grade}"
+        rows.append([part["name"][:16], process_labels.get(manufacturing.get("process"), "未指定"),
+                     grade, kind_labels.get(part["kind"], part["kind"])])
+    dimension_pages = max(1, math.ceil(len(dimension_rows) / 36))
+    datum_pages = max(1, math.ceil(len(datum_rows) / 36))
+    material_pages = math.ceil(max(0, len(rows) - 12) / 32)
+    page_count = 1 + len(detail_pages) + dimension_pages + datum_pages + material_pages
+    page_number = 1
 
     stream = BytesIO()
     with PdfPages(stream, metadata={"Title": f"{project['name']} 工程图",
@@ -219,6 +540,9 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
         fig.add_artist(plt.Line2D([0.055, 0.945], [0.895, 0.895], color="#aec0cc", linewidth=0.8,
                                   transform=fig.transFigure))
 
+        main_view_axes = []
+        main_dimensions = ((dimensions[0], dimensions[1]), (dimensions[0], dimensions[2]),
+                           (dimensions[1], dimensions[2]))
         for index, (title, direction, horizontal, vertical) in enumerate(views):
             left = 0.055 + index * 0.302
             ax = fig.add_axes([left, 0.505, 0.285, 0.36])
@@ -231,11 +555,24 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
             _dimension(ax, paths, horizontal, vertical, font)
             ax.set_aspect("equal", adjustable="box")
             ax.axis("off")
-            ax.set_title(title, loc="left", fontproperties=font, fontsize=10,
-                         color="#42657b", pad=7)
+            main_view_axes.append((ax, title, paths, main_dimensions[index]))
             for spine in ax.spines.values():
                 spine.set_visible(True)
                 spine.set_color("#d5e0e7")
+
+        fig.canvas.draw()
+        for ax, title, paths, model_size in main_view_axes:
+            xs = [x for path in paths for x, _ in path]
+            ys = [y for path in paths for _, y in path]
+            unit_per_mm_x = (max(xs) - min(xs)) / max(model_size[0], 1e-9)
+            unit_per_mm_y = (max(ys) - min(ys)) / max(model_size[1], 1e-9)
+            view_box = ax.get_window_extent()
+            axis_width_mm = view_box.width / fig.dpi * 25.4
+            axis_height_mm = view_box.height / fig.dpi * 25.4
+            scale_x = axis_width_mm * unit_per_mm_x / (ax.get_xlim()[1] - ax.get_xlim()[0])
+            scale_y = axis_height_mm * unit_per_mm_y / (ax.get_ylim()[1] - ax.get_ylim()[0])
+            ax.set_title(f"{title}  ·  比例 {_scale_label((scale_x + scale_y) / 2)}",
+                         loc="left", fontproperties=font, fontsize=10, color="#42657b", pad=7)
 
         left = fig.add_axes([0.055, 0.075, 0.44, 0.37])
         right = fig.add_axes([0.525, 0.075, 0.42, 0.37])
@@ -247,25 +584,6 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                 spine.set_color("#d5e0e7")
         left.text(0.025, 0.95, "零件、材料与总体尺寸", transform=left.transAxes,
                   va="top", fontsize=10, fontproperties=font, color="#42657b", weight="bold")
-        parts = geometry.get("parts", [])
-        definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
-        instance_definitions = {item["instance_id"]: item["definition_id"]
-                                for item in project.get("instances", [])}
-        rows = []
-        process_labels = {"injection_molding": "注塑", "cnc": "CNC", "sheet_metal": "钣金", "fdm": "FDM"}
-        kind_labels = {"manufactured": "制造", "purchased": "采购", "envelope": "包络"}
-        for part in parts:
-            definition_id = instance_definitions.get(part["part_id"], part["part_id"])
-            definition = definitions.get(definition_id, {})
-            manufacturing = definition.get("manufacturing") or {}
-            material = manufacturing.get("material") or {}
-            grade = material.get("grade") or material.get("material_id") or "未指定"
-            if len(grade) > 24:
-                grade = " ".join(grade.split()[-2:])
-                if material.get("family"):
-                    grade = f"{material['family']} / {grade}"
-            rows.append([part["name"][:16], process_labels.get(manufacturing.get("process"), "未指定"),
-                         grade, kind_labels.get(part["kind"], part["kind"])])
         if rows:
             table = left.table(cellText=rows[:12], colLabels=["零件", "工艺", "材料标识", "类别"],
                                colWidths=[0.36, 0.16, 0.28, 0.20], bbox=[0.025, 0.29, 0.95, 0.55],
@@ -278,7 +596,8 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                 cell.set_linewidth(0.35)
         left.text(0.025, 0.245, f"总体包围盒：L {dimensions[0]:g} × W {dimensions[1]:g} × H {dimensions[2]:g} mm",
                   transform=left.transAxes, fontsize=8, fontproperties=font, color="#334b5b")
-        left.text(0.025, 0.195, f"一般公差：{f'±{tolerance_mm:g} mm' if tolerance_mm is not None else '未指定'}",
+        left.text(0.025, 0.195,
+                  f"一般线性尺寸公差（本次导出输入）：{f'±{tolerance_mm:g} mm' if tolerance_mm is not None else '未指定'}",
                   transform=left.transAxes, fontsize=8, fontproperties=font, color="#334b5b")
         if len(parts) > 12:
             left.text(0.025, 0.145, f"其余 {len(parts) - 12} 项零件与材料列在后续页。",
@@ -327,10 +646,20 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
         right.text(0.025, 0.86, "\n".join(lines), transform=right.transAxes, va="top",
                    fontsize=7.3, fontproperties=font, color="#334b5b", linespacing=1.55)
 
-        fig.text(0.945, 0.035, "当前 Project 修订快照  ·  请工程人员复核", ha="right",
+        fig.text(0.945, 0.035, f"当前 Project 修订快照 · 请工程人员复核 · 第 {page_number}/{page_count} 页", ha="right",
                  fontsize=7, fontproperties=font, color="#71899a")
         pdf.savefig(fig)
         plt.close(fig)
+        page_number += 1
+
+        for detail in detail_pages:
+            fig = _draw_feature_detail_page(detail, font, project, step_sha256,
+                                            tolerance_mm, DETAIL_SCALES)
+            fig.text(0.945, 0.045, f"第 {page_number}/{page_count} 页", ha="right",
+                     fontsize=6.5, fontproperties=font, color="#71899a")
+            pdf.savefig(fig)
+            plt.close(fig)
+            page_number += 1
 
         schedule_specs = (
             (dimension_rows, "参数尺寸索引", ["零件", "特征", "特征 ID", "尺寸参数", "值"],
@@ -366,11 +695,14 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                 else:
                     fig.text(0.055, 0.82, f"当前修订没有已定义的{title}条目。",
                              fontsize=12, fontproperties=font, color="#334b5b")
+                item_range = (f"{start + 1}–{min(start + 36, len(schedule_rows))} / {len(schedule_rows)}"
+                              if schedule_rows else "0 项")
                 fig.text(0.945, 0.045,
-                         f"Project {project['id']}  ·  STEP SHA-256 {step_sha256}  ·  {start + 1}–{min(start + 36, len(schedule_rows)) if schedule_rows else 0} / {len(schedule_rows)}",
+                         f"Project {project['id']}  ·  STEP SHA-256 {step_sha256}  ·  {item_range}  ·  第 {page_number}/{page_count} 页",
                          ha="right", fontsize=6.5, fontproperties=font, color="#71899a")
                 pdf.savefig(fig)
                 plt.close(fig)
+                page_number += 1
 
         for start in range(12, len(rows), 32):
             continuation = plt.figure(figsize=(16.54, 11.69), facecolor="white")
@@ -393,8 +725,11 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                 cell.set_edgecolor("#d5e0e7")
                 cell.set_linewidth(0.35)
             continuation.text(0.945, 0.035,
-                              f"Project {project['id']}  ·  STEP SHA-256 {step_sha256}",
+                              f"Project {project['id']}  ·  STEP SHA-256 {step_sha256}  ·  第 {page_number}/{page_count} 页",
                               ha="right", fontsize=6.5, fontproperties=font, color="#71899a")
             pdf.savefig(continuation)
             plt.close(continuation)
+            page_number += 1
+    if page_number != page_count + 1:
+        raise ValueError("工程图页码与实际页数不一致")
     return stream.getvalue()

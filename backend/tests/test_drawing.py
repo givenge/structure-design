@@ -1,10 +1,14 @@
+import math
 import re
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.artifact_files import file_record
-from app.drawing import _drawing_schedules, create_drawing_pdf
+from app.drawing import (_draw_feature_detail, _drawing_schedules, _feature_detail_pages,
+                         create_drawing_pdf)
+import matplotlib.pyplot as plt
+from matplotlib.font_manager import FontProperties
 from app.main import create_app
 from auth_helpers import login
 
@@ -42,6 +46,38 @@ def test_drawing_schedule_rejects_unbounded_datum_lists():
         _drawing_schedules({"part_definitions": definitions})
 
 
+def test_feature_detail_pages_use_source_dimensions_and_support_plain_counterbores():
+    project = {
+        "geometry": {"parts": [{"name": "基座", "feature_ids": ["shell", "boss"]}]},
+        "features": [
+            {"feature_id": "shell", "name": "壳体", "type": "shell", "parameters": {
+                "length": 100, "width": 80, "height": 30, "wall_thickness": 2,
+                "floor_thickness": 2, "corner_radius": 4, "draft_angle": 1,
+            }},
+            {"feature_id": "boss", "name": "柱", "type": "boss", "parameters": {
+                "x": 10, "y": 12, "height": 8, "outer_diameter": 7, "hole_diameter": 3,
+            }},
+        ],
+    }
+    details = _feature_detail_pages(project)
+    boss = next(item for item in details if item["feature_id"] == "boss")
+    assert boss["part_name"] == "基座"
+    assert boss["views"][0]["data"]["circles"] == [(7, "外径 Ø7 mm"), (3, "孔径 Ø3 mm")]
+    expected_top_diameter = 7 - 2 * 8 * math.tan(math.radians(1))
+    assert boss["views"][1]["data"]["top_diameter"] == pytest.approx(expected_top_diameter)
+
+    figure, axis = plt.subplots()
+    try:
+        _draw_feature_detail(axis, {
+            "kind": "counterbore-section", "width": 8, "height": 12,
+            "horizontal": "Ø4 mm", "vertical": "深 12 mm",
+            "data": {"hole_diameter": 4, "counterbore_diameter": 0,
+                     "counterbore_depth": 0, "depth": 12},
+        }, 1, FontProperties())
+    finally:
+        plt.close(figure)
+
+
 def test_drawing_pdf_uses_the_requested_design_revision_and_tolerance(tmp_path):
     with TestClient(create_app(tmp_path)) as client:
         login(client)
@@ -54,7 +90,12 @@ def test_drawing_pdf_uses_the_requested_design_revision_and_tolerance(tmp_path):
         assert response.headers["content-disposition"] == 'attachment; filename="design-v1.pdf"'
         assert response.content.startswith(b"%PDF-")
         assert len(response.content) > 10_000
-        assert len(re.findall(rb"/Type\s*/Page\b", response.content)) >= 4
+        details = _feature_detail_pages(project)
+        assert any(item["feature_type"] == "boss" and len(item["views"]) == 2 for item in details)
+        dimension_rows, datum_rows = _drawing_schedules(project)
+        expected_pages = (1 + len(details) + max(1, (len(dimension_rows) + 35) // 36)
+                          + max(1, (len(datum_rows) + 35) // 36))
+        assert len(re.findall(rb"/Type\s*/Page\b", response.content)) == expected_pages
         assert client.get(f"/api/v1/projects/{project['id']}/export/pdf?version=1&tolerance_mm=0").status_code == 422
 
 
@@ -103,5 +144,8 @@ def test_drawing_pdf_continues_long_material_lists_and_includes_analysis_conditi
             "result": {"maximum_von_mises_mpa": 2.5, "safety_factor": None},
         }
         pdf = create_drawing_pdf(snapshot, step_path, file_record(step_path)["sha256"], 0.2, dynamics, static)
-        assert len(re.findall(rb"/Type\s*/Page\b", pdf)) >= 5
+        dimension_rows, datum_rows = _drawing_schedules(snapshot)
+        expected_pages = (1 + len(_feature_detail_pages(snapshot)) + max(1, (len(dimension_rows) + 35) // 36)
+                          + max(1, (len(datum_rows) + 35) // 36) + 1)
+        assert len(re.findall(rb"/Type\s*/Page\b", pdf)) == expected_pages
         assert pdf.startswith(b"%PDF-")

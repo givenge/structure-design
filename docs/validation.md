@@ -538,3 +538,19 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 定向测试 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py` → **5 passed / 1 Starlette/httpx 弃用提醒 / 24.36s**；覆盖显式特征参数、草图尺寸约束与局部 datum 来源、5000条目上限、HTTP 公差边界、长材料表分页/同版分析摘要。人工 A3 PDF 检查：默认示例4页（汇总、两页尺寸索引、无基准状态），注入单条基准样例仍4页，单行基准表按内容收紧而非撑满页面；输出和图像仅在忽略目录 `.artifacts/pdf-qa/`。
 - 本轮完整 `make test` → **256 backend passed / 1 Starlette/httpx 弃用提醒 / 159.94s；18 solver checks / 0.064s；137 frontend passed / 5 files / 0.486s**。`make build` → TypeScript/Vite通过 / 1.41s，主 JS 993.55kB / gzip 265.99kB；保留 >500kB 提醒。
 - 视图中仍只有总体长宽高尺寸引线；参数索引不是图面局部尺寸引线。缺少多视图比例、来源明确的 GD&T/制造公差和签审，复杂多实例+有效分析组合也未完整验收，因此 P7.4 仍为 `[ ]`，PDF 只用于方案审阅。
+
+## 2026-10-21：P7.4 参数详图、页面比例与一般公差标注（进行中）
+
+- 总页的三个 STEP 正投影现显示按当前 A3 页面几何算出的比例；同版参数详图覆盖 shell、component、boss、rib、opening、stock、sheet_blank、pocket、counterbore、sheet_cutout。详图按实际参数画比例轮廓并标出局部尺寸、孔径/深度及参数坐标；各投影视图独立选取可放入页面的常见比例值，比例按 PDF 纸面长度与参数长度对应，而不是只把标签改成目标值。示意明确不是局部 STEP B-rep 投影。草图 sweep/loft 等复杂类型暂只列源参数/显式约束，不画猜测轮廓。
+- `tolerance_mm` 的用户输入明确作为一般线性尺寸公差标在总页和详图说明；不补角度公差、GD&T 或默认数值，也不生成签审/放行记录。
+- 定向 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py` → **6 passed / 1 Starlette 弃用提醒 / 11.99s**，覆盖尺寸/基准来源、特征详图和比例页计数、普通沉孔截面、条目上限、长材料续页与分析摘要。最终全套 `make test` → **257 backend passed / 1 Starlette/httpx 弃用提醒 / 145.33s；18 solver checks / 0.034s；137 frontend passed / 5 files / 0.471s**。`make build` → TypeScript/Vite通过 / 1.64s，主 JS 993.55kB / gzip 265.99kB，保留 >500kB 提醒。
+- 最终样例 `.artifacts/pdf-qa/drawing-with-datum.pdf` 经 `pdfinfo` 检为11页 A3（1190.88 × 841.68 pt，196,440 bytes）；全页渲染为 PNG 联系表并人工逐页检查，放大复核总页、壳体截面、螺柱详图和基准页。主视图显示实算比例1:1.76 / 1:1.76 / 1:1.18；局部详图样例含1:1、2:1、5:1。用户输入的0.2 mm线性公差在样例详图标出。所有 PDF 与 PNG 仍在 `.gitignore` 的 `.artifacts/`。
+- P7.4 保持 `[ ]`：当前参数详图只覆盖列明的参数特征类型，不给导入装配任意 B-rep 反推细节；局部角度公差、来源记录、GD&T结构、审签入口/记录以及多实例有效动力/静力组合仍未实现或验收。当前输出仍只供方案审阅。
+
+## 2026-10-21：P7.4 实际比例与参数详图回归（进行中）
+
+- 总图标题按当前图页中的投影实体范围、尺寸标注占位和 Matplotlib 最终绘图区反算每个正投影视图的纸面比例。局部参数详图将图形轴范围直接设为“模型参数 × 纸面比例”的范围，A3 物理页面上验证后标出比例；两个局部视图可以使用不同比例。页面不把一个比例套用到全部视图。
+- 局部详图覆盖壳体剖面与壁/底厚、器件盒三视图尺寸和项目坐标、螺钉柱外径/孔径/锥度/高度、筋条平面尺寸与横截面、开口墙面尺寸/位置、毛坯三视尺寸、CNC 腔槽和沉孔尺寸/深度、钣金孔/槽。输入一般公差在总页和各详图说明中限定为用户本次导出的线性尺寸值；角度和 GD&T 未指定时明确写明未指定。复杂草图/扫掠/放样仍只列显式约束/参数，不从网格或 B-rep 猜造轮廓。
+- 同版 11 页 A3 样例：总页 1、受支持特征详图 7、尺寸索引 2、命名基准页 1。`pdfinfo` → 1190.88 × 841.68 pt、11页、196,440 bytes。渲染所有页面到 `.artifacts/pdf-qa/final-page-*.png` 并组成联系表逐页检查；放大检查总图比例/总体尺寸、公差说明、壳体剖面壁厚/底厚、boss 外径/孔径与多种比例、命名基准表；页码连续到11/11。样例不进入版本控制。
+- 定向 `sh scripts/test-backend.sh -q backend/tests/test_drawing.py` → **6 passed / 1 Starlette 弃用提醒 / 11.99s**。最终完整 `make test` → **257 backend passed / 1 Starlette/httpx 弃用提醒 / 145.33s；18 solver checks / 0.034s；137 frontend passed / 5 files / 0.471s**。`make build` → TypeScript/Vite通过 / 1.64s，主 JS 993.55kB / gzip 265.99kB，保留 >500kB 提醒。
+- P7.4 仍未验收：局部详图是由参数绘制的示意，尚未对导入 STEP 多实例 CNC/钣金形状和有效动力/静力组合做完整核验；角度公差/GD&T来源、签审记录流程、复杂 sketch/sweep/loft 的实际局部 B-rep 标注仍缺失。
