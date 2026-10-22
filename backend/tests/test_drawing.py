@@ -434,6 +434,8 @@ def test_duplicate_polygon_sketch_features_refuse_to_claim_the_same_step_faces()
         {"constraint_id": "join-right", "kind": "coincident", "entity_ids": ["bottom", "right"]},
         {"constraint_id": "join-slope", "kind": "coincident", "entity_ids": ["right", "slope"]},
         {"constraint_id": "join-bottom", "kind": "coincident", "entity_ids": ["slope", "bottom"]},
+        {"constraint_id": "polygon-position", "kind": "distance", "entity_ids": ["bottom", "right"],
+         "positions": [0.5, 0.5], "value": 4.5},
     ]
     sketch = {"sketch_id": "sketch-a", "name": "带约束三角切口", "plane": "XY",
               "origin": [0, 0, -5], "entities": entities, "constraints": constraints}
@@ -464,6 +466,9 @@ def test_duplicate_polygon_sketch_features_refuse_to_claim_the_same_step_faces()
             {"annotation_id": "triangle-bottom-dimension", "sketch_id": "sketch-a",
              "constraint_id": "bottom-length", "kind": "linear", "value": 0.1,
              "source_kind": "user_instruction", "source_reference": "测试尺寸"},
+            {"annotation_id": "triangle-position", "sketch_id": "sketch-a",
+             "constraint_id": "polygon-position", "kind": "linear", "value": 0.1,
+             "source_kind": "user_instruction", "source_reference": "测试尺寸"},
         ],
     }
     duplicate_feature = project["features"].pop()
@@ -471,17 +476,21 @@ def test_duplicate_polygon_sketch_features_refuse_to_claim_the_same_step_faces()
 
     projections, statuses = _step_dimension_annotations(project, shape)
 
-    assert len(projections) == 2, statuses
+    assert len(projections) == 3, statuses
     polygon_length = next(item for item in projections
                           if item["annotation"]["annotation_id"] == "triangle-length")
     bottom_length = next(item for item in projections
                          if item["annotation"]["annotation_id"] == "triangle-bottom-dimension")
+    distance = next(item for item in projections
+                    if item["annotation"]["annotation_id"] == "triangle-position")
     assert polygon_length["subshape_kind"] == "sketch-polygon-cut"
-    assert polygon_length["model_size"] == pytest.approx((10, 6))
     assert bottom_length["subshape_kind"] == "sketch-polygon-line-length"
     assert bottom_length["model_size"] == pytest.approx((10, 7))
+    assert distance["subshape_kind"] == "sketch-polygon-distance"
+    assert math.dist(*distance["constraint_points"]) == pytest.approx(4.5, abs=1e-4)
     assert statuses["triangle-length"] == "已唯一映射 1 个同版 STEP 子形状"
     assert statuses["triangle-bottom-dimension"] == "已唯一映射 1 个同版 STEP 子形状"
+    assert statuses["triangle-position"] == "已唯一映射 1 个同版 STEP 子形状"
     fig = _draw_step_dimension_page(bottom_length, _font(), project, "a" * 64)
     try:
         fig.canvas.draw()
@@ -499,6 +508,7 @@ def test_duplicate_polygon_sketch_features_refuse_to_claim_the_same_step_faces()
     assert projections == []
     assert statuses["triangle-length"] == "仅参数索引：不同草图引用同一 STEP 多边形切削侧壁"
     assert statuses["triangle-bottom-dimension"] == "仅参数索引：不同草图引用同一 STEP 多边形侧壁"
+    assert statuses["triangle-position"] == "仅参数索引：不同草图引用同一 STEP 多边形定位轮廓"
 
 
 def test_polygon_edge_length_annotation_uses_entity_id_when_sides_share_a_length():
@@ -561,7 +571,9 @@ def test_polygon_angle_annotation_maps_unique_step_walls_and_vertex():
                   {"constraint_id": "right-slope-join", "kind": "coincident",
                    "entity_ids": ["right", "slope"]},
                   {"constraint_id": "slope-bottom-join", "kind": "coincident",
-                   "entity_ids": ["slope", "bottom"]}]}
+                   "entity_ids": ["slope", "bottom"]},
+                  {"constraint_id": "polygon-position", "kind": "distance",
+                   "entity_ids": ["bottom", "right"], "positions": [0.5, 0.5], "value": 4.5}]}
     from app.sketch_solver import solve_sketch
     report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
     assert report["closed_wire_count"] == 1
@@ -590,21 +602,29 @@ def test_polygon_angle_annotation_maps_unique_step_walls_and_vertex():
             {"annotation_id": "triangle-bottom-length", "sketch_id": "angle-sketch",
              "constraint_id": "bottom-length", "kind": "linear", "value": 0.1,
              "source_kind": "user_instruction", "source_reference": "测试尺寸"},
+            {"annotation_id": "triangle-position", "sketch_id": "angle-sketch",
+             "constraint_id": "polygon-position", "kind": "linear", "value": 0.1,
+             "source_kind": "user_instruction", "source_reference": "测试尺寸"},
         ],
     }
 
     projections, statuses = _step_dimension_annotations(project, shape)
 
-    assert len(projections) == 2, statuses
+    assert len(projections) == 3, statuses
     angle_projection = next(item for item in projections
                             if item["annotation"]["annotation_id"] == "triangle-angle")
     length_projection = next(item for item in projections
                               if item["annotation"]["annotation_id"] == "triangle-bottom-length")
+    distance_projection = next(item for item in projections
+                               if item["annotation"]["annotation_id"] == "triangle-position")
     assert angle_projection["subshape_kind"] == "sketch-polygon-angle"
     assert angle_projection["angle_geometry"][3] == pytest.approx(90)
     assert length_projection["subshape_kind"] == "sketch-polygon-line-length"
     assert length_projection["model_size"][0] == pytest.approx(10, abs=1e-4)
+    assert distance_projection["subshape_kind"] == "sketch-polygon-distance"
+    assert math.dist(*distance_projection["constraint_points"]) == pytest.approx(4.5, abs=1e-4)
     assert statuses["triangle-angle"] == "已唯一映射 1 个同版 STEP 子形状"
+    assert statuses["triangle-position"] == "已唯一映射 1 个同版 STEP 子形状"
     fig = _draw_step_dimension_page(angle_projection, _font(), project, "a" * 64)
     try:
         fig.canvas.draw()
@@ -612,6 +632,15 @@ def test_polygon_angle_annotation_maps_unique_step_walls_and_vertex():
         assert "90° ±1°" in labels
     finally:
         plt.close(fig)
+    distance_fig = _draw_step_dimension_page(distance_projection, _font(), project, "a" * 64)
+    try:
+        distance_fig.canvas.draw()
+        labels = [item.get_text() for item in distance_fig.axes[0].texts]
+        assert "4.5 ±0.1 mm" in labels
+        assert any(item.get_text() == "" and item.arrow_patch is not None
+                   for item in distance_fig.axes[0].texts)
+    finally:
+        plt.close(distance_fig)
 
 
 def test_capsule_sketch_cut_maps_unique_step_faces_and_rejects_duplicate_profiles():

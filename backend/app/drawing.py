@@ -815,16 +815,23 @@ def _sketch_distance_points(sketch, constraint):
     first, second = (lines.get(entity_id) for entity_id in constraint["entity_ids"])
     if first is None or second is None or constraint.get("value") is None:
         return None
-    positions = constraint.get("positions") or (1, 0)
-    points = tuple(tuple(line["start"][axis] + positions[index]
-                         * (line["end"][axis] - line["start"][axis]) for axis in range(2))
-                   for index, line in enumerate((first, second)))
-    measured = math.dist(*points)
-    if (not math.isclose(measured, constraint["value"], rel_tol=1e-7, abs_tol=1e-4)
+    points = _sketch_distance_geometry(first["start"], first["end"], second["start"], second["end"], constraint)
+    if (points is None
             or not any(math.isclose(points[0][axis], points[1][axis], rel_tol=0, abs_tol=1e-7)
                        for axis in range(2))):
         return None
     return points
+
+
+def _sketch_distance_geometry(first_start, first_end, second_start, second_end, constraint):
+    if constraint.get("value") is None:
+        return None
+    positions = constraint.get("positions") or (1, 0)
+    points = tuple(tuple(start[axis] + positions[index] * (end[axis] - start[axis])
+                         for axis in range(2))
+                   for index, (start, end) in enumerate(((first_start, first_end),
+                                                        (second_start, second_end))))
+    return points if math.isclose(math.dist(*points), constraint["value"], rel_tol=1e-7, abs_tol=1e-4) else None
 
 
 def _sketch_angle_geometry(sketch, constraint):
@@ -1027,6 +1034,46 @@ def _sketch_wire_edges(profile, entity_edges, wire):
             return None
         matched.append(matches[0])
     return matched
+
+
+def _sketch_polygon_distance_faces(solid, feature, sketch, instance, instances, constraint):
+    profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
+    lines = {item["entity_id"]: item for item in profile if item.get("type") == "line"}
+    entity_ids = constraint.get("entity_ids", [])
+    if (sketch.get("plane") != "XY" or len(profile) < 3 or len(lines) != len(profile)
+            or constraint.get("kind") != "distance" or len(entity_ids) != 2
+            or any(entity_id not in lines for entity_id in entity_ids)):
+        return None
+    from .sketch_solver import solve_sketch
+    report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
+    if report["closed_wire_count"] != 1 or len(wires) != 1:
+        return None
+    edges = [entity_edges.get(item["entity_id"]) for item in profile]
+    if (_sketch_wire_edges(profile, entity_edges, wires[0]) is None
+            or any(edge is None or edge.geomType() != "LINE" for edge in edges)):
+        return None
+    first, second = (entity_edges[entity_id] for entity_id in entity_ids)
+    points = _sketch_distance_geometry(
+        (first.startPoint().x, first.startPoint().y), (first.endPoint().x, first.endPoint().y),
+        (second.startPoint().x, second.startPoint().y), (second.endPoint().x, second.endPoint().y),
+        constraint)
+    if points is None:
+        return None
+    transform = _instance_transform(instance, instances)
+    if transform is None:
+        return None
+    profile_edges = [((edge.startPoint().x, edge.startPoint().y),
+                      (edge.endPoint().x, edge.endPoint().y)) for edge in edges]
+    faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
+    if faces is None:
+        return None
+    origin = sketch.get("origin", [0, 0, 0])
+    constraint_points = tuple(_instance_point((origin[0] + x, origin[1] + y, origin[2]), transform)[:2]
+                              for x, y in points)
+    world_points = [_instance_point((origin[0] + value, origin[1] + other, origin[2]), transform)
+                    for start, end in profile_edges for value, other in (start, end)]
+    xs, ys = [point[0] for point in world_points], [point[1] for point in world_points]
+    return cq.Compound.makeCompound(faces), constraint_points, (max(xs) - min(xs), max(ys) - min(ys))
 
 
 def _sketch_polygon_line_face(solid, feature, sketch, instance, instances, constraint):
@@ -1496,21 +1543,32 @@ def _step_dimension_annotations(project, step_shape):
                                                                 instances.get(part.get("part_id"), {}), instances)
                                 points = _sketch_distance_points(sketch, sketch_constraint)
                                 transform = _instance_transform(instances.get(part.get("part_id"), {}), instances)
-                                if faces is None or points is None or transform is None:
-                                    reason = "仅参数索引：定位间距端点不能唯一匹配 STEP 矩形轮廓"
-                                    break
-                                subshape = cq.Compound.makeCompound(faces)
-                                origin = sketch.get("origin", [0, 0, 0])
-                                constraint_points = tuple(_instance_point((origin[0] + point[0],
-                                                                           origin[1] + point[1], origin[2]),
-                                                                          transform)[:2]
-                                                          for point in points)
-                                world_points = _sketch_rectangle_world_points(sketch, transform)
-                                xs_profile, ys_profile = [point[0] for point in world_points], [point[1] for point in world_points]
-                                model_size = (max(xs_profile) - min(xs_profile),
-                                              max(ys_profile) - min(ys_profile))
-                                axis, direction = 0, (0, 0, 1)
-                                view_name, subshape_kind = "俯视 / XY 草图定位间距", "sketch-rect-distance"
+                                if faces is not None and points is not None and transform is not None:
+                                    subshape = cq.Compound.makeCompound(faces)
+                                    origin = sketch.get("origin", [0, 0, 0])
+                                    constraint_points = tuple(_instance_point((origin[0] + point[0],
+                                                                               origin[1] + point[1], origin[2]),
+                                                                              transform)[:2]
+                                                              for point in points)
+                                    world_points = _sketch_rectangle_world_points(sketch, transform)
+                                    xs_profile, ys_profile = [point[0] for point in world_points], [point[1] for point in world_points]
+                                    model_size = (max(xs_profile) - min(xs_profile),
+                                                  max(ys_profile) - min(ys_profile))
+                                    axis, direction = 0, (0, 0, 1)
+                                    view_name, subshape_kind = "俯视 / XY 草图定位间距", "sketch-rect-distance"
+                                else:
+                                    if _duplicate_profile_feature(features.values(), sketches, feature):
+                                        reason = "仅参数索引：不同草图引用同一 STEP 多边形定位轮廓"
+                                        break
+                                    mapped = _sketch_polygon_distance_faces(
+                                        solid, feature, sketch, instances.get(part.get("part_id"), {}),
+                                        instances, sketch_constraint)
+                                    if mapped is None:
+                                        reason = "仅参数索引：多边形定位点或 STEP 侧壁不能唯一映射"
+                                        break
+                                    subshape, constraint_points, model_size = mapped
+                                    axis, direction = 0, (0, 0, 1)
+                                    view_name, subshape_kind = "俯视 / XY 多边形定位间距", "sketch-polygon-distance"
                             elif sketch_constraint.get("kind") == "angle":
                                 faces = _sketch_rectangle_faces(solid, feature, sketch,
                                                                 instances.get(part.get("part_id"), {}), instances)
@@ -2021,7 +2079,7 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     radius_detail = detail.get("subshape_kind") in (
         "sketch-hole-radius", "sketch-arc-radius", "pocket-corner-radius")
     distance_detail = detail.get("subshape_kind") in (
-        "sketch-rect-distance", "sketch-rect-length", "pocket-bottom")
+        "sketch-rect-distance", "sketch-polygon-distance", "sketch-rect-length", "pocket-bottom")
     angle_detail = detail.get("subshape_kind") in ("sketch-rect-angle", "sketch-polygon-angle")
     orientation_detail = detail.get("subshape_kind") == "sketch-rect-orientation"
     arc_angle_detail = detail.get("subshape_kind") == "sketch-arc-angle"

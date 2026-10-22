@@ -771,3 +771,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 定向回归覆盖受约束后从6 mm移至7 mm的边和等长三角形边。`sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **22 passed / 1 Starlette/httpx 弃用提醒 / 30.35s**；混合装配与完整 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-polygon-solved-identity-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 45.88s**。
 - `.artifacts/pdf-qa/pytest-polygon-solved-identity-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 经 `pdfinfo` 确认为61页 A3（1190.88×841.68 pt，391,396 bytes）。`pdftotext` 检查根件和45°副本的 `90° ±1°`、`7 ±0.1 mm` 及 `STEP 切削深度 10 mm`；渲染并目视检查第43–46页，角弧落在共享顶点，双实例侧壁尺寸标注清楚。PDF/PNG/STEP 仅保存在忽略的 `.artifacts/pdf-qa/`。
 - P7.4 保持 `[ ]`；本轮未运行完整 `make test`。下一步评估多边形 `SketchConstraint.distance` 是否可按 solver 实体 ID 与 `positions` 稳定映射到最终 STEP 投影。
+
+## 2026-10-23：P7.4 多边形 `SketchConstraint.distance` 定位尺寸（进行中）
+
+- Project 校验允许唯一 CNC cut 使用的单闭合 XY 直线多边形 distance 标注。PDF 使用约束 entity ID 与 `positions` 在 solver 最终边上取两个点，验证点距等于约束值；所有 STEP 平面侧壁各自唯一时生成俯视尺寸线。相同多边形被不同草图重复引用时回退到参数索引。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **22 passed / 1 Starlette/httpx 弃用提醒 / 30.87s**；真实混合装配与完整 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-polygon-distance backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 47.29s**。
+- `.artifacts/pdf-qa/pytest-polygon-distance/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 为63页 A3（1190.88×841.68 pt，395,739 bytes）。`pdftotext` 可读到45°副本的 `4.5 mm` 距离行；渲染目视检查第43–48页，根件与45°副本的角弧、侧壁边长和两点距离标注清楚。PDF/PNG/STEP 仅在忽略的 `.artifacts/pdf-qa/`。
+- P7.4 保持 `[ ]`；本轮未运行完整 `make test`。下一步评估多边形 `SketchConstraint.orientation` 是否可按 solver 实体 ID 匹配有向 STEP 侧壁。
