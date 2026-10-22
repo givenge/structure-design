@@ -111,24 +111,21 @@ def _degrees_of_freedom(entities, geoms, constraints, solved):
     return max(0, len(physical_columns) - rank)
 
 
-def solve_sketch(sketch, return_wires=False):
+def solve_sketch(sketch, return_wires=False, return_entity_edges=False):
     if isinstance(sketch, dict):
         from .domain import Sketch
         sketch = Sketch.model_validate(sketch)
     rows = {entity.entity_id: i for i, entity in enumerate(sketch.entities)}
-    entities, geoms, edges = [], [], {}
+    entities, geoms = [], []
     try:
         for item in sketch.entities:
             if item.type == "line":
-                edge = cq.Edge.makeLine(cq.Vector(*item.start, 0), cq.Vector(*item.end, 0))
                 values, geom = (*item.start, *item.end), "LINE"
             elif item.type == "arc":
-                edge = cq.Edge.makeThreePointArc(cq.Vector(*item.start, 0), cq.Vector(*item.through, 0), cq.Vector(*item.end, 0))
-                values, geom = _arc_dof(edge), "CIRCLE"
+                values, geom = _arc_dof(cq.Edge.makeThreePointArc(
+                    cq.Vector(*item.start, 0), cq.Vector(*item.through, 0), cq.Vector(*item.end, 0))), "CIRCLE"
             else:
-                edge = cq.Edge.makeCircle(item.radius, cq.Vector(*item.center, 0), cq.Vector(0, 0, 1))
                 values, geom = (*item.center, item.radius, 0.0, 2 * math.pi), "CIRCLE"
-            edges[item.entity_id] = (edge, item.construction)
             entities.append(values)
             geoms.append(geom)
 
@@ -154,17 +151,21 @@ def solve_sketch(sketch, return_wires=False):
                       "status": "contradictory", "degrees_of_freedom": 0,
                       "entity_count": len(entities), "constraint_count": len(constraints), "wire_count": 0,
                       "closed_wire_count": 0, "diagnostics": [f"约束无法同时满足（残差 {cost:.6g}）；请检查尺寸或删除冲突约束。"]}
+            if return_entity_edges:
+                return report, [], {}
             return (report, []) if return_wires else report
 
-        solved_edges = []
-        for item, values, (edge, construction) in zip(sketch.entities, solved, edges.values()):
+        solved_edges, entity_edges = [], {}
+        for item, values in zip(sketch.entities, solved):
             if item.type == "line":
                 edge = cq.Edge.makeLine(cq.Vector(values[0], values[1], 0), cq.Vector(values[2], values[3], 0))
             elif item.type == "arc":
                 edge = cq.Edge.makeThreePointArc(cq.Vector(*arc_first(values), 0), cq.Vector(*arc_point(values, 0.5), 0), cq.Vector(*arc_last(values), 0))
             else:
                 edge = cq.Edge.makeCircle(values[2], cq.Vector(values[0], values[1], 0), cq.Vector(0, 0, 1))
-            if not construction:
+            if return_entity_edges:
+                entity_edges[item.entity_id] = edge
+            if not item.construction:
                 solved_edges.append(edge)
         wires = cq.Wire.combine(solved_edges, tol=1e-6) if solved_edges else []
         closed_count = sum(wire.IsClosed() for wire in wires)
@@ -179,10 +180,14 @@ def solve_sketch(sketch, return_wires=False):
                   "status": "underconstrained" if degrees else "fully_constrained",
                   "degrees_of_freedom": degrees, "entity_count": len(entities), "constraint_count": len(constraints),
                   "wire_count": len(wires), "closed_wire_count": closed_count, "diagnostics": diagnostics}
+        if return_entity_edges:
+            return report, wires, entity_edges
         return (report, wires) if return_wires else report
     except Exception as exc:
         report = {"sketch_id": sketch.sketch_id, "plane": sketch.plane, "origin": sketch.origin,
                   "status": "invalid_geometry", "degrees_of_freedom": 0,
                   "entity_count": len(entities), "constraint_count": len(sketch.constraints), "wire_count": 0,
                   "closed_wire_count": 0, "diagnostics": [f"草图求解失败：{type(exc).__name__}: {exc}"]}
+        if return_entity_edges:
+            return report, [], {}
         return (report, []) if return_wires else report

@@ -501,7 +501,7 @@ def test_duplicate_polygon_sketch_features_refuse_to_claim_the_same_step_faces()
     assert statuses["triangle-bottom-dimension"] == "仅参数索引：不同草图引用同一 STEP 多边形侧壁"
 
 
-def test_polygon_edge_length_annotation_falls_back_when_multiple_step_walls_match():
+def test_polygon_edge_length_annotation_uses_entity_id_when_sides_share_a_length():
     height = 7 * math.sqrt(3) / 2
     points = [(-3.5, 0), (3.5, 0), (0, height)]
     wire = cq.Wire.combine([
@@ -538,8 +538,9 @@ def test_polygon_edge_length_annotation_falls_back_when_multiple_step_walls_matc
 
     projections, statuses = _step_dimension_annotations(project, shape)
 
-    assert projections == []
-    assert statuses["ambiguous-side-length"] == "仅参数索引：多边形边长不能唯一映射到 STEP 直壁"
+    assert len(projections) == 1
+    assert projections[0]["subshape_kind"] == "sketch-polygon-line-length"
+    assert statuses["ambiguous-side-length"] == "已唯一映射 1 个同版 STEP 子形状"
 
 
 def test_polygon_angle_annotation_maps_unique_step_walls_and_vertex():
@@ -551,11 +552,21 @@ def test_polygon_angle_annotation_maps_unique_step_walls_and_vertex():
     ]
     sketch = {"sketch_id": "angle-sketch", "name": "直角三角轮廓", "plane": "XY",
               "origin": [0, 0, -5], "entities": entities, "constraints": [
+                  {"constraint_id": "bottom-length", "kind": "length",
+                   "entity_ids": ["bottom"], "value": 7},
                   {"constraint_id": "right-angle", "kind": "angle",
-                   "entity_ids": ["bottom", "right"], "value": -90}]}
+                   "entity_ids": ["bottom", "right"], "value": -90},
+                  {"constraint_id": "bottom-right-join", "kind": "coincident",
+                   "entity_ids": ["bottom", "right"]},
+                  {"constraint_id": "right-slope-join", "kind": "coincident",
+                   "entity_ids": ["right", "slope"]},
+                  {"constraint_id": "slope-bottom-join", "kind": "coincident",
+                   "entity_ids": ["slope", "bottom"]}]}
     from app.sketch_solver import solve_sketch
-    report, wires = solve_sketch(sketch, return_wires=True)
+    report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
     assert report["closed_wire_count"] == 1
+    assert not math.isclose(entity_edges["bottom"].Length(), 6, rel_tol=1e-7, abs_tol=1e-4)
+    assert entity_edges["bottom"].Length() == pytest.approx(7, abs=1e-4)
     cutter = cq.Solid.extrudeLinear(wires[0], [], cq.Vector(0, 0, 10)).translate((0, 0, -5))
     shape = stock.cut(cutter).clean()
     solid = shape.Solids()[0]
@@ -572,18 +583,29 @@ def test_polygon_angle_annotation_maps_unique_step_walls_and_vertex():
             "name": "CNC 件", "kind": "manufactured", "bbox": {
                 "min": [-15, -15, -5], "max": [15, 15, 5]},
             "volume_mm3": solid.Volume(), "solid_count": 1}]},
-        "drawing_annotations": [{"annotation_id": "triangle-angle", "sketch_id": "angle-sketch",
-            "constraint_id": "right-angle", "kind": "angular", "value": 1,
-            "source_kind": "user_instruction", "source_reference": "测试尺寸"}],
+        "drawing_annotations": [
+            {"annotation_id": "triangle-angle", "sketch_id": "angle-sketch",
+             "constraint_id": "right-angle", "kind": "angular", "value": 1,
+             "source_kind": "user_instruction", "source_reference": "测试尺寸"},
+            {"annotation_id": "triangle-bottom-length", "sketch_id": "angle-sketch",
+             "constraint_id": "bottom-length", "kind": "linear", "value": 0.1,
+             "source_kind": "user_instruction", "source_reference": "测试尺寸"},
+        ],
     }
 
     projections, statuses = _step_dimension_annotations(project, shape)
 
-    assert len(projections) == 1
-    assert projections[0]["subshape_kind"] == "sketch-polygon-angle"
-    assert projections[0]["angle_geometry"][3] == pytest.approx(90)
+    assert len(projections) == 2, statuses
+    angle_projection = next(item for item in projections
+                            if item["annotation"]["annotation_id"] == "triangle-angle")
+    length_projection = next(item for item in projections
+                              if item["annotation"]["annotation_id"] == "triangle-bottom-length")
+    assert angle_projection["subshape_kind"] == "sketch-polygon-angle"
+    assert angle_projection["angle_geometry"][3] == pytest.approx(90)
+    assert length_projection["subshape_kind"] == "sketch-polygon-line-length"
+    assert length_projection["model_size"][0] == pytest.approx(10, abs=1e-4)
     assert statuses["triangle-angle"] == "已唯一映射 1 个同版 STEP 子形状"
-    fig = _draw_step_dimension_page(projections[0], _font(), project, "a" * 64)
+    fig = _draw_step_dimension_page(angle_projection, _font(), project, "a" * 64)
     try:
         fig.canvas.draw()
         labels = [item.get_text() for item in fig.axes[0].texts]

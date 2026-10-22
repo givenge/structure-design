@@ -763,3 +763,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **22 passed / 1 Starlette/httpx 弃用提醒 / 30.48s**；真实混合装配/PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-polygon-angle-rerun backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 45.40s**；`git diff --check` 通过。
 - `.artifacts/pdf-qa/pytest-polygon-angle-rerun/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 为59页 A3（1190.88×841.68 pt，385,957 bytes）；文本核对两个多边形角度页为 `90° ±1°`，第54页来源索引保留有向约束 `-90°`。渲染目视检查第43/44页，完整轮廓、共用角点角弧/箭头、公差、修订和 STEP SHA 清楚。PDF/PNG/STEP 仅在忽略的 `.artifacts/pdf-qa/`。
 - P7.4 保持 `[ ]`。多边形 angle 当前要求源线端点保留到 solver 最终边；约束移动端点时回退索引。下一步评估 solver 能否稳定返回 solved edge/entity ID 映射，再覆盖已移动端点的 angle/length 来源目标。
+
+## 2026-10-23：P7.4 多边形求解实体映射与移动端点尺寸（进行中）
+
+- `solve_sketch(..., return_entity_edges=True)` 将求解后的每条边按 Sketch `entity_id` 返回。多边形单边 `length` 从约束实体 ID 取最终边，验证求解长度和唯一 STEP 侧壁；其他边等长时也由实体 ID 消歧。多边形 `angle` 从两条最终边计算有向角和共享点，STEP 两平面侧壁必须各自唯一，且共享点在切削深度两端均形成唯一顶点。尺寸点/角弧按已求解几何而不是源端点定位。
+- STEP 侧投影若因屏幕基向量选择把切深/边长轴交换，则旋转二维路径使标注方向与 `STEP 切削深度`/边长文字一致。只有直线多边形、单闭合轮廓和纯局部 Z 轴姿态进入此映射；不能唯一匹配时回退到参数索引。
+- 定向回归覆盖受约束后从6 mm移至7 mm的边和等长三角形边。`sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **22 passed / 1 Starlette/httpx 弃用提醒 / 30.35s**；混合装配与完整 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-polygon-solved-identity-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 45.88s**。
+- `.artifacts/pdf-qa/pytest-polygon-solved-identity-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 经 `pdfinfo` 确认为61页 A3（1190.88×841.68 pt，391,396 bytes）。`pdftotext` 检查根件和45°副本的 `90° ±1°`、`7 ±0.1 mm` 及 `STEP 切削深度 10 mm`；渲染并目视检查第43–46页，角弧落在共享顶点，双实例侧壁尺寸标注清楚。PDF/PNG/STEP 仅保存在忽略的 `.artifacts/pdf-qa/`。
+- P7.4 保持 `[ ]`；本轮未运行完整 `make test`。下一步评估多边形 `SketchConstraint.distance` 是否可按 solver 实体 ID 与 `positions` 稳定映射到最终 STEP 投影。

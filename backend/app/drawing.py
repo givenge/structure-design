@@ -835,18 +835,26 @@ def _sketch_angle_geometry(sketch, constraint):
     first, second = (lines.get(entity_id) for entity_id in constraint["entity_ids"])
     if first is None or second is None or constraint.get("value") is None:
         return None
-    shared = [(a, b) for a in (first["start"], first["end"]) for b in (second["start"], second["end"])
-              if math.dist(a, b) <= 1e-7]
+    return _sketch_angle_geometry_for_segments(
+        first["start"], first["end"], second["start"], second["end"], constraint["value"])
+
+
+def _sketch_angle_geometry_for_segments(first_start, first_end, second_start, second_end, value):
+    shared = [(a, b) for a in (first_start, first_end) for b in (second_start, second_end)
+              if math.dist(a, b) <= 1e-6]
     if len(shared) != 1:
         return None
     vertex = shared[0][0]
-    ray1 = next(point for point in (first["start"], first["end"]) if math.dist(point, vertex) > 1e-7)
-    ray2 = next(point for point in (second["start"], second["end"]) if math.dist(point, vertex) > 1e-7)
-    v1 = (first["end"][0] - first["start"][0], first["end"][1] - first["start"][1])
-    v2 = (second["end"][0] - second["start"][0], second["end"][1] - second["start"][1])
+    rays1 = [point for point in (first_start, first_end) if math.dist(point, vertex) > 1e-6]
+    rays2 = [point for point in (second_start, second_end) if math.dist(point, vertex) > 1e-6]
+    if len(rays1) != 1 or len(rays2) != 1:
+        return None
+    ray1, ray2 = rays1[0], rays2[0]
+    v1 = (first_end[0] - first_start[0], first_end[1] - first_start[1])
+    v2 = (second_end[0] - second_start[0], second_end[1] - second_start[1])
     # CadQuery defines its signed angle from the second line direction back to the first.
     directed = math.degrees(math.atan2(v2[0] * v1[1] - v2[1] * v1[0], v1[0] * v2[0] + v1[1] * v2[1]))
-    if abs(math.remainder(directed - constraint["value"], 360)) > 1e-5:
+    if abs(math.remainder(directed - value, 360)) > 1e-5:
         return None
     r1, r2 = (ray1[0] - vertex[0], ray1[1] - vertex[1]), (ray2[0] - vertex[0], ray2[1] - vertex[1])
     included = abs(math.degrees(math.atan2(r1[0] * r2[1] - r1[1] * r2[0], r1[0] * r2[0] + r1[1] * r2[1])))
@@ -998,6 +1006,29 @@ def _sketch_polygon_faces(solid, feature, sketch, instance, instances):
     return (faces, max(y_values) - min(y_values)) if faces is not None else None
 
 
+def _sketch_wire_edges(profile, entity_edges, wire):
+    wire_edges = wire.Edges()
+    if len(wire_edges) != len(profile):
+        return None
+    matched = []
+    for item in profile:
+        edge = entity_edges.get(item["entity_id"])
+        if edge is None:
+            return None
+        start = (edge.startPoint().x, edge.startPoint().y)
+        end = (edge.endPoint().x, edge.endPoint().y)
+        matches = [candidate for candidate in wire_edges
+                   if candidate.geomType() == edge.geomType()
+                   and (math.dist((candidate.startPoint().x, candidate.startPoint().y), start) <= 1e-6
+                        and math.dist((candidate.endPoint().x, candidate.endPoint().y), end) <= 1e-6
+                        or math.dist((candidate.startPoint().x, candidate.startPoint().y), end) <= 1e-6
+                        and math.dist((candidate.endPoint().x, candidate.endPoint().y), start) <= 1e-6)]
+        if len(matches) != 1:
+            return None
+        matched.append(matches[0])
+    return matched
+
+
 def _sketch_polygon_line_face(solid, feature, sketch, instance, instances, constraint):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     entity_id = constraint.get("entity_ids", [None])[0]
@@ -1008,11 +1039,12 @@ def _sketch_polygon_line_face(solid, feature, sketch, instance, instances, const
             or not any(item["entity_id"] == entity_id for item in profile)):
         return None
     from .sketch_solver import solve_sketch
-    report, wires = solve_sketch(sketch, return_wires=True)
+    report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
     if report["closed_wire_count"] != 1 or len(wires) != 1:
         return None
-    edges = wires[0].Edges()
-    if len(edges) != len(profile) or any(edge.geomType() != "LINE" for edge in edges):
+    edges = [entity_edges.get(item["entity_id"]) for item in profile]
+    wire_edges = _sketch_wire_edges(profile, entity_edges, wires[0])
+    if (wire_edges is None or any(edge is None or edge.geomType() != "LINE" for edge in edges)):
         return None
     transform = _instance_transform(instance, instances)
     if transform is None:
@@ -1022,47 +1054,60 @@ def _sketch_polygon_line_face(solid, feature, sketch, instance, instances, const
     faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
     if faces is None:
         return None
-    matches = [(edge, face) for edge, face in zip(edges, faces)
-               if math.isclose(edge.Length(), target_length, rel_tol=1e-7, abs_tol=1e-4)]
-    if len(matches) != 1:
+    edge_index = next(index for index, item in enumerate(profile) if item["entity_id"] == entity_id)
+    edge = edges[edge_index]
+    if not math.isclose(edge.Length(), target_length, rel_tol=1e-7, abs_tol=1e-4):
         return None
-    edge, face = matches[0]
-    dx = edge.endPoint().x - edge.startPoint().x
-    dy = edge.endPoint().y - edge.startPoint().y
+    face = faces[edge_index]
+    projection_edge = wire_edges[edge_index]
+    dx = projection_edge.endPoint().x - projection_edge.startPoint().x
+    dy = projection_edge.endPoint().y - projection_edge.startPoint().y
     length = math.hypot(dx, dy)
     direction = (dy / length, -dx / length, 0)
     return face, (feature["parameters"]["length"], edge.Length()), direction
 
 
-# shortcut: endpoint identity comes from source coordinates; upgrade when the solver returns solved edges with entity IDs.
+def _step_faces_share_sketch_vertex(first, second, point, z_start, z_end):
+    def matching_z(face):
+        values = []
+        for vertex in face.Vertices():
+            center = vertex.Center()
+            if math.dist((center.x, center.y), point) <= 1e-4 and not any(
+                    math.isclose(center.z, value, rel_tol=0, abs_tol=1e-4) for value in values):
+                values.append(center.z)
+        return sorted(values)
+
+    first_z, second_z = matching_z(first), matching_z(second)
+    expected = sorted((z_start, z_end))
+    return (len(first_z) == len(second_z) == 2
+            and all(math.isclose(actual, target, rel_tol=0, abs_tol=1e-4)
+                    for values in (first_z, second_z) for actual, target in zip(values, expected)))
+
+
+# shortcut: angle annotations cover straight polygon edges only; extend when curved sketch projections are supported.
 def _sketch_polygon_angle_faces(solid, feature, sketch, instance, instances, constraint):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     lines = {item["entity_id"]: item for item in profile if item.get("type") == "line"}
     entity_ids = constraint.get("entity_ids", [])
-    geometry = _sketch_angle_geometry(sketch, constraint)
     if (sketch.get("plane") != "XY" or len(profile) < 3 or len(lines) != len(profile)
             or constraint.get("kind") != "angle" or len(entity_ids) != 2
-            or any(entity_id not in lines for entity_id in entity_ids) or geometry is None):
+            or any(entity_id not in lines for entity_id in entity_ids) or constraint.get("value") is None):
         return None
     from .sketch_solver import solve_sketch
-    report, wires = solve_sketch(sketch, return_wires=True)
+    report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
     if report["closed_wire_count"] != 1 or len(wires) != 1:
         return None
-    edges = wires[0].Edges()
-    if len(edges) != len(profile) or any(edge.geomType() != "LINE" for edge in edges):
+    edges = [entity_edges.get(item["entity_id"]) for item in profile]
+    if (_sketch_wire_edges(profile, entity_edges, wires[0]) is None
+            or any(edge is None or edge.geomType() != "LINE" for edge in edges)):
         return None
-    edge_indices = []
-    for entity_id in entity_ids:
-        source = lines[entity_id]
-        matches = [index for index, edge in enumerate(edges)
-                   if (math.dist((edge.startPoint().x, edge.startPoint().y), source["start"]) <= 1e-6
-                       and math.dist((edge.endPoint().x, edge.endPoint().y), source["end"]) <= 1e-6
-                       or math.dist((edge.startPoint().x, edge.startPoint().y), source["end"]) <= 1e-6
-                       and math.dist((edge.endPoint().x, edge.endPoint().y), source["start"]) <= 1e-6)]
-        if len(matches) != 1:
-            return None
-        edge_indices.append(matches[0])
-    if len(set(edge_indices)) != 2:
+    edge_by_id = dict(zip((item["entity_id"] for item in profile), edges))
+    first, second = (edge_by_id[entity_id] for entity_id in entity_ids)
+    angle_geometry = _sketch_angle_geometry_for_segments(
+        (first.startPoint().x, first.startPoint().y), (first.endPoint().x, first.endPoint().y),
+        (second.startPoint().x, second.startPoint().y), (second.endPoint().x, second.endPoint().y),
+        constraint["value"])
+    if angle_geometry is None:
         return None
     transform = _instance_transform(instance, instances)
     if transform is None:
@@ -1073,10 +1118,17 @@ def _sketch_polygon_angle_faces(solid, feature, sketch, instance, instances, con
     if faces is None:
         return None
     origin = sketch.get("origin", [0, 0, 0])
-    angle_geometry = tuple(_instance_point((origin[0] + point[0], origin[1] + point[1], origin[2]),
-                                           transform)[:2]
-                           for point in geometry[:3]) + (geometry[3],)
-    world_points = _sketch_rectangle_world_points(sketch, transform)
+    world_angle = tuple(_instance_point((origin[0] + point[0], origin[1] + point[1], origin[2]), transform)
+                        for point in angle_geometry[:3])
+    z_start = _instance_point(tuple(origin), transform)[2]
+    z_end = z_start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
+    face_by_id = dict(zip((item["entity_id"] for item in profile), faces))
+    if not _step_faces_share_sketch_vertex(face_by_id[entity_ids[0]], face_by_id[entity_ids[1]],
+                                           world_angle[0][:2], z_start, z_end):
+        return None
+    angle_geometry = tuple(point[:2] for point in world_angle) + (angle_geometry[3],)
+    world_points = [_instance_point((origin[0] + value, origin[1] + other, origin[2]), transform)
+                    for start, end in profile_edges for value, other in (start, end)]
     xs, ys = [point[0] for point in world_points], [point[1] for point in world_points]
     return cq.Compound.makeCompound(faces), angle_geometry, (max(xs) - min(xs), max(ys) - min(ys))
 
@@ -1266,6 +1318,7 @@ def _step_dimension_annotations(project, step_shape):
                     bbox = part["bbox"]
                     spans = [bbox["max"][axis] - bbox["min"][axis] for axis in range(3)]
                     subshape = solid
+                    subshape_kind = None
                     local_bbox = part.get("local_bbox") if is_pocket or is_pocket_radius or is_counterbore else None
                     if (is_pocket or is_pocket_radius or is_counterbore) and local_bbox is None:
                         reason = "仅参数索引：同版 STEP 零件没有局部加工边界"
@@ -1587,6 +1640,13 @@ def _step_dimension_annotations(project, step_shape):
                         break
                     projection_ratio = (max(xs) - min(xs)) / (max(ys) - min(ys))
                     model_ratio = model_size[0] / model_size[1]
+                    if (subshape_kind == "sketch-polygon-line-length"
+                            and math.isclose(projection_ratio, 1 / model_ratio,
+                                             rel_tol=0.03, abs_tol=0.02)):
+                        paths = [[(y, x) for x, y in path] for path in paths]
+                        xs = [x for path in paths for x, _ in path]
+                        ys = [y for path in paths for _, y in path]
+                        projection_ratio = (max(xs) - min(xs)) / (max(ys) - min(ys))
                     if not math.isclose(projection_ratio, model_ratio, rel_tol=0.03, abs_tol=0.02):
                         reason = (f"仅参数索引：STEP 投影视图与外形尺寸不一致"
                                   f"（投影宽高比 {projection_ratio:.6g}，预期 {model_ratio:.6g}）")
