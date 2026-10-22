@@ -909,8 +909,7 @@ def _step_dimension_annotations(project, step_shape):
                         reason = "仅参数索引：实例姿态不是可映射的纯 Z 轴旋转"
                         break
                     if (abs(math.remainder(transform[0], 2 * math.pi)) > 1e-8
-                            and not (is_pocket or is_counterbore
-                                     or is_sketch_cut and sketch_constraint is not None)):
+                            and not (is_pocket or is_counterbore or is_sketch_cut)):
                         reason = "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
                         break
                     matches = [(index, solid) for index, solid in enumerate(solids)
@@ -1136,7 +1135,8 @@ def _step_dimension_annotations(project, step_shape):
                             subshape_kind = "sketch-rect-cut"
                             view_name = "侧视 / YZ 矩形切削壁"
                         if sketch_constraint is None:
-                            axis, direction = 0, (1, 0, 0)
+                            axis = 0
+                            direction = (math.cos(transform[0]), math.sin(transform[0]), 0)
                     else:
                         matching_axes = [axis for axis, span in enumerate(spans)
                                          if math.isclose(span, value, rel_tol=1e-7, abs_tol=1e-4)]
@@ -1148,6 +1148,11 @@ def _step_dimension_annotations(project, step_shape):
                             direction, view_name, model_size = (0, -1, 0), "正视 / XZ", (spans[0], spans[2])
                         else:
                             direction, view_name, model_size = (0, 0, 1), "俯视 / XY", (spans[0], spans[1])
+                    if (is_sketch_cut and sketch_constraint is None
+                            and abs(math.remainder(transform[0], 2 * math.pi)) > 1e-8):
+                        subshape = (subshape.translate((-transform[1], -transform[2], -transform[3]))
+                                    .rotate((0, 0, 0), (0, 0, 1), -math.degrees(transform[0])))
+                        direction = (1, 0, 0)
                     try:
                         paths = _projected_paths(subshape, direction)
                     except ValueError:

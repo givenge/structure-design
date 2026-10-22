@@ -602,7 +602,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 20, projection_status
+        assert len(projection_pages) == 24, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -614,6 +614,8 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         }
         assert projection_status["four-cnc-pocket-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-counterbore-depth"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-sketch-hole-length"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-rectangle-cut-length"] == "已唯一映射 2 个同版 STEP 子形状"
         pocket_pages = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-pocket"]
         assert len(pocket_pages) == 2
@@ -625,11 +627,12 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert all(item["subshape_kind"] == "counterbore-depth" for item in counterbore_pages)
         sketch_holes = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-sketch-hole"]
-        assert len(sketch_holes) == 2
+        assert len(sketch_holes) == 4
         length_pages = [item for item in sketch_holes if item.get("sketch_constraint") is None]
         radius_pages = [item for item in sketch_holes
                         if (item.get("sketch_constraint") or {}).get("constraint_id") == "hole-radius"]
-        assert len(length_pages) == 0 and len(radius_pages) == 2
+        assert len(length_pages) == len(radius_pages) == 2
+        assert all(item["model_size"] == pytest.approx((10, 3)) for item in length_pages)
         assert all(item["model_size"] == (3, 3) and item["subshape_kind"] == "sketch-hole-radius"
                    for item in radius_pages)
         radius_fig = _draw_step_dimension_page(radius_pages[0], _font(), project, "a" * 64)
@@ -711,9 +714,9 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             plt.close(arc_angle_fig)
         rectangle_cuts = [item for item in projection_pages
                           if item["subshape_kind"] == "sketch-rect-cut"]
-        assert rectangle_cuts == []
-        assert projection_status["four-cnc-sketch-hole-length"] == "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
-        assert projection_status["four-cnc-rectangle-cut-length"] == "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
+        assert len(rectangle_cuts) == 2
+        assert all(item["model_size"] == pytest.approx((item["feature"]["parameters"]["length"], 4))
+                   for item in rectangle_cuts)
         constraint_projections = [item for item in projection_pages
                                   if (item.get("sketch_constraint") or {}).get("constraint_id")
                                   in ("rect-width", "rect-height")]
