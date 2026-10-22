@@ -785,3 +785,18 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **22 passed / 1 Starlette/httpx 弃用提醒 / 30.70s**；真实混合装配与完整 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-polygon-orientation-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 47.65s**。
 - `.artifacts/pdf-qa/pytest-polygon-orientation-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 为65页 A3（1190.88×841.68 pt，401,587 bytes）。第49/50页文本和渲染显示根件与45°副本的 `30° ±1°` 方向角弧；目视检查第43–50页，既有角弧、边长、两点距离和新增方向角均清楚。PDF/PNG/STEP 仅在忽略的 `.artifacts/pdf-qa/`。
 - P7.4 保持 `[ ]`；本轮未运行完整 `make test`。下一步检查多个闭合 XY 轮廓 wire 的实体 ID 到最终 STEP 侧壁对应关系。
+
+## 2026-10-23：P7.4 多个闭合 XY 直线轮廓的 CNC cut STEP 映射（进行中）
+
+- 单个 CNC cut 支持一个或多个互不重叠、不嵌套的闭合 XY 直线多边形 wire。CadQuery 为每个 wire 建立有效有限面积 face，检查任意两面交叠面积；交叠或嵌套时整个项目修订失败。通过后每个 wire 单独拉伸并组成 cutter compound，真实 B-rep 切削仍经现有实体/体积与 STEP 回读校验。
+- 工程图使用 solver 返回的 entity ID 映射跨 wire 的最终边，再逐一匹配 STEP 侧壁。约束多边形 angle、length、distance、orientation 和 feature.length 在同一多轮廓草图中均由真实集成样例覆盖；另一独立 wire 同时出现在真实切削及侧投影中。重复轮廓共享 STEP 壁时回退来源索引。多 wire 圆弧/混合曲线、非 XY 轮廓及其他 feature 类型仍未覆盖。
+- 定向回归：sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py → **22 passed，1 warning，31.05s**；sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py → **13 passed，1 warning，43.31s**；多轮廓负例与真实 STEP/PDF 集成：sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py::test_multi_polygon_cut_rejects_nested_or_overlapping_wires backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision → **3 passed，1 warning，53.15s**。唯一 warning 为 Starlette/httpx 测试客户端弃用提醒；git diff --check 通过。
+- .artifacts/pdf-qa/pytest-polygon-multiwire-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf 共67页 A3（1190.88×841.68 pt，407,025 bytes）。PDF提取确认根件与45°副本均包含多边形 angle/length/distance/orientation 约束页及 multiwire feature.length；第43–52页已渲染目视检查，轮廓、标注、公差、修订号和STEP摘要可读。PDF/PNG/STEP均仅存于忽略的 .artifacts/pdf-qa/。
+- P7.4 保持 **[ ]**；本轮未运行完整 make test、未验证圆弧/混合曲线多 wire、非 XY 多 wire 或其他切削类型。隔离测试未修改 .local-data/，未启动服务、Podman VM 或后台任务。下一步评估多 wire 含圆弧/混合曲线时的真实 CAD 切削与 STEP 唯一映射。
+
+### 多轮廓切削的逐轮廓材料相交校验
+
+- 复核发现：若 compound cutter 中一个 wire 完全位于毛坯外、另一个 wire 有效，现有整项总体积变化检查会把部分无效轮廓当成成功。现在在根件和导入 STEP 零件的切除入口分别检查 compound 中每个 cutter solid 与当前目标 B-rep 的交集体积；任一 wire 完全不移除目标材料就拒绝整个修订，不留下部分草图/特征版本。
+- 负例覆盖根件的嵌套、面积重叠和完全落在毛坯外，以及导入 STEP CNC 件中一个轮廓有效、另一个完全落在实体外；真实双轮廓 CNC 件仍在完整集成流程通过。
+- sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py backend/tests/test_step_import.py::test_declared_units_override_assumption_and_imported_parts_accept_real_cut_features backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision → **16 passed，1 Starlette/httpx 弃用提醒，94.25s**。绘图回归 sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py → **22 passed，1 warning，31.05s**；git diff --check 通过。
+- 多轮廓完整 PDF 及目视检查证据见本节上方记录：67页 A3，第43–52页视觉检查。完整 make test 未运行；多 wire 圆弧/混合曲线与非 XY 仍未支持，P7.4 保持 [ ]。

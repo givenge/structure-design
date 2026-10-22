@@ -997,11 +997,11 @@ def _sketch_polygon_faces(solid, feature, sketch, instance, instances):
             or any(item.get("type") != "line" for item in profile)):
         return None
     from .sketch_solver import solve_sketch
-    report, wires = solve_sketch(sketch, return_wires=True)
-    if report["closed_wire_count"] != 1 or len(wires) != 1:
+    report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
+    if not wires or report["closed_wire_count"] != len(wires):
         return None
-    edges = wires[0].Edges()
-    if len(edges) != len(profile) or any(edge.geomType() != "LINE" for edge in edges):
+    edges = _sketch_wire_edges(profile, entity_edges, wires)
+    if edges is None or any(edge.geomType() != "LINE" for edge in edges):
         return None
     transform = _instance_transform(instance, instances)
     if transform is None:
@@ -1013,8 +1013,10 @@ def _sketch_polygon_faces(solid, feature, sketch, instance, instances):
     return (faces, max(y_values) - min(y_values)) if faces is not None else None
 
 
-def _sketch_wire_edges(profile, entity_edges, wire):
-    wire_edges = wire.Edges()
+def _sketch_wire_edges(profile, entity_edges, wires):
+    if not wires or any(not wire.IsClosed() for wire in wires):
+        return None
+    wire_edges = [edge for wire in wires for edge in wire.Edges()]
     if len(wire_edges) != len(profile):
         return None
     matched = []
@@ -1046,10 +1048,10 @@ def _sketch_polygon_distance_faces(solid, feature, sketch, instance, instances, 
         return None
     from .sketch_solver import solve_sketch
     report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
-    if report["closed_wire_count"] != 1 or len(wires) != 1:
+    if not wires or report["closed_wire_count"] != len(wires):
         return None
     edges = [entity_edges.get(item["entity_id"]) for item in profile]
-    if (_sketch_wire_edges(profile, entity_edges, wires[0]) is None
+    if (_sketch_wire_edges(profile, entity_edges, wires) is None
             or any(edge is None or edge.geomType() != "LINE" for edge in edges)):
         return None
     first, second = (entity_edges[entity_id] for entity_id in entity_ids)
@@ -1086,10 +1088,10 @@ def _sketch_polygon_orientation_faces(solid, feature, sketch, instance, instance
         return None
     from .sketch_solver import solve_sketch
     report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
-    if report["closed_wire_count"] != 1 or len(wires) != 1:
+    if not wires or report["closed_wire_count"] != len(wires):
         return None
     edges = [entity_edges.get(item["entity_id"]) for item in profile]
-    if (_sketch_wire_edges(profile, entity_edges, wires[0]) is None
+    if (_sketch_wire_edges(profile, entity_edges, wires) is None
             or any(edge is None or edge.geomType() != "LINE" for edge in edges)):
         return None
     edge = entity_edges[entity_ids[0]]
@@ -1124,10 +1126,10 @@ def _sketch_polygon_line_face(solid, feature, sketch, instance, instances, const
         return None
     from .sketch_solver import solve_sketch
     report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
-    if report["closed_wire_count"] != 1 or len(wires) != 1:
+    if not wires or report["closed_wire_count"] != len(wires):
         return None
     edges = [entity_edges.get(item["entity_id"]) for item in profile]
-    wire_edges = _sketch_wire_edges(profile, entity_edges, wires[0])
+    wire_edges = _sketch_wire_edges(profile, entity_edges, wires)
     if (wire_edges is None or any(edge is None or edge.geomType() != "LINE" for edge in edges)):
         return None
     transform = _instance_transform(instance, instances)
@@ -1179,10 +1181,10 @@ def _sketch_polygon_angle_faces(solid, feature, sketch, instance, instances, con
         return None
     from .sketch_solver import solve_sketch
     report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
-    if report["closed_wire_count"] != 1 or len(wires) != 1:
+    if not wires or report["closed_wire_count"] != len(wires):
         return None
     edges = [entity_edges.get(item["entity_id"]) for item in profile]
-    if (_sketch_wire_edges(profile, entity_edges, wires[0]) is None
+    if (_sketch_wire_edges(profile, entity_edges, wires) is None
             or any(edge is None or edge.geomType() != "LINE" for edge in edges)):
         return None
     edge_by_id = dict(zip((item["entity_id"] for item in profile), edges))
@@ -1224,32 +1226,35 @@ def _sketch_profile_signature(sketch):
         return None
     from .sketch_solver import solve_sketch
     report, wires = solve_sketch(sketch, return_wires=True)
-    if report["closed_wire_count"] != 1 or len(wires) != 1:
+    if not wires or report["closed_wire_count"] != len(wires):
         return None
     origin = sketch.get("origin", [0, 0, 0])
-    edges = []
-    for edge in wires[0].Edges():
-        if edge.geomType() == "LINE":
-            points = (edge.startPoint(), edge.endPoint())
-            endpoints = tuple(sorted(tuple(round(value, 7) for value in
-                                           (origin[0] + point.x, origin[1] + point.y, origin[2]))
-                                         for point in points))
-            edges.append(("line", endpoints))
-        elif edge.geomType() == "CIRCLE":
-            geometry = _sketch_arc_edge_geometry(edge)
-            if geometry is None:
+    signatures = []
+    for wire in wires:
+        edges = []
+        for edge in wire.Edges():
+            if edge.geomType() == "LINE":
+                points = (edge.startPoint(), edge.endPoint())
+                endpoints = tuple(sorted(tuple(round(value, 7) for value in
+                                               (origin[0] + point.x, origin[1] + point.y, origin[2]))
+                                             for point in points))
+                edges.append(("line", endpoints))
+            elif edge.geomType() == "CIRCLE":
+                geometry = _sketch_arc_edge_geometry(edge)
+                if geometry is None:
+                    return None
+                cx, cy, radius, _, _ = geometry
+                point_signature = lambda point: tuple(round(value, 7) for value in
+                                                       (origin[0] + point.x, origin[1] + point.y, origin[2]))
+                endpoints = tuple(sorted(point_signature(point) for point in
+                                         (edge.startPoint(), edge.endPoint())))
+                edges.append(("arc", endpoints, point_signature(edge.positionAt(0.5)),
+                              tuple(round(value, 7) for value
+                                    in (origin[0] + cx, origin[1] + cy, origin[2], radius))))
+            else:
                 return None
-            cx, cy, radius, _, _ = geometry
-            point_signature = lambda point: tuple(round(value, 7) for value in
-                                                   (origin[0] + point.x, origin[1] + point.y, origin[2]))
-            endpoints = tuple(sorted(point_signature(point) for point in
-                                     (edge.startPoint(), edge.endPoint())))
-            edges.append(("arc", endpoints, point_signature(edge.positionAt(0.5)),
-                          tuple(round(value, 7) for value
-                                in (origin[0] + cx, origin[1] + cy, origin[2], radius))))
-        else:
-            return None
-    return tuple(sorted(edges)) if len(edges) == len(profile) else None
+        signatures.append(tuple(sorted(edges)))
+    return tuple(sorted(signatures)) if sum(map(len, signatures)) == len(profile) else None
 
 
 def _duplicate_profile_feature(features, sketches, feature):
@@ -1258,13 +1263,16 @@ def _duplicate_profile_feature(features, sketches, feature):
     signature = _sketch_profile_signature(sketch) if sketch else None
     if signature is None:
         return False
-    return any(item["feature_id"] != feature["feature_id"]
-               and item.get("type") in ("cut", "hole")
-               and item.get("target_definition_id") == feature.get("target_definition_id")
-               and (item.get("parameters") or {}).get("length") == parameters.get("length")
-               and (item.get("parameters") or {}).get("reverse", False) == parameters.get("reverse", False)
-               and _sketch_profile_signature(sketches.get((item.get("parameters") or {}).get("sketch_id")))
-               == signature for item in features)
+    for item in features:
+        other = item.get("parameters") or {}
+        if (item["feature_id"] != feature["feature_id"] and item.get("type") in ("cut", "hole")
+                and item.get("target_definition_id") == feature.get("target_definition_id")
+                and other.get("length") == parameters.get("length")
+                and other.get("reverse", False) == parameters.get("reverse", False)):
+            other_signature = _sketch_profile_signature(sketches.get(other.get("sketch_id")))
+            if other_signature is not None and set(signature) & set(other_signature):
+                return True
+    return False
 
 
 def _duplicate_feature(features, feature, parameter_names):

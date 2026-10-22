@@ -400,6 +400,13 @@ def _valid(shape: cq.Shape, feature_id: str, solids: int = 1) -> cq.Shape:
     return shape
 
 
+def _require_each_cut_profile_intersects(body: cq.Shape, cutter: cq.Compound, feature_id: str) -> None:
+    for profile in cutter.Solids():
+        volume = body.intersect(profile).Volume()
+        if not math.isfinite(volume) or volume <= EPS:
+            raise GeometryFailure("invalid_cut: every polygon must remove target material", feature_id)
+
+
 def _plane_for_sketch(report: dict, origin) -> cq.Plane:
     plane_axes = {
         "XY": ((1, 0, 0), (0, 0, 1)),
@@ -776,10 +783,33 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
         item = sketches.get(p["sketch_id"])
         if item is None:
             raise GeometryFailure("missing_sketch: the referenced sketch does not exist", fid)
-        world_wire = _profile_wire(item, fid)
         profile_entities = [entity for entity in item[3]["entities"] if not entity.get("construction")]
         if kind == "hole" and (len(profile_entities) != 1 or profile_entities[0].get("type") != "circle"):
             raise GeometryFailure("invalid_hole: a hole requires one complete circle", fid)
+        if kind == "cut" and len(item[1]) > 1:
+            # shortcut: multiple wires require closed XY line polygons that each cut material; expand with real CAD coverage.
+            if (item[0]["plane"] != "XY" or not profile_entities
+                    or any(entity.get("type") != "line" for entity in profile_entities)
+                    or item[0]["closed_wire_count"] != len(item[1])):
+                raise GeometryFailure("invalid_profile: multiple cut wires require closed XY line polygons", fid)
+            plane = _plane_for_sketch(item[0], item[2])
+            wires = [wire.moved(plane.location) for wire in item[1]]
+            try:
+                faces = [cq.Face.makeFromWires(wire) for wire in wires]
+                if any(not face.isValid() or face.Area() <= EPS for face in faces):
+                    raise ValueError("profile does not enclose a finite area")
+                if any(faces[index].intersect(faces[other]).Area() > EPS
+                       for index in range(len(faces)) for other in range(index + 1, len(faces))):
+                    raise ValueError("multiple cut polygons must be disjoint and cannot nest")
+            except Exception as exc:
+                if isinstance(exc, GeometryFailure):
+                    raise
+                raise GeometryFailure(f"invalid_profile: {exc}", fid) from exc
+            distance = -p["length"] if p["reverse"] else p["length"]
+            cutters = [_valid(cq.Solid.extrudeLinear(wire, [], plane.zDir * distance), fid)
+                       for wire in wires]
+            return _valid(cq.Compound.makeCompound(cutters), fid, solids=len(cutters))
+        world_wire = _profile_wire(item, fid)
         try:
             face = cq.Face.makeFromWires(world_wire)
             if not face.isValid() or face.Area() <= EPS:
@@ -1575,7 +1605,10 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     raise GeometryFailure("empty_pattern: operation did not add material", active_id)
             elif feature["type"] in ("opening", "cut", "hole", "pocket", "counterbore", "sheet_cutout"):
                 before = body.Volume()
-                body = body.cut(shapes[active_id]).clean()
+                cutter = shapes[active_id]
+                if feature["type"] == "cut" and isinstance(cutter, cq.Compound):
+                    _require_each_cut_profile_intersects(body, cutter, active_id)
+                body = body.cut(cutter).clean()
                 if before - body.Volume() <= EPS:
                     raise GeometryFailure("invalid_cut: profile does not remove material", active_id)
             else:
@@ -1696,7 +1729,10 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     if imported_body.Volume() <= before + EPS or len(imported_body.Solids()) != len(source_shape.Solids()):
                         raise GeometryFailure("detached_feature: additive feature must fuse to the imported part", active_id)
                 else:
-                    imported_body = imported_body.cut(shapes[active_id]).clean()
+                    cutter = shapes[active_id]
+                    if feature["type"] == "cut" and isinstance(cutter, cq.Compound):
+                        _require_each_cut_profile_intersects(imported_body, cutter, active_id)
+                    imported_body = imported_body.cut(cutter).clean()
                     if before - imported_body.Volume() <= EPS:
                         raise GeometryFailure("invalid_cut: sketch profile does not remove imported material", active_id)
                 _valid(imported_body, active_id, len(imported_body.Solids()))

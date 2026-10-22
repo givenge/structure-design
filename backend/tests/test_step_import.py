@@ -500,6 +500,9 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                 {"entity_id": "angle-bottom", "type": "line", "start": [-4, 8], "end": [2, 8]},
                 {"entity_id": "angle-right", "type": "line", "start": [2, 8], "end": [2, 14]},
                 {"entity_id": "angle-slope", "type": "line", "start": [2, 14], "end": [-4, 8]},
+                {"entity_id": "other-bottom", "type": "line", "start": [10, 11], "end": [13, 11]},
+                {"entity_id": "other-right", "type": "line", "start": [13, 11], "end": [13, 14]},
+                {"entity_id": "other-slope", "type": "line", "start": [13, 14], "end": [10, 11]},
             ], "constraints": [
                 {"constraint_id": "polygon-bottom-length", "kind": "length",
                  "entity_ids": ["angle-bottom"], "value": 7},
@@ -680,6 +683,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "constraint_id": "polygon-bottom-orientation", "kind": "angular", "value": 1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±1°"},
+            {"annotation_id": "four-cnc-polygon-cut-length", "feature_id": "four-cnc-polygon-angle-cut",
+             "parameter": "length", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
             {"annotation_id": "four-cnc-capsule-length", "feature_id": "four-cnc-capsule-cut",
              "parameter": "length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
@@ -741,7 +748,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                                if not value.startswith("已唯一映射")}
         assert not missing_projections, missing_projections
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 44, projection_status
+        assert len(projection_pages) == 46, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -765,6 +772,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert projection_status["four-cnc-polygon-bottom-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-polygon-position"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-polygon-bottom-orientation"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-polygon-cut-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-capsule-length"] == "已唯一映射 2 个同版 STEP 子形状"
         pocket_pages = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-pocket"
@@ -996,6 +1004,12 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             assert "30° ±1°" in labels
         finally:
             plt.close(polygon_orientation_fig)
+        polygon_cut_length_pages = [item for item in projection_pages
+                                    if item["feature"]["feature_id"] == "four-cnc-polygon-angle-cut"
+                                    and item.get("sketch_constraint") is None]
+        assert len(polygon_cut_length_pages) == 2
+        assert all(item["subshape_kind"] == "sketch-polygon-cut"
+                   for item in polygon_cut_length_pages)
         capsule_lengths = [item for item in projection_pages
                            if item["feature"]["feature_id"] == "four-cnc-capsule-cut"
                            and item.get("sketch_constraint") is None]
@@ -1112,6 +1126,30 @@ def test_declared_units_override_assumption_and_imported_parts_accept_real_cut_f
         )
         imported_part = next(item for item in updated["geometry"]["parts"] if item["kind"] == "purchased")
         assert "through-cut" in imported_part["feature_ids"]
+
+        entities = []
+        for prefix, left, bottom in (("inside", 4, 4), ("outside", 20, 20)):
+            points = [[left, bottom], [left + 4, bottom], [left + 4, bottom + 4], [left, bottom + 4]]
+            entities.extend({"entity_id": f"{prefix}-{index}", "type": "line",
+                             "start": points[index], "end": points[(index + 1) % len(points)]}
+                            for index in range(len(points)))
+        partial_cut = _tool(client, project["id"], "apply_design_changes", 2, {
+            "idempotency_key": "reject-imported-multiwire-cut",
+            "changes": [
+                {"tool": "create_sketch", "arguments": {"sketch": {
+                    "sketch_id": "partial-multi-cut", "name": "部分落在实体外", "plane": "XY",
+                    "origin": [0, 0, -12.7], "entities": entities, "constraints": [],
+                }}},
+                {"tool": "create_feature", "arguments": {"feature": {
+                    "feature_id": "partial-multiwire-cut", "name": "双轮廓切除", "type": "cut",
+                    "parameters": {"sketch_id": "partial-multi-cut", "length": 25.4, "reverse": False},
+                    "depends_on": [], "target_definition_id": part["definition_id"],
+                }}},
+            ],
+        })
+        assert partial_cut.status_code == 422, partial_cut.text
+        assert partial_cut.json()["detail"]["code"] == "geometry_failure"
+        assert client.get(f"/api/v1/projects/{project['id']}").json()["current_version"] == 2
 
 
 def test_appending_step_creates_one_revision_and_bad_input_keeps_current_version(tmp_path):

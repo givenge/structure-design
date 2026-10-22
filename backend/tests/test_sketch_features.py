@@ -101,6 +101,34 @@ def test_sketch_extrude_and_cut_commit_same_versioned_geometry_and_real_step(tmp
         assert client.get(url).json()["current_version"] == 7
 
 
+@pytest.mark.parametrize("offset,width", [([3, 3], 4), ([8, 8], 10), ([300, 300], 4)],
+                         ids=["nested", "overlapping", "outside-stock"])
+def test_multi_polygon_cut_rejects_overlapping_nested_or_outside_wires(tmp_path, offset, width):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={}).json()
+        url = f"/api/v1/projects/{project['id']}"
+        sketch = rectangle("multi-profile", plane="XY", origin=[30, 30, 40], width=10, height=10)
+        second = rectangle("second", plane="XY", origin=[30, 30, 40], width=width, height=width)
+        prefix = "second-"
+        for entity in second["entities"]:
+            entity["entity_id"] = prefix + entity["entity_id"]
+            for key in ("start", "end"):
+                entity[key] = [entity[key][0] + offset[0], entity[key][1] + offset[1]]
+        sketch["entities"].extend(second["entities"])
+        sketch["constraints"].extend(
+            {"kind": "fixed", "entity_ids": [prefix + entity_id]}
+            for entity_id in ("bottom", "right", "top", "left")
+        )
+
+        response = add_sketch(client, url, 1, sketch)
+        assert response.status_code == 200, response.text
+        response = add_feature(client, url, 2, "invalid-multi-cut", "cut", "multi-profile", 42, reverse=True)
+        assert response.status_code == 422
+        assert response.json()["detail"]["code"] == "geometry_failure"
+        assert client.get(url).json()["current_version"] == 2
+
+
 def test_sketch_feature_rejects_missing_sketch_and_unknown_parameters(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
