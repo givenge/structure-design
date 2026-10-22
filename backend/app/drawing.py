@@ -474,13 +474,12 @@ def _sketch_hole_face(solid, feature, sketch, instance, instances):
     if any(not math.isclose(constraint["value"], radius, rel_tol=1e-7, abs_tol=1e-4)
            for constraint in constraints):
         return None
-    translation = _instance_translation(instance, instances)
-    if translation is None:
+    transform = _instance_transform(instance, instances)
+    if transform is None:
         return None
     origin = sketch.get("origin", [0, 0, 0])
-    x, y = (origin[0] + entity["center"][0] + translation[0],
-            origin[1] + entity["center"][1] + translation[1])
-    start = origin[2] + translation[2]
+    x, y, start = _instance_point((origin[0] + entity["center"][0],
+                                   origin[1] + entity["center"][1], origin[2]), transform)
     end = start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
     zmin, zmax = min(start, end), max(start, end)
     expected = (x - radius, y - radius, zmin, x + radius, y + radius, zmax)
@@ -571,13 +570,13 @@ def _arc_bounds(cx, cy, radius, start, sweep):
 
 def _sketch_arc_cylinder_face(solid, feature, sketch, instance, instances, constraint):
     geometry = _sketch_arc_constraint_geometry(sketch, constraint)
-    translation = _instance_translation(instance, instances)
-    if geometry is None or translation is None:
+    transform = _instance_transform(instance, instances)
+    if geometry is None or transform is None:
         return None
     cx, cy, radius, start, sweep = geometry
     origin = sketch.get("origin", [0, 0, 0])
-    cx, cy = origin[0] + cx + translation[0], origin[1] + cy + translation[1]
-    z_start = origin[2] + translation[2]
+    cx, cy, z_start = _instance_point((origin[0] + cx, origin[1] + cy, origin[2]), transform)
+    start += transform[0]
     z_end = z_start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
     zmin, zmax = min(z_start, z_end), max(z_start, z_end)
     xmin, ymin, xmax, ymax = _arc_bounds(cx, cy, radius, start, sweep)
@@ -729,30 +728,35 @@ def _sketch_rectangle_faces(solid, feature, sketch, instance, instances):
     }
     if len(set(actual_edges)) != 4 or set(actual_edges) != expected_edges:
         return None
-    translation = _instance_translation(instance, instances)
-    if translation is None:
+    transform = _instance_transform(instance, instances)
+    if transform is None:
         return None
     origin = sketch.get("origin", [0, 0, 0])
-    x0, x1 = origin[0] + xs[0] + translation[0], origin[0] + xs[1] + translation[0]
-    y0, y1 = origin[1] + ys[0] + translation[1], origin[1] + ys[1] + translation[1]
-    z_start = origin[2] + translation[2]
+    z_start = _instance_point(tuple(origin), transform)[2]
     z_end = z_start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
     z0, z1 = min(z_start, z_end), max(z_start, z_end)
-    edges = (("x", x0, y0, y1, y1 - y0), ("x", x1, y0, y1, y1 - y0),
-             ("y", y0, x0, x1, x1 - x0), ("y", y1, x0, x1, x1 - x0))
+    edges = []
+    for line in profile:
+        start = _instance_point((origin[0] + line["start"][0],
+                                 origin[1] + line["start"][1], origin[2]), transform)
+        end = _instance_point((origin[0] + line["end"][0],
+                               origin[1] + line["end"][1], origin[2]), transform)
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        edge_length = math.hypot(dx, dy)
+        edges.append((start, end, edge_length, (dy / edge_length, -dx / edge_length)))
     faces = []
-    for axis, position, low, high, edge_length in edges:
-        expected = ((position, low, z0, position, high, z1) if axis == "x"
-                    else (low, position, z0, high, position, z1))
+    for start, end, edge_length, normal in edges:
+        expected = (min(start[0], end[0]), min(start[1], end[1]), z0,
+                    max(start[0], end[0]), max(start[1], end[1]), z1)
         matches = []
         for face in solid.Faces():
             if face.geomType() != "PLANE":
                 continue
             try:
-                normal = face.normalAt().toTuple()
+                actual_normal = face.normalAt().toTuple()
             except Exception:
                 continue
-            if abs(abs(normal[0 if axis == "x" else 1]) - 1) > 1e-7:
+            if abs(abs(actual_normal[0] * normal[0] + actual_normal[1] * normal[1]) - 1) > 1e-7:
                 continue
             box = face.BoundingBox()
             actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
@@ -776,29 +780,50 @@ def _duplicate_feature(features, feature, parameter_names):
                        for key in parameter_names) for item in features)
 
 
-def _instance_axes_are_unrotated(instance, instances):
+def _instance_transform(instance, instances):
+    chain, seen = [], set()
     while instance is not None:
-        quaternion = (instance.get("pose") or {}).get("rotation_xyzw", [0, 0, 0, 1])
-        if (any(abs(quaternion[index]) > 1e-8 for index in range(3))
-                or abs(abs(quaternion[3]) - 1) > 1e-8):
-            return False
+        instance_id = instance.get("instance_id")
+        if instance_id is not None:
+            if instance_id in seen:
+                return None
+            seen.add(instance_id)
+        pose = instance.get("pose") or {}
+        quaternion = pose.get("rotation_xyzw", [0, 0, 0, 1])
+        if (any(abs(quaternion[index]) > 1e-8 for index in (0, 1))
+                or not math.isclose(sum(value * value for value in quaternion), 1, rel_tol=0, abs_tol=1e-8)):
+            return None
+        angle = 2 * math.atan2(quaternion[2], quaternion[3])
+        chain.append((pose.get("translation_mm", [0, 0, 0]), angle))
         parent_id = instance.get("parent_instance_id")
         if parent_id is not None and parent_id not in instances:
-            return False
-        instance = instances.get(parent_id)
-    return True
-
-
-def _instance_translation(instance, instances):
-    translation = [0, 0, 0]
-    while instance is not None:
-        if not _instance_axes_are_unrotated(instance, instances):
             return None
-        pose = instance.get("pose") or {}
-        translation = [translation[index] + pose.get("translation_mm", [0, 0, 0])[index]
-                       for index in range(3)]
-        instance = instances.get(instance.get("parent_instance_id"))
-    return translation
+        instance = instances.get(parent_id)
+
+    angle, translation = 0, [0, 0, 0]
+    for local_translation, local_angle in reversed(chain):
+        cosine, sine = math.cos(angle), math.sin(angle)
+        translation[0] += cosine * local_translation[0] - sine * local_translation[1]
+        translation[1] += sine * local_translation[0] + cosine * local_translation[1]
+        translation[2] += local_translation[2]
+        angle += local_angle
+    return angle, *translation
+
+
+def _instance_point(point, transform):
+    angle, tx, ty, tz = transform
+    cosine, sine = math.cos(angle), math.sin(angle)
+    return (cosine * point[0] - sine * point[1] + tx,
+            sine * point[0] + cosine * point[1] + ty,
+            point[2] + tz)
+
+
+def _sketch_rectangle_world_points(sketch, transform):
+    origin = sketch.get("origin", [0, 0, 0])
+    return [_instance_point((origin[0] + point[0], origin[1] + point[1], origin[2]), transform)[:2]
+            for item in sketch.get("entities", [])
+            if item.get("type") == "line" and not item.get("construction")
+            for point in (item["start"], item["end"])]
 
 
 def _step_dimension_annotations(project, step_shape):
@@ -859,8 +884,13 @@ def _step_dimension_annotations(project, step_shape):
                 staged = []
                 for part in owner_parts:
                     instance = instances.get(part.get("part_id"), {})
-                    if not _instance_axes_are_unrotated(instance, instances):
-                        reason = "仅参数索引：零件局部轴未唯一映射到 STEP 方向"
+                    transform = _instance_transform(instance, instances)
+                    if transform is None:
+                        reason = "仅参数索引：实例姿态不是可映射的纯 Z 轴旋转"
+                        break
+                    if (abs(math.remainder(transform[0], 2 * math.pi)) > 1e-8
+                            and not (is_sketch_cut and sketch_constraint is not None)):
+                        reason = "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
                         break
                     matches = [(index, solid) for index, solid in enumerate(solids)
                                if _step_solid_matches_part(solid, part)]
@@ -935,16 +965,25 @@ def _step_dimension_annotations(project, step_shape):
                                     reason = "仅参数索引：草图约束不能唯一映射到 STEP 矩形轮廓"
                                     break
                                 subshape = cq.Compound.makeCompound(faces)
-                                xs_profile = [point[0] for item in sketch["entities"]
-                                              for point in (item["start"], item["end"])]
-                                ys_profile = [point[1] for item in sketch["entities"]
-                                              for point in (item["start"], item["end"])]
+                                transform = _instance_transform(instances.get(part.get("part_id"), {}), instances)
+                                world_points = _sketch_rectangle_world_points(sketch, transform)
+                                xs_profile, ys_profile = [point[0] for point in world_points], [point[1] for point in world_points]
                                 model_size = (max(xs_profile) - min(xs_profile),
                                               max(ys_profile) - min(ys_profile))
-                                axis = (0 if math.isclose(entity["start"][1], entity["end"][1],
-                                                          rel_tol=0, abs_tol=1e-7) else 1)
+                                origin = sketch.get("origin", [0, 0, 0])
+                                line_start = _instance_point((origin[0] + entity["start"][0],
+                                                              origin[1] + entity["start"][1], origin[2]), transform)
+                                line_end = _instance_point((origin[0] + entity["end"][0],
+                                                            origin[1] + entity["end"][1], origin[2]), transform)
+                                if (abs(line_start[0] - line_end[0]) > 1e-7
+                                        and abs(line_start[1] - line_end[1]) > 1e-7):
+                                    constraint_points = (line_start[:2], line_end[:2])
+                                    subshape_kind = "sketch-rect-length"
+                                    axis = 0
+                                else:
+                                    axis = 0 if abs(line_start[1] - line_end[1]) <= 1e-7 else 1
+                                    subshape_kind = "sketch-rect-profile"
                                 direction, view_name = (0, 0, 1), "俯视 / XY 草图尺寸约束"
-                                subshape_kind = "sketch-rect-profile"
                             elif sketch_constraint.get("kind") == "radius":
                                 entity = next((item for item in sketch["entities"]
                                                if item["entity_id"] == sketch_constraint["entity_ids"][0]), None)
@@ -984,23 +1023,19 @@ def _step_dimension_annotations(project, step_shape):
                                 faces = _sketch_rectangle_faces(solid, feature, sketch,
                                                                 instances.get(part.get("part_id"), {}), instances)
                                 orientation = _sketch_orientation_geometry(sketch, sketch_constraint)
-                                translation = _instance_translation(instances.get(part.get("part_id"), {}), instances)
-                                if faces is None or orientation is None or translation is None:
+                                transform = _instance_transform(instances.get(part.get("part_id"), {}), instances)
+                                if faces is None or orientation is None or transform is None:
                                     reason = "仅参数索引：草图方向线不能唯一匹配 STEP 矩形直壁"
                                     break
                                 line_start, line_end, degrees = orientation
                                 origin = sketch.get("origin", [0, 0, 0])
-                                cx = origin[0] + line_start[0] + translation[0]
-                                cy = origin[1] + line_start[1] + translation[1]
+                                cx, cy, _ = _instance_point((origin[0] + line_start[0],
+                                                             origin[1] + line_start[1], origin[2]), transform)
                                 radius = math.dist(line_start, line_end) * 0.3
-                                orientation_geometry = (cx, cy, radius, 0, math.radians(degrees))
+                                orientation_geometry = (cx, cy, radius, transform[0], math.radians(degrees))
                                 subshape = cq.Compound.makeCompound(faces)
-                                xs_profile = [point[0] for item in sketch["entities"]
-                                              if item.get("type") == "line"
-                                              for point in (item["start"], item["end"])]
-                                ys_profile = [point[1] for item in sketch["entities"]
-                                              if item.get("type") == "line"
-                                              for point in (item["start"], item["end"])]
+                                world_points = _sketch_rectangle_world_points(sketch, transform)
+                                xs_profile, ys_profile = [point[0] for point in world_points], [point[1] for point in world_points]
                                 model_size = (max(xs_profile) - min(xs_profile),
                                               max(ys_profile) - min(ys_profile))
                                 axis, direction = 0, (0, 0, 1)
@@ -1009,20 +1044,18 @@ def _step_dimension_annotations(project, step_shape):
                                 faces = _sketch_rectangle_faces(solid, feature, sketch,
                                                                 instances.get(part.get("part_id"), {}), instances)
                                 points = _sketch_distance_points(sketch, sketch_constraint)
-                                translation = _instance_translation(instances.get(part.get("part_id"), {}), instances)
-                                if faces is None or points is None or translation is None:
+                                transform = _instance_transform(instances.get(part.get("part_id"), {}), instances)
+                                if faces is None or points is None or transform is None:
                                     reason = "仅参数索引：定位间距端点不能唯一匹配 STEP 矩形轮廓"
                                     break
                                 subshape = cq.Compound.makeCompound(faces)
-                                constraint_points = tuple((sketch.get("origin", [0, 0, 0])[0] + point[0] + translation[0],
-                                                           sketch.get("origin", [0, 0, 0])[1] + point[1] + translation[1])
+                                origin = sketch.get("origin", [0, 0, 0])
+                                constraint_points = tuple(_instance_point((origin[0] + point[0],
+                                                                           origin[1] + point[1], origin[2]),
+                                                                          transform)[:2]
                                                           for point in points)
-                                xs_profile = [point[0] for item in sketch["entities"]
-                                              if item.get("type") == "line"
-                                              for point in (item["start"], item["end"])]
-                                ys_profile = [point[1] for item in sketch["entities"]
-                                              if item.get("type") == "line"
-                                              for point in (item["start"], item["end"])]
+                                world_points = _sketch_rectangle_world_points(sketch, transform)
+                                xs_profile, ys_profile = [point[0] for point in world_points], [point[1] for point in world_points]
                                 model_size = (max(xs_profile) - min(xs_profile),
                                               max(ys_profile) - min(ys_profile))
                                 axis, direction = 0, (0, 0, 1)
@@ -1031,21 +1064,18 @@ def _step_dimension_annotations(project, step_shape):
                                 faces = _sketch_rectangle_faces(solid, feature, sketch,
                                                                 instances.get(part.get("part_id"), {}), instances)
                                 angle_geometry = _sketch_angle_geometry(sketch, sketch_constraint)
-                                translation = _instance_translation(instances.get(part.get("part_id"), {}), instances)
-                                if faces is None or angle_geometry is None or translation is None:
+                                transform = _instance_transform(instances.get(part.get("part_id"), {}), instances)
+                                if faces is None or angle_geometry is None or transform is None:
                                     reason = "仅参数索引：草图夹角端点不能唯一匹配 STEP 矩形轮廓"
                                     break
                                 subshape = cq.Compound.makeCompound(faces)
                                 origin = sketch.get("origin", [0, 0, 0])
-                                angle_geometry = tuple((origin[0] + point[0] + translation[0],
-                                                        origin[1] + point[1] + translation[1])
+                                angle_geometry = tuple(_instance_point((origin[0] + point[0],
+                                                                       origin[1] + point[1], origin[2]),
+                                                                      transform)[:2]
                                                        for point in angle_geometry[:3]) + (angle_geometry[3],)
-                                xs_profile = [point[0] for item in sketch["entities"]
-                                              if item.get("type") == "line"
-                                              for point in (item["start"], item["end"])]
-                                ys_profile = [point[1] for item in sketch["entities"]
-                                              if item.get("type") == "line"
-                                              for point in (item["start"], item["end"])]
+                                world_points = _sketch_rectangle_world_points(sketch, transform)
+                                xs_profile, ys_profile = [point[0] for point in world_points], [point[1] for point in world_points]
                                 model_size = (max(xs_profile) - min(xs_profile),
                                               max(ys_profile) - min(ys_profile))
                                 axis, direction = 0, (0, 0, 1)
@@ -1111,7 +1141,8 @@ def _step_dimension_annotations(project, step_shape):
                         "annotation": projection_annotation, "feature": feature, "part": part,
                         "sketch_constraint": sketch_constraint,
                         **({"constraint_points": constraint_points} if sketch_constraint is not None
-                           and sketch_constraint.get("kind") == "distance" else {}),
+                           and (sketch_constraint.get("kind") == "distance"
+                                or subshape_kind == "sketch-rect-length") else {}),
                         **({"angle_geometry": angle_geometry} if sketch_constraint is not None
                            and sketch_constraint.get("kind") == "angle" else {}),
                         **({"radius_geometry": radius_geometry} if sketch_constraint is not None
@@ -1472,7 +1503,7 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
                   f"{constraint['entity_ids'][0]} 长度 {value:g} ±{annotation['value']:g} mm")
     radius_detail = detail.get("subshape_kind") in ("sketch-hole-radius", "sketch-arc-radius")
-    distance_detail = detail.get("subshape_kind") == "sketch-rect-distance"
+    distance_detail = detail.get("subshape_kind") in ("sketch-rect-distance", "sketch-rect-length")
     angle_detail = detail.get("subshape_kind") == "sketch-rect-angle"
     orientation_detail = detail.get("subshape_kind") == "sketch-rect-orientation"
     arc_angle_detail = detail.get("subshape_kind") == "sketch-arc-angle"

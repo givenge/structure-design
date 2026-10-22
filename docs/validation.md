@@ -651,3 +651,19 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 定向单测 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py::test_rectangle_orientation_requires_the_directed_line_angle` → **1 passed / 1 Starlette/httpx 弃用提醒 / 2.11s**；绘图后端全量 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **17 passed / 1 warning / 32.45s**；真实 STEP、双实例和 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-orientation-final-2 backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 33.80s**。`cd frontend && npm test -- --run` → **141 passed / 5 files / 0.613s**；`cd frontend && npm run build` → TypeScript/Vite通过 / 1.46s，主 JS 1012.30kB、gzip271.21kB，保留既有 >500kB 提醒；`git diff --check` 通过。本轮未重跑完整 `make test`。前端 Project 校验还覆盖方向 0° 可接受、错向或 ±360° 目标不允许作为 STEP 方向角标注。
 - `.artifacts/pdf-qa/pytest-orientation-final-2/test_four_manufacturing_proces0/four-process-arc-radius.pdf`：43页 A3（1190.88×841.68 pt，340,657 bytes）。渲染第31页，检查矩形 STEP profile、180° ±1° 半圆方向弧、边界/箭头、公差来源、修订和 SHA；完整 PDF 文本核对两个实例都报告唯一映射。
 - P7.4 仍保持 `[ ]`。方向角投影目前限轴对齐矩形且目标角与有向直线相符；斜放 profile、旋转祖先、其他 profile 和完整 GD&T 几何验算未完成。
+
+## 2026-10-22：P7.4 CNC 草图约束绕 Z 轴 90° 实例 STEP 映射（进行中）
+
+- 同版 STEP 投影现在会组合零件实例及祖先的平移和绕局部 Z 轴整数 90° 旋转。只有全部姿态可映射、最终实体和局部 STEP 子形状唯一时，草图约束尺寸才生成投影；旋转实例上的 pocket/counterbore/草图切削长度等 feature 参数尺寸继续只列来源索引，非整数 Z 旋转、X/Y 倾斜也只列索引。矩形 profile 仍要求草图局部坐标轴对齐。
+- 绘图单测覆盖两级祖先的旋转/平移组合、点坐标变换，并拒绝 45° 与 X 轴倾斜。真实多工艺装配回归将第二 CNC 实例改为绕 Z 轴旋转 90°；圆孔半径、矩形宽高/间距/夹角/方向角、单弧加弦切口半径/扫角均在两个实例上唯一匹配 STEP，共16个局部投影。旋转实例上的 pocket、counterbore、圆孔/矩形切削长度明确回退为参数索引。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **18 passed / 1 Starlette/httpx 弃用提醒 / 29.97s**。真实混合装配与完整 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-rotation-90-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 30.71s**。完整 `make test` 与前端测试/构建本轮未重跑；此次无前端代码变更。
+- `.artifacts/pdf-qa/pytest-rotation-90-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 经 `pdfinfo` 确认为35页 A3（1190.88×841.68 pt，321,732 bytes）。`pdftotext -layout` 验证两个实例的支持目标均为“已唯一映射”，旋转实例的 pocket/counterbore/切削长度为“仅参数索引”；渲染并目视检查旋转副本方向角第24页、圆弧半径第26页、圆弧角第28页，轮廓姿态、尺寸弧/引线、标注值和页脚来源/SHA可辨。PDF、STEP和渲染 PNG 留在忽略的 `.artifacts/pdf-qa/`。
+- P7.4 仍为 `[ ]`。当前限定整数 90° Z 旋转；任意角旋转、倾斜实例、旋转实例上的特征参数局部映射、其他草图 profile/复杂多轮廓和完整 GD&T 几何验算仍未实现或验收。下一步评估 45° XY 草图实例的最终 STEP 唯一映射，尤其是斜向线长尺寸。
+
+## 2026-10-22：P7.4 CNC XY 草图任意 Z 轴旋转 STEP 映射（进行中）
+
+- 实例位姿投影扩展到绕局部 Z 轴任意角度；按根到叶组合父级旋转和平移。非 Z 轴倾斜或无效 quaternion 继续拒绝投影。矩形轮廓的输入 profile 仍须在草图局部坐标轴对齐；旋转后斜向的线长/定位尺寸从变换后的实际端点绘制，圆心、圆弧起始方向、方向角弧、直壁面法向和全局 profile 包围盒均使用同一累计变换。
+- 实例变换单测通过 90° 父级 +45° 子级复合为135°，校验世界点，并拒绝 X 轴倾斜。真实混合装配回归将 CNC 副本设为45° Z旋转；宽/高线长、定位距离、相邻直边角度、方向角、圆孔半径、D形切口半径/扫角均在同版 STEP 唯一匹配，斜向尺寸端点长度分别为4/5 mm。任一所属实例不可映射的共享 feature parameter 注释仍整项回退索引，因此 pocket/counterbore/孔和矩形切削长度没有生成一侧独立页面。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **18 passed / 1 Starlette/httpx 弃用提醒 / 33.93s**。真实混合装配与完整 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-rotation-45 backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 34.68s**。完整 `make test` 与前端测试/构建本轮未重跑；本轮仅改后端和文档。
+- `.artifacts/pdf-qa/pytest-rotation-45/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 经 `pdfinfo` 确认为35页 A3（1190.88×841.68 pt，322,561 bytes）。`pdftotext -layout` 核验尺寸索引和各映射状态；渲染并目视检查旋转副本的宽度斜向尺寸（第16页）、高度斜向尺寸（第18页）、定位距离（第20页）、方向角（第24页）、圆弧半径（第26页）和圆弧角（第28页）。标注随 STEP 轮廓旋转，公差和来源/SHA页脚清晰。PDF、STEP和PNG均在忽略的 `.artifacts/pdf-qa/`。
+- P7.4 保持 `[ ]`。任意纯 Z 轴旋转已验45°样例；倾斜姿态、旋转实例的特征参数映射、其他 profile、复杂多轮廓与完整 GD&T 几何验算仍未实现/验收。下一步评估旋转实例的 CNC counterbore/pocket 参数尺寸，并保持共享目标全体 owner 唯一匹配的要求。

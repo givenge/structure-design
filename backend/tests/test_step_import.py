@@ -499,7 +499,8 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         copied = _tool(client, project["id"], "create_part_instance", project["current_version"], {
             "instance_id": "cnc-copy", "definition_id": cnc["definition_id"],
             "name": "CNC Part 副本", "pose": {"translation_mm": [500, 0, 0],
-                                               "rotation_xyzw": [0, 0, 0, 1]},
+                                               "rotation_xyzw": [0, 0, math.sin(math.pi / 8),
+                                                                 math.cos(math.pi / 8)]},
         })
         assert copied.status_code == 200, copied.text
         project = copied.json()["project"]
@@ -598,25 +599,24 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 24, projection_status
+        assert len(projection_pages) == 16, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
         }
         assert {item["part"]["part_id"] for item in projection_pages} == cnc_instance_ids
         assert {item["feature"]["feature_id"] for item in projection_pages} == {
-            "four-cnc-pocket", "four-cnc-counterbore", "four-cnc-sketch-hole",
-            "four-cnc-rectangle-cut", "four-cnc-d-profile-cut",
+            "four-cnc-sketch-hole", "four-cnc-rectangle-cut", "four-cnc-d-profile-cut",
         }
+        assert projection_status["four-cnc-pocket-length"] == "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
+        assert projection_status["four-cnc-counterbore-depth"] == "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
         sketch_holes = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-sketch-hole"]
-        assert len(sketch_holes) == 4
+        assert len(sketch_holes) == 2
         length_pages = [item for item in sketch_holes if item.get("sketch_constraint") is None]
         radius_pages = [item for item in sketch_holes
                         if (item.get("sketch_constraint") or {}).get("constraint_id") == "hole-radius"]
-        assert len(length_pages) == len(radius_pages) == 2
-        assert all(item["model_size"] == (10, 3) and item["subshape_kind"] == "sketch-hole-wall"
-                   for item in length_pages)
+        assert len(length_pages) == 0 and len(radius_pages) == 2
         assert all(item["model_size"] == (3, 3) and item["subshape_kind"] == "sketch-hole-radius"
                    for item in radius_pages)
         radius_fig = _draw_step_dimension_page(radius_pages[0], _font(), project, "a" * 64)
@@ -698,18 +698,21 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             plt.close(arc_angle_fig)
         rectangle_cuts = [item for item in projection_pages
                           if item["subshape_kind"] == "sketch-rect-cut"]
-        assert len(rectangle_cuts) == 2
-        assert all(item["model_size"] == (10, 4) for item in rectangle_cuts)
-        assert all(item["subshape_kind"] == "sketch-rect-cut" for item in rectangle_cuts)
+        assert rectangle_cuts == []
+        assert projection_status["four-cnc-sketch-hole-length"] == "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
+        assert projection_status["four-cnc-rectangle-cut-length"] == "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
         constraint_projections = [item for item in projection_pages
                                   if (item.get("sketch_constraint") or {}).get("constraint_id")
                                   in ("rect-width", "rect-height")]
         assert len(constraint_projections) == 4
-        assert {(item["sketch_constraint"]["constraint_id"], item["axis"], item["model_size"])
-                for item in constraint_projections} == {
-                    ("rect-width", 0, (5, 4)), ("rect-height", 1, (5, 4)),
-                }
-        assert all(item["subshape_kind"] == "sketch-rect-profile" for item in constraint_projections)
+        assert len([item for item in constraint_projections
+                    if item["subshape_kind"] == "sketch-rect-profile"]) == 2
+        diagonal_lengths = [item for item in constraint_projections
+                            if item["subshape_kind"] == "sketch-rect-length"]
+        assert len(diagonal_lengths) == 2
+        assert all(item["model_size"] == pytest.approx((9 / math.sqrt(2), 9 / math.sqrt(2)))
+                   for item in diagonal_lengths)
+        assert {round(math.dist(*item["constraint_points"]), 6) for item in diagonal_lengths} == {4, 5}
         annotation_rows = _drawing_annotation_rows(project, projection_status)
         arc_angle_row = next(row for row in annotation_rows if "arc-angle" in row[0])
         assert "圆弧角 120 °" in " ".join(arc_angle_row[0].split())

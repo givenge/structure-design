@@ -10,6 +10,7 @@ from app.drawing import (_draw_feature_detail, _draw_step_dimension_page, _drawi
                          _drawing_schedules, _feature_detail_pages, _font, _sketch_angle_geometry,
                          _sketch_arc_constraint_geometry, _sketch_distance_points,
                          _sketch_orientation_geometry, _orientation_dimension,
+                         _instance_point, _instance_transform,
                          _step_dimension_annotations, create_drawing_pdf)
 import matplotlib.pyplot as plt
 from matplotlib.font_manager import FontProperties
@@ -70,6 +71,25 @@ def test_rectangle_orientation_requires_the_directed_line_angle():
         assert [item.get_text() for item in axis.texts] == ["0° ±1°"]
     finally:
         plt.close(figure)
+
+
+def test_instance_transform_composes_planar_yaw_ancestors_and_rejects_tilts():
+    half = math.sqrt(0.5)
+    instances = {
+        "root": {"instance_id": "root", "parent_instance_id": None,
+                 "pose": {"translation_mm": [10, 0, 0], "rotation_xyzw": [0, 0, half, half]}},
+        "child": {"instance_id": "child", "parent_instance_id": "root",
+                  "pose": {"translation_mm": [2, 0, 0], "rotation_xyzw": [0, 0, half, half]}},
+    }
+    transform = _instance_transform(instances["child"], instances)
+    assert transform == pytest.approx((math.pi, 10, 2, 0))
+    assert _instance_point((1, 0, 5), transform) == pytest.approx((9, 2, 5))
+    instances["child"]["pose"]["rotation_xyzw"] = [0, 0, math.sin(math.pi / 8), math.cos(math.pi / 8)]
+    transform = _instance_transform(instances["child"], instances)
+    assert transform == pytest.approx((3 * math.pi / 4, 10, 2, 0))
+    assert _instance_point((1, 0, 5), transform) == pytest.approx((10 - math.sqrt(0.5), 2 + math.sqrt(0.5), 5))
+    instances["child"]["pose"]["rotation_xyzw"] = [math.sin(math.pi / 8), 0, 0, math.cos(math.pi / 8)]
+    assert _instance_transform(instances["child"], instances) is None
 
 
 def test_sketch_arc_dimensions_require_one_arc_chord_and_two_endpoint_joins():
@@ -356,7 +376,7 @@ def test_cnc_pocket_dimensions_map_to_the_unique_step_bottom_face(tmp_path):
     project["instances"][0]["pose"]["rotation_xyzw"] = [0, 0, math.sqrt(0.5), math.sqrt(0.5)]
     projections, statuses = _step_dimension_annotations(project, step_shape)
     assert projections == []
-    assert "局部轴" in statuses["pocket-length"]
+    assert statuses["pocket-length"] == "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
 
 
 def test_duplicate_pocket_features_refuse_to_claim_the_same_step_bottom_face():
