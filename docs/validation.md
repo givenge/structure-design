@@ -727,3 +727,12 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **20 passed / 1 Starlette/httpx 弃用提醒 / 30.38s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-capsule-slot-final-2 backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 40.10s**；`git diff --check` 通过。
 - `.artifacts/pdf-qa/pytest-capsule-slot-final-2/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 为54页 A3（1190.88×841.68 pt，373,660 bytes）。`pdftotext -layout` 核对胶囊槽两实例的 `10 ±0.1 mm` 和 `STEP 切削宽度 4 mm`；渲染目视检查第41/42页，侧投影、公差、修订号、STEP SHA 和排版清楚。PDF/PNG/STEP 仅位于忽略的 `.artifacts/pdf-qa/`。
 - P7.4 保持 `[ ]`。胶囊槽仅支持无约束 XY 两半圆两直线、局部侧投影；含约束的非矩形 profile、多轮廓、倾斜实例和完整 GD&T 几何验算仍未完成。下一步评估含尺寸约束的单闭合 XY 直线多边形切削：要求 solver 最终 wire 逐边唯一匹配 STEP 平面侧壁，并按求解后轮廓回退重复目标。
+
+
+## 2026-10-22：P7.4 受约束 XY 多边形切削长度 STEP 映射（进行中）
+
+- 直线多边形 `feature.length` 不再要求草图无约束；始终从 solver 的唯一闭合 wire 取最终边，逐边匹配唯一 STEP 平面侧壁的法向、XY 包围范围、切深和面积。轮廓重复检测也对两份 sketch 分别运行 solver，并比较按边类型/几何端点规范化后的最终轮廓；不同 sketch ID 但同一求解后形状会回退到参数索引。
+- 单测通过长度约束将三角形来源底边从6 mm改到7 mm，再以 solver 最终 wire 建立测试 B-rep，确认切削长度投影唯一并确认不同 ID 的重复目标仅列索引。真实混合装配回归也把三角切口底边约束到7 mm，CAD worker/STEP/PDF 全链路中两个 CNC 实例（含45°副本）均生成 `10 ±0.1 mm` 切深与 `6 mm` 局部宽度投影；约束 schedule 输出7 mm，其他 D/profile/pocket/capsule 映射仍通过。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **20 passed / 1 Starlette/httpx 弃用提醒 / 30.14s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-constrained-polygon backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 40.44s**；`git diff --check` 通过。
+- `.artifacts/pdf-qa/pytest-constrained-polygon/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 为54页 A3（1190.88×841.68 pt，373,298 bytes）。文本检查第39/40页的两 CNC 三角切口 `10 ±0.1 mm`/`STEP 切削宽度 6 mm`，第50页列出约束底边7 mm；渲染目视检查第39/40页，两页投影框、尺寸/宽度、公差、修订号和 STEP SHA 清楚。PDF/PNG/STEP 均在忽略的 `.artifacts/pdf-qa/`。
+- P7.4 保持 `[ ]`。多边形尺寸约束只通过最终闭合 wire 和 STEP 侧壁核验；胶囊槽当前仍不接受约束。下一步评估约束胶囊槽，半圆/直边与 STEP 圆柱/平面侧壁必须逐项唯一匹配。

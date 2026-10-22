@@ -424,22 +424,31 @@ def test_duplicate_pocket_features_refuse_to_claim_the_same_step_bottom_face():
 def test_duplicate_polygon_sketch_features_refuse_to_claim_the_same_step_faces():
     stock = cq.Solid.makeBox(30, 30, 10, cq.Vector(-15, -15, -5))
     points = [(-12, 8), (-6, 8), (-6, 14)]
-    cutter = cq.Workplane("XY", origin=(0, 0, -5)).polyline(points).close().extrude(10).val()
+    entities = [
+        {"entity_id": "bottom", "type": "line", "start": list(points[0]), "end": list(points[1])},
+        {"entity_id": "right", "type": "line", "start": list(points[1]), "end": list(points[2])},
+        {"entity_id": "slope", "type": "line", "start": list(points[2]), "end": list(points[0])},
+    ]
+    constraints = [
+        {"constraint_id": "bottom-length", "kind": "length", "entity_ids": ["bottom"], "value": 7},
+        {"constraint_id": "join-right", "kind": "coincident", "entity_ids": ["bottom", "right"]},
+        {"constraint_id": "join-slope", "kind": "coincident", "entity_ids": ["right", "slope"]},
+        {"constraint_id": "join-bottom", "kind": "coincident", "entity_ids": ["slope", "bottom"]},
+    ]
+    sketch = {"sketch_id": "sketch-a", "name": "带约束三角切口", "plane": "XY",
+              "origin": [0, 0, -5], "entities": entities, "constraints": constraints}
+    from app.sketch_solver import solve_sketch
+    report, wires = solve_sketch(sketch, return_wires=True)
+    assert report["closed_wire_count"] == 1
+    cutter = cq.Solid.extrudeLinear(wires[0], [], cq.Vector(0, 0, 10)).translate((0, 0, -5))
     shape = stock.cut(cutter).clean()
     solid = shape.Solids()[0]
-    entities = [
-        {"entity_id": "bottom", "type": "line", "start": points[0], "end": points[1]},
-        {"entity_id": "right", "type": "line", "start": points[1], "end": points[2]},
-        {"entity_id": "slope", "type": "line", "start": points[2], "end": points[0]},
-    ]
     project = {
         "features": [{"feature_id": feature_id, "name": feature_id, "type": "cut",
                       "target_definition_id": "cnc-definition",
                       "parameters": {"sketch_id": sketch_id, "length": 10, "reverse": False}}
                      for feature_id, sketch_id in (("cut-a", "sketch-a"), ("cut-b", "sketch-b"))],
-        "sketches": [{"sketch_id": sketch_id, "plane": "XY", "origin": [0, 0, -5],
-                       "entities": [dict(item) for item in entities], "constraints": []}
-                      for sketch_id in ("sketch-a", "sketch-b")],
+        "sketches": [sketch, {**sketch, "sketch_id": "sketch-b", "name": "重复带约束三角切口"}],
         "instances": [{"instance_id": "cnc-1", "definition_id": "cnc-definition",
                        "pose": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]}}],
         "part_definitions": [{"definition_id": "cnc-definition", "manufacturing": {"process": "cnc"}}],
@@ -450,6 +459,18 @@ def test_duplicate_polygon_sketch_features_refuse_to_claim_the_same_step_faces()
         "drawing_annotations": [{"annotation_id": "triangle-length", "feature_id": "cut-a",
             "parameter": "length", "kind": "linear", "value": 0.1}],
     }
+    duplicate_feature = project["features"].pop()
+    duplicate_sketch = project["sketches"].pop()
+
+    projections, statuses = _step_dimension_annotations(project, shape)
+
+    assert len(projections) == 1
+    assert projections[0]["subshape_kind"] == "sketch-polygon-cut"
+    assert projections[0]["model_size"] == pytest.approx((10, 6))
+    assert statuses["triangle-length"] == "已唯一映射 1 个同版 STEP 子形状"
+
+    project["features"].append(duplicate_feature)
+    project["sketches"].append(duplicate_sketch)
 
     projections, statuses = _step_dimension_annotations(project, shape)
 

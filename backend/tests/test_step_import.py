@@ -469,10 +469,19 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         project = arc_cut.json()["project"]
         triangle_sketch = _tool(client, project["id"], "create_sketch", project["current_version"], {"sketch": {
             "sketch_id": "four-cnc-triangle-sketch", "name": "CNC 三角切口",
-            "plane": "XY", "origin": [0, 0, -5], "constraints": [], "entities": [
+            "plane": "XY", "origin": [0, 0, -5], "entities": [
                 {"entity_id": "triangle-bottom", "type": "line", "start": [-12, 8], "end": [-6, 8]},
                 {"entity_id": "triangle-right", "type": "line", "start": [-6, 8], "end": [-6, 14]},
                 {"entity_id": "triangle-slope", "type": "line", "start": [-6, 14], "end": [-12, 8]},
+            ], "constraints": [
+                {"constraint_id": "triangle-bottom-length", "kind": "length",
+                 "entity_ids": ["triangle-bottom"], "value": 7},
+                {"constraint_id": "triangle-join-right", "kind": "coincident",
+                 "entity_ids": ["triangle-bottom", "triangle-right"]},
+                {"constraint_id": "triangle-join-slope", "kind": "coincident",
+                 "entity_ids": ["triangle-right", "triangle-slope"]},
+                {"constraint_id": "triangle-join-bottom", "kind": "coincident",
+                 "entity_ids": ["triangle-slope", "triangle-bottom"]},
             ],
         }})
         assert triangle_sketch.status_code == 200, triangle_sketch.text

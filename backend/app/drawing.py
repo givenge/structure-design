@@ -975,11 +975,10 @@ def _sketch_rectangle_faces(solid, feature, sketch, instance, instances):
         ((line["start"], line["end"]) for line in profile))
 
 
-# shortcut: non-rectangular profiles stay unconstrained until constrained edge identity is verified.
+# shortcut: arc profiles keep their own face matcher until constrained curved edges are supported.
 def _sketch_polygon_faces(solid, feature, sketch, instance, instances):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     if (sketch.get("plane") != "XY" or len(profile) < 3
-            or sketch.get("constraints")
             or any(item.get("type") != "line" for item in profile)):
         return None
     from .sketch_solver import solve_sketch
@@ -1001,17 +1000,37 @@ def _sketch_polygon_faces(solid, feature, sketch, instance, instances):
 
 def _sketch_profile_signature(sketch):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
-    if (sketch.get("plane") != "XY" or sketch.get("constraints") or len(profile) < 3
+    if (sketch.get("plane") != "XY" or len(profile) < 3
             or any(item.get("type") not in ("line", "arc") for item in profile)):
+        return None
+    from .sketch_solver import solve_sketch
+    report, wires = solve_sketch(sketch, return_wires=True)
+    if report["closed_wire_count"] != 1 or len(wires) != 1:
         return None
     origin = sketch.get("origin", [0, 0, 0])
     edges = []
-    for item in profile:
-        point = lambda value: (origin[0] + value[0], origin[1] + value[1], origin[2])
-        endpoints = tuple(sorted((point(item["start"]), point(item["end"]))))
-        edges.append((item["type"], endpoints,
-                      point(item["through"]) if item["type"] == "arc" else ()))
-    return tuple(sorted(edges))
+    for edge in wires[0].Edges():
+        if edge.geomType() == "LINE":
+            points = (edge.startPoint(), edge.endPoint())
+            endpoints = tuple(sorted(tuple(round(value, 7) for value in
+                                           (origin[0] + point.x, origin[1] + point.y, origin[2]))
+                                         for point in points))
+            edges.append(("line", endpoints))
+        elif edge.geomType() == "CIRCLE":
+            geometry = _sketch_arc_edge_geometry(edge)
+            if geometry is None:
+                return None
+            cx, cy, radius, _, _ = geometry
+            point_signature = lambda point: tuple(round(value, 7) for value in
+                                                   (origin[0] + point.x, origin[1] + point.y, origin[2]))
+            endpoints = tuple(sorted(point_signature(point) for point in
+                                     (edge.startPoint(), edge.endPoint())))
+            edges.append(("arc", endpoints, point_signature(edge.positionAt(0.5)),
+                          tuple(round(value, 7) for value
+                                in (origin[0] + cx, origin[1] + cy, origin[2], radius))))
+        else:
+            return None
+    return tuple(sorted(edges)) if len(edges) == len(profile) else None
 
 
 def _duplicate_profile_feature(features, sketches, feature):
