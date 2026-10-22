@@ -386,16 +386,32 @@ def _step_solid_matches_part(solid, part):
         for a, b in zip(actual[side], expected[side])) for side in ("min", "max"))
 
 
-def _pocket_bottom_face(solid, part, parameters):
+def _pocket_bottom_geometry(local_bbox, parameters, transform, parameter):
+    radius = parameters["corner_radius"]
+    x = local_bbox["min"][0] + parameters["x"]
+    y = local_bbox["min"][1] + parameters["y"]
+    z = local_bbox["max"][2] - parameters["depth"]
+    core = ((x + radius, y + radius), (x + parameters["length"] - radius, y + radius),
+            (x + radius, y + parameters["width"] - radius),
+            (x + parameters["length"] - radius, y + parameters["width"] - radius))
+    world_core = [_instance_point((point[0], point[1], z), transform) for point in core]
+    expected = (min(point[0] for point in world_core) - radius,
+                min(point[1] for point in world_core) - radius,
+                z + transform[3],
+                max(point[0] for point in world_core) + radius,
+                max(point[1] for point in world_core) + radius)
+    if parameter == "length":
+        points = ((x, y + parameters["width"] / 2, z),
+                  (x + parameters["length"], y + parameters["width"] / 2, z))
+    else:
+        points = ((x + parameters["length"] / 2, y, z),
+                  (x + parameters["length"] / 2, y + parameters["width"], z))
+    return expected, tuple(_instance_point(point, transform)[:2] for point in points)
+
+
+def _pocket_bottom_face(solid, expected, parameters):
     if math.isclose(parameters["length"], parameters["width"], rel_tol=0, abs_tol=1e-4):
         return None
-    part_box = part["bbox"]
-    expected = (
-        part_box["min"][0] + parameters["x"], part_box["min"][1] + parameters["y"],
-        part_box["max"][2] - parameters["depth"],
-        part_box["min"][0] + parameters["x"] + parameters["length"],
-        part_box["min"][1] + parameters["y"] + parameters["width"],
-    )
     radius = parameters["corner_radius"]
     expected_area = (parameters["length"] * parameters["width"]
                      - (4 - math.pi) * radius ** 2)
@@ -419,22 +435,26 @@ def _pocket_bottom_face(solid, part, parameters):
     return matches[0] if len(matches) == 1 else None
 
 
-def _counterbore_cylinder_face(solid, part, parameters, parameter):
+def _counterbore_cylinder_face(solid, local_bbox, parameters, parameter, transform):
     counterbore = parameters["counterbore_diameter"] > 0
     if parameter in ("counterbore_diameter", "counterbore_depth") and not counterbore:
         return None
     radius = (parameters["hole_diameter"] if parameter == "hole_diameter"
               else parameters["counterbore_diameter"]) / 2
-    top = part["bbox"]["max"][2]
-    x = part["bbox"]["min"][0] + parameters["x"]
-    y = part["bbox"]["min"][1] + parameters["y"]
+    top = local_bbox["max"][2]
+    x = local_bbox["min"][0] + parameters["x"]
+    y = local_bbox["min"][1] + parameters["y"]
     zmin = top - parameters["depth"]
     zmax = top - parameters["counterbore_depth"] if counterbore else top
     if parameter != "hole_diameter":
         zmin = top - parameters["counterbore_depth"]
         zmax = top
+    world_center = _instance_point((x, y, top), transform)
+    zmin += transform[3]
+    zmax += transform[3]
     height = zmax - zmin
-    expected = (x - radius, y - radius, zmin, x + radius, y + radius, zmax)
+    expected = (world_center[0] - radius, world_center[1] - radius, zmin,
+                world_center[0] + radius, world_center[1] + radius, zmax)
     matches = []
     for face in solid.Faces():
         if face.geomType() != "CYLINDER":
@@ -889,7 +909,8 @@ def _step_dimension_annotations(project, step_shape):
                         reason = "仅参数索引：实例姿态不是可映射的纯 Z 轴旋转"
                         break
                     if (abs(math.remainder(transform[0], 2 * math.pi)) > 1e-8
-                            and not (is_sketch_cut and sketch_constraint is not None)):
+                            and not (is_pocket or is_counterbore
+                                     or is_sketch_cut and sketch_constraint is not None)):
                         reason = "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
                         break
                     matches = [(index, solid) for index, solid in enumerate(solids)
@@ -904,19 +925,25 @@ def _step_dimension_annotations(project, step_shape):
                     bbox = part["bbox"]
                     spans = [bbox["max"][axis] - bbox["min"][axis] for axis in range(3)]
                     subshape = solid
+                    local_bbox = part.get("local_bbox") if is_pocket or is_counterbore else None
+                    if (is_pocket or is_counterbore) and local_bbox is None:
+                        reason = "仅参数索引：同版 STEP 零件没有局部加工边界"
+                        break
                     if is_pocket:
                         parameters = feature["parameters"]
                         if _duplicate_feature(features.values(), feature,
                                               ("x", "y", "length", "width", "depth", "corner_radius")):
                             reason = "仅参数索引：多个腔槽特征对应同一 STEP 底面"
                             break
-                        subshape = _pocket_bottom_face(solid, part, parameters)
+                        expected, constraint_points = _pocket_bottom_geometry(
+                            local_bbox, parameters, transform, parameter)
+                        subshape = _pocket_bottom_face(solid, expected, parameters)
                         if subshape is None:
                             reason = "仅参数索引：腔槽底面不能唯一映射到 STEP 平面"
                             break
                         axis = 0 if parameter == "length" else 1
                         direction, view_name = (0, 0, 1), "俯视 / XY 腔槽底面"
-                        model_size = (parameters["length"], parameters["width"])
+                        model_size = (expected[3] - expected[0], expected[4] - expected[1])
                     elif is_counterbore:
                         parameters = feature["parameters"]
                         if _duplicate_feature(features.values(), feature, (
@@ -924,15 +951,17 @@ def _step_dimension_annotations(project, step_shape):
                             reason = "仅参数索引：多个沉孔特征对应同一 STEP 圆柱面"
                             break
                         if parameter == "depth":
-                            faces = [_counterbore_cylinder_face(solid, part, parameters, "hole_diameter")]
+                            faces = [_counterbore_cylinder_face(
+                                solid, local_bbox, parameters, "hole_diameter", transform)]
                             counterbore_face = _counterbore_cylinder_face(
-                                solid, part, parameters, "counterbore_diameter")
+                                solid, local_bbox, parameters, "counterbore_diameter", transform)
                             if counterbore_face is not None:
                                 faces.append(counterbore_face)
                             faces = [face for face in faces if face is not None]
                             subshape = cq.Compound.makeCompound(faces) if faces else None
                         else:
-                            subshape = _counterbore_cylinder_face(solid, part, parameters, parameter)
+                            subshape = _counterbore_cylinder_face(
+                                solid, local_bbox, parameters, parameter, transform)
                         if subshape is None:
                             reason = "仅参数索引：沉孔圆柱面不能唯一映射到 STEP 圆柱"
                             break
@@ -1140,7 +1169,8 @@ def _step_dimension_annotations(project, step_shape):
                     staged.append((solid_index, {
                         "annotation": projection_annotation, "feature": feature, "part": part,
                         "sketch_constraint": sketch_constraint,
-                        **({"constraint_points": constraint_points} if sketch_constraint is not None
+                        **({"constraint_points": constraint_points} if is_pocket
+                           or sketch_constraint is not None
                            and (sketch_constraint.get("kind") == "distance"
                                 or subshape_kind == "sketch-rect-length") else {}),
                         **({"angle_geometry": angle_geometry} if sketch_constraint is not None
@@ -1503,7 +1533,8 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
                   f"{constraint['entity_ids'][0]} 长度 {value:g} ±{annotation['value']:g} mm")
     radius_detail = detail.get("subshape_kind") in ("sketch-hole-radius", "sketch-arc-radius")
-    distance_detail = detail.get("subshape_kind") in ("sketch-rect-distance", "sketch-rect-length")
+    distance_detail = detail.get("subshape_kind") in (
+        "sketch-rect-distance", "sketch-rect-length", "pocket-bottom")
     angle_detail = detail.get("subshape_kind") == "sketch-rect-angle"
     orientation_detail = detail.get("subshape_kind") == "sketch-rect-orientation"
     arc_angle_detail = detail.get("subshape_kind") == "sketch-arc-angle"

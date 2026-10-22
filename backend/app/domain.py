@@ -184,6 +184,7 @@ class GeometryPart(StrictModel):
     volume_mm3: float = Field(ge=0)
     solid_count: int = Field(default=1, ge=0)
     mass_properties: MassProperties | None = None
+    local_bbox: BoundingBox | None = None
 
 
 class ExactGeometry(StrictModel):

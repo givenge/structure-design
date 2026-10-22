@@ -85,6 +85,9 @@ def test_import_preserves_step_tree_geometry_name_and_original_file(tmp_path):
 
         parts = {item["name"]: item for item in project["geometry"]["parts"]}
         assert set(parts) == {"齿轮", "轴"}
+        assert parts["齿轮"]["local_bbox"] == {
+            "min": [-5, -10, -15], "max": [5, 10, 15],
+        }
         assert parts["齿轮"]["bbox"]["min"] == pytest.approx([100, -10, -15])
         assert parts["齿轮"]["bbox"]["max"] == pytest.approx([110, 10, 15])
         assert project["geometry"]["exact"]["solid_count"] == 2
@@ -599,17 +602,27 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 16, projection_status
+        assert len(projection_pages) == 20, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
         }
         assert {item["part"]["part_id"] for item in projection_pages} == cnc_instance_ids
         assert {item["feature"]["feature_id"] for item in projection_pages} == {
-            "four-cnc-sketch-hole", "four-cnc-rectangle-cut", "four-cnc-d-profile-cut",
+            "four-cnc-pocket", "four-cnc-counterbore", "four-cnc-sketch-hole",
+            "four-cnc-rectangle-cut", "four-cnc-d-profile-cut",
         }
-        assert projection_status["four-cnc-pocket-length"] == "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
-        assert projection_status["four-cnc-counterbore-depth"] == "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
+        assert projection_status["four-cnc-pocket-length"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-counterbore-depth"] == "已唯一映射 2 个同版 STEP 子形状"
+        pocket_pages = [item for item in projection_pages
+                        if item["feature"]["feature_id"] == "four-cnc-pocket"]
+        assert len(pocket_pages) == 2
+        assert all(math.dist(*item["constraint_points"]) == pytest.approx(8)
+                   for item in pocket_pages)
+        counterbore_pages = [item for item in projection_pages
+                             if item["feature"]["feature_id"] == "four-cnc-counterbore"]
+        assert len(counterbore_pages) == 2
+        assert all(item["subshape_kind"] == "counterbore-depth" for item in counterbore_pages)
         sketch_holes = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-sketch-hole"]
         assert len(sketch_holes) == 2

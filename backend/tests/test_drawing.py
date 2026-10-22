@@ -333,7 +333,8 @@ def test_cnc_pocket_dimensions_map_to_the_unique_step_bottom_face(tmp_path):
         "part_id": "cnc-1", "feature_ids": ["pocket"], "name": "CNC 件",
         "kind": "manufactured", "bbox": {
             "min": [10, 20, 30], "max": [60, 60, 50],
-        }, "volume_mm3": solid.Volume(), "solid_count": 1,
+        }, "local_bbox": {"min": [10, 20, 30], "max": [60, 60, 50]},
+        "volume_mm3": solid.Volume(), "solid_count": 1,
     }
     pocket = {
         "feature_id": "pocket", "name": "顶面腔槽", "type": "pocket",
@@ -374,9 +375,16 @@ def test_cnc_pocket_dimensions_map_to_the_unique_step_bottom_face(tmp_path):
     finally:
         plt.close(fig)
     project["instances"][0]["pose"]["rotation_xyzw"] = [0, 0, math.sqrt(0.5), math.sqrt(0.5)]
+    step_shape = step_shape.rotate((0, 0, 0), (0, 0, 1), 90)
+    rotated = step_shape.Solids()[0]
+    box = rotated.BoundingBox()
+    part["bbox"] = {"min": [box.xmin, box.ymin, box.zmin],
+                    "max": [box.xmax, box.ymax, box.zmax]}
     projections, statuses = _step_dimension_annotations(project, step_shape)
-    assert projections == []
-    assert statuses["pocket-length"] == "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
+    assert len(projections) == 2
+    assert all(item["model_size"] == pytest.approx((10, 8)) for item in projections)
+    assert {round(math.dist(*item["constraint_points"])) for item in projections} == {8, 10}
+    assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
 
 
 def test_duplicate_pocket_features_refuse_to_claim_the_same_step_bottom_face():
@@ -396,6 +404,7 @@ def test_duplicate_pocket_features_refuse_to_claim_the_same_step_bottom_face():
         "geometry": {"parts": [{"part_id": "cnc-1", "feature_ids": ["pocket-a", "pocket-b"],
             "name": "CNC 件", "kind": "manufactured", "bbox": {
                 "min": [0, 0, 0], "max": [50, 40, 20]},
+            "local_bbox": {"min": [0, 0, 0], "max": [50, 40, 20]},
             "volume_mm3": solid.Volume(), "solid_count": 1}]},
         "drawing_annotations": [{"annotation_id": "pocket-a-length", "feature_id": "pocket-a",
             "parameter": "length", "kind": "linear", "value": 0.1}],
@@ -419,7 +428,8 @@ def test_cnc_counterbore_dimensions_map_to_unique_step_cylinder_faces(tmp_path):
         "part_id": "cnc-1", "feature_ids": ["counterbore"], "name": "CNC 件",
         "kind": "manufactured", "bbox": {
             "min": [10, 20, 30], "max": [60, 60, 50],
-        }, "volume_mm3": solid.Volume(), "solid_count": 1,
+        }, "local_bbox": {"min": [10, 20, 30], "max": [60, 60, 50]},
+        "volume_mm3": solid.Volume(), "solid_count": 1,
     }
     feature = {
         "feature_id": "counterbore", "name": "安装沉孔", "type": "counterbore",
@@ -455,6 +465,28 @@ def test_cnc_counterbore_dimensions_map_to_unique_step_cylinder_faces(tmp_path):
         pdf_path = tmp_path / "counterbore-depth-projection.pdf"
         fig.savefig(pdf_path)
         assert pdf_path.read_bytes().startswith(b"%PDF-")
+    finally:
+        plt.close(fig)
+
+    project["instances"][0]["pose"] = {
+        "translation_mm": [100, 200, 5],
+        "rotation_xyzw": [0, 0, math.sin(math.pi / 8), math.cos(math.pi / 8)],
+    }
+    step_shape = step_shape.rotate((0, 0, 0), (0, 0, 1), 45).translate((100, 200, 5))
+    rotated = step_shape.Solids()[0]
+    box = rotated.BoundingBox()
+    part["bbox"] = {"min": [box.xmin, box.ymin, box.zmin],
+                    "max": [box.xmax, box.ymax, box.zmax]}
+    projections, statuses = _step_dimension_annotations(project, step_shape)
+    assert len(projections) == 4
+    assert [item["model_size"] for item in projections] == [(8, 4), (4, 10), (4, 10), (12, 10)]
+    assert all(item["subshape_kind"] == "counterbore-cylinder" for item in projections[:3])
+    assert projections[3]["subshape_kind"] == "counterbore-depth"
+    assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
+    fig = _draw_step_dimension_page(projections[3], _font(), project, "a" * 64)
+    try:
+        fig.canvas.draw()
+        assert any(item.get_text() == "安装沉孔.深度 12 ±0.1 mm" for item in fig.axes[0].texts)
     finally:
         plt.close(fig)
 

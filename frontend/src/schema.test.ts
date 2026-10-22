@@ -216,6 +216,13 @@ describe("versioned CAD response boundary", () => {
     project.geometry!.parts[0].mass_properties.inertia_tensor_mm5[0][1] = 0.5;
     expect(() => parseProject(project)).toThrow("惯量矩阵必须对称");
   });
+  it("preserves an imported part's local CAD bounds", () => {
+    const project = projectFixture();
+    project.geometry!.parts[0].local_bbox = { min: [12, 20, 5], max: [42, 50, 25] };
+    expect(parseProject(project).geometry?.parts[0].local_bbox).toEqual({
+      min: [12, 20, 5], max: [42, 50, 25],
+    });
+  });
   it("parses version-bound Chrono trajectories and rejects mixed result versions", () => {
     const vector = [0, 0, 0] as [number, number, number];
     const state = {

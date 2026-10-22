@@ -1771,6 +1771,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     raise GeometryFailure("assembly_resource_limit: preview geometry exceeds 100,000 faces")
                 source_features = [active_id] + [feature["feature_id"] for feature in targeted_features.get(definition_id, [])]
                 record = _part(placed, active_id, instance["name"], part_kind, source_features)
+                record["local_bbox"] = _bbox(source_shape)
                 parts.append(record)
                 part_shapes.append(placed)
                 if part_kind in ("manufactured", "purchased"):

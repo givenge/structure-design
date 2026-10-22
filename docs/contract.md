@@ -192,7 +192,7 @@ P2.2 的 `create_feature` 当前支持：
 
 SketchSolveReport：`sketch_id`, `plane`, `origin`, `status`（fully_constrained / underconstrained / contradictory / invalid_geometry）, `degrees_of_freedom`, `entity_count`, `constraint_count`, `wire_count`, `closed_wire_count`, `diagnostics`。只有冲突或无效几何会拒绝项目提交；欠约束与开放轮廓明确报告，不伪装为可拉伸的封闭轮廓。
 
-Part: `part_id`, `feature_ids`, `name`, `kind`（manufactured / envelope）, `bbox: {min,max}`, `mesh: {vertices: number[], triangles: number[]}`, `volume_mm3`，以及可用时的精确 CAD `mass_properties: {center_of_mass_mm, inertia_tensor_mm5}`。惯量矩阵为关于质心、当前几何坐标轴的纯几何体积惯量（mm⁵），不包含材料密度；动力学输入还需使用同版零件材料快照换算 SI 质量和惯量。
+Part: `part_id`, `feature_ids`, `name`, `kind`（manufactured / purchased / envelope）, `bbox: {min,max}`（当前项目坐标），STEP 导入实体另有 `local_bbox: {min,max} | null`（来源局部坐标），`mesh: {vertices: number[], triangles: number[]}`, `volume_mm3`，以及可用时的精确 CAD `mass_properties: {center_of_mass_mm, inertia_tensor_mm5}`。CNC 局部特征标注用同版 `local_bbox` 和实例位姿还原参数位置。惯量矩阵为关于质心、当前几何坐标轴的纯几何体积惯量（mm⁵），不包含材料密度；动力学输入还需使用同版零件材料快照换算 SI 质量和惯量。
 
 `output_dir/model.step` 与 `output_dir/model.stl` 只导出制造零件，不包含器件包络。孔柱/加强筋与下壳融合，开孔从下壳切除。器件各自有独立的 mesh；预览网格必须由真实 CAD 实体离散获得。
 

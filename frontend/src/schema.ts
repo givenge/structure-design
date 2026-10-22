@@ -136,6 +136,7 @@ export const partSchema = z.object({
   name: z.string(),
   kind: z.enum(["manufactured", "purchased", "envelope"]),
   bbox: box,
+  local_bbox: box.nullable().optional(),
   mesh: meshSchema,
   volume_mm3: number.optional(),
   solid_count: z.number().int().nonnegative().default(1),
