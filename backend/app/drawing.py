@@ -575,6 +575,22 @@ def _sketch_hole_face(solid, feature, sketch, instance, instances):
     return matches[0] if len(matches) == 1 else None
 
 
+def _sketch_arc_edge_geometry(edge):
+    if edge.geomType() != "CIRCLE":
+        return None
+    circle = edge._geomAdaptor().Circle()
+    center, radius = circle.Location(), circle.Radius()
+    cx, cy = center.X(), center.Y()
+    first, middle, last = edge.startPoint(), edge.positionAt(0.5), edge.endPoint()
+    start = math.atan2(first.y - cy, first.x - cx)
+    mid = math.atan2(middle.y - cy, middle.x - cx)
+    end = math.atan2(last.y - cy, last.x - cx)
+    ccw_sweep = (end - start) % (2 * math.pi)
+    through_ccw = (mid - start) % (2 * math.pi)
+    sweep = ccw_sweep if through_ccw <= ccw_sweep + 1e-9 else ccw_sweep - 2 * math.pi
+    return cx, cy, radius, start, sweep
+
+
 def _sketch_arc_constraint_geometry(sketch, constraint):
     if sketch.get("plane") != "XY" or constraint.get("kind") not in ("radius", "arc_angle"):
         return None
@@ -607,17 +623,10 @@ def _sketch_arc_constraint_geometry(sketch, constraint):
     arcs = [edge for edge in wires[0].Edges() if edge.geomType() == "CIRCLE"]
     if len(arcs) != 1:
         return None
-    edge = arcs[0]
-    circle = edge._geomAdaptor().Circle()
-    center, radius = circle.Location(), circle.Radius()
-    cx, cy = center.X(), center.Y()
-    first, middle, last = edge.startPoint(), edge.positionAt(0.5), edge.endPoint()
-    start = math.atan2(first.y - cy, first.x - cx)
-    mid = math.atan2(middle.y - cy, middle.x - cx)
-    end = math.atan2(last.y - cy, last.x - cx)
-    ccw_sweep = (end - start) % (2 * math.pi)
-    through_ccw = (mid - start) % (2 * math.pi)
-    sweep = ccw_sweep if through_ccw <= ccw_sweep + 1e-9 else ccw_sweep - 2 * math.pi
+    geometry = _sketch_arc_edge_geometry(arcs[0])
+    if geometry is None:
+        return None
+    cx, cy, radius, start, sweep = geometry
     if any(not math.isclose(radius, item["value"], rel_tol=1e-7, abs_tol=1e-4)
            for item in dimensions if item["kind"] == "radius"):
         return None
@@ -638,11 +647,7 @@ def _arc_bounds(cx, cy, radius, start, sweep):
     return min(x for x, _ in points), min(y for _, y in points), max(x for x, _ in points), max(y for _, y in points)
 
 
-def _sketch_arc_cylinder_face(solid, feature, sketch, instance, instances, constraint):
-    geometry = _sketch_arc_constraint_geometry(sketch, constraint)
-    transform = _instance_transform(instance, instances)
-    if geometry is None or transform is None:
-        return None
+def _sketch_arc_step_face(solid, feature, sketch, transform, geometry):
     cx, cy, radius, start, sweep = geometry
     origin = sketch.get("origin", [0, 0, 0])
     cx, cy, z_start = _instance_point((origin[0] + cx, origin[1] + cy, origin[2]), transform)
@@ -675,6 +680,14 @@ def _sketch_arc_cylinder_face(solid, feature, sketch, instance, instances, const
     if len(matches) != 1:
         return None
     return matches[0], (cx, cy, radius, start, sweep), (xmax - xmin, ymax - ymin)
+
+
+def _sketch_arc_cylinder_face(solid, feature, sketch, instance, instances, constraint):
+    geometry = _sketch_arc_constraint_geometry(sketch, constraint)
+    transform = _instance_transform(instance, instances)
+    if geometry is None or transform is None:
+        return None
+    return _sketch_arc_step_face(solid, feature, sketch, transform, geometry)
 
 
 def _sketch_arc_chord_side_faces(solid, feature, sketch, instance, instances):
@@ -723,6 +736,75 @@ def _sketch_arc_chord_side_faces(solid, feature, sketch, instance, instances):
         return None
     _, ymin, _, ymax = _arc_bounds(cx, cy, radius, start, sweep)
     return cq.Compound.makeCompound([arc_face, faces[0]]), (feature["parameters"]["length"], ymax - ymin)
+
+
+# shortcut: keep capsule targets unconstrained until duplicate checks use solver-resolved profile identity.
+def _sketch_capsule_cut_faces(solid, feature, sketch, instance, instances):
+    profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
+    if (sketch.get("plane") != "XY" or sketch.get("constraints") or len(profile) != 4
+            or sum(item.get("type") == "arc" for item in profile) != 2
+            or sum(item.get("type") == "line" for item in profile) != 2):
+        return None
+    from .sketch_solver import solve_sketch
+    report, wires = solve_sketch(sketch, return_wires=True)
+    if report["closed_wire_count"] != 1 or len(wires) != 1:
+        return None
+    edges = wires[0].Edges()
+    arcs = [edge for edge in edges if edge.geomType() == "CIRCLE"]
+    lines = [edge for edge in edges if edge.geomType() == "LINE"]
+    if len(edges) != 4 or len(arcs) != 2 or len(lines) != 2:
+        return None
+    geometries = [_sketch_arc_edge_geometry(edge) for edge in arcs]
+    if any(geometry is None for geometry in geometries):
+        return None
+    first, second = geometries
+    center_delta = (second[0] - first[0], second[1] - first[1])
+    center_distance = math.hypot(*center_delta)
+    if (center_distance <= 1e-7
+            or not math.isclose(first[2], second[2], rel_tol=1e-7, abs_tol=1e-4)
+            or any(not math.isclose(abs(geometry[4]), math.pi, rel_tol=1e-7, abs_tol=1e-5)
+                   for geometry in geometries)):
+        return None
+    arc_ends = [(edge.startPoint(), edge.endPoint()) for edge in arcs]
+    matched_ends = []
+    line_edges = []
+    for edge in lines:
+        start, end = edge.startPoint(), edge.endPoint()
+        arc_ids = []
+        for point in (start, end):
+            matches = [(arc_index, end_index) for arc_index, ends in enumerate(arc_ends)
+                       for end_index, arc_end in enumerate(ends)
+                       if math.hypot(point.x - arc_end.x, point.y - arc_end.y) <= 1e-6]
+            if len(matches) != 1:
+                return None
+            arc_ids.append(matches[0][0])
+            matched_ends.append(matches[0])
+        line_delta = (end.x - start.x, end.y - start.y)
+        if (arc_ids[0] == arc_ids[1]
+                or not math.isclose(math.hypot(*line_delta), center_distance,
+                                    rel_tol=1e-7, abs_tol=1e-4)
+                or abs(line_delta[0] * center_delta[1] - line_delta[1] * center_delta[0])
+                > 1e-7 * center_distance * math.hypot(*line_delta)):
+            return None
+        line_edges.append(((start.x, start.y), (end.x, end.y)))
+    if len(set(matched_ends)) != 4:
+        return None
+    transform = _instance_transform(instance, instances)
+    if transform is None:
+        return None
+    arc_faces = [_sketch_arc_step_face(solid, feature, sketch, transform, geometry)
+                 for geometry in geometries]
+    line_faces = _sketch_profile_faces(solid, feature, sketch, transform, line_edges)
+    if any(mapped is None for mapped in arc_faces) or line_faces is None:
+        return None
+    faces = [mapped[0] for mapped in arc_faces] + line_faces
+    origin = sketch.get("origin", [0, 0, 0])
+    bounds = [_arc_bounds(*geometry) for geometry in geometries]
+    bounds.extend((min(start[0], end[0]), min(start[1], end[1]),
+                   max(start[0], end[0]), max(start[1], end[1]))
+                  for start, end in line_edges)
+    width = max(bound[3] for bound in bounds) - min(bound[1] for bound in bounds)
+    return cq.Compound.makeCompound(faces), (feature["parameters"]["length"], width)
 
 
 def _sketch_distance_points(sketch, constraint):
@@ -917,26 +999,25 @@ def _sketch_polygon_faces(solid, feature, sketch, instance, instances):
     return (faces, max(y_values) - min(y_values)) if faces is not None else None
 
 
-def _sketch_polygon_signature(sketch):
+def _sketch_profile_signature(sketch):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     if (sketch.get("plane") != "XY" or sketch.get("constraints") or len(profile) < 3
-            or any(item.get("type") != "line" for item in profile)):
+            or any(item.get("type") not in ("line", "arc") for item in profile)):
         return None
     origin = sketch.get("origin", [0, 0, 0])
     edges = []
     for item in profile:
-        endpoints = tuple(sorted((
-            (origin[0] + item["start"][0], origin[1] + item["start"][1], origin[2]),
-            (origin[0] + item["end"][0], origin[1] + item["end"][1], origin[2]),
-        )))
-        edges.append(endpoints)
+        point = lambda value: (origin[0] + value[0], origin[1] + value[1], origin[2])
+        endpoints = tuple(sorted((point(item["start"]), point(item["end"]))))
+        edges.append((item["type"], endpoints,
+                      point(item["through"]) if item["type"] == "arc" else ()))
     return tuple(sorted(edges))
 
 
-def _duplicate_polygon_feature(features, sketches, feature):
+def _duplicate_profile_feature(features, sketches, feature):
     parameters = feature.get("parameters") or {}
     sketch = sketches.get(parameters.get("sketch_id"))
-    signature = _sketch_polygon_signature(sketch) if sketch else None
+    signature = _sketch_profile_signature(sketch) if sketch else None
     if signature is None:
         return False
     return any(item["feature_id"] != feature["feature_id"]
@@ -944,7 +1025,7 @@ def _duplicate_polygon_feature(features, sketches, feature):
                and item.get("target_definition_id") == feature.get("target_definition_id")
                and (item.get("parameters") or {}).get("length") == parameters.get("length")
                and (item.get("parameters") or {}).get("reverse", False) == parameters.get("reverse", False)
-               and _sketch_polygon_signature(sketches.get((item.get("parameters") or {}).get("sketch_id")))
+               and _sketch_profile_signature(sketches.get((item.get("parameters") or {}).get("sketch_id")))
                == signature for item in features)
 
 
@@ -1298,6 +1379,20 @@ def _step_dimension_annotations(project, step_shape):
                             subshape_kind = "sketch-hole-wall"
                             view_name = "侧视 / YZ 圆孔壁"
                         elif (sketch_constraint is None
+                              and sum(item.get("type") == "arc" and not item.get("construction")
+                                      for item in sketch["entities"]) == 2):
+                            if _duplicate_profile_feature(features.values(), sketches, feature):
+                                reason = "仅参数索引：不同草图引用同一 STEP 胶囊槽切削侧壁"
+                                break
+                            mapped = _sketch_capsule_cut_faces(
+                                solid, feature, sketch, instances.get(part.get("part_id"), {}), instances)
+                            if mapped is None:
+                                reason = "仅参数索引：胶囊槽弧壁和直壁不能唯一映射到 STEP"
+                                break
+                            subshape, model_size = mapped
+                            subshape_kind = "sketch-capsule-cut"
+                            view_name = "侧视 / YZ 胶囊槽切削壁"
+                        elif (sketch_constraint is None
                               and any(item.get("type") == "arc" and not item.get("construction")
                                       for item in sketch["entities"])):
                             mapped = _sketch_arc_chord_side_faces(
@@ -1319,7 +1414,7 @@ def _step_dimension_annotations(project, step_shape):
                                 subshape_kind = "sketch-rect-cut"
                                 view_name = "侧视 / YZ 矩形切削壁"
                             else:
-                                if _duplicate_polygon_feature(features.values(), sketches, feature):
+                                if _duplicate_profile_feature(features.values(), sketches, feature):
                                     reason = "仅参数索引：不同草图引用同一 STEP 多边形切削侧壁"
                                     break
                                 mapped = _sketch_polygon_faces(
@@ -1751,7 +1846,8 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         horizontal = target if detail["axis"] == 0 else f"STEP 外形 X {detail['model_size'][0]:g} mm"
         vertical = target if detail["axis"] == 1 else f"STEP 外形 Y {detail['model_size'][1]:g} mm"
     elif detail.get("subshape_kind") in (
-            "sketch-hole-wall", "sketch-rect-cut", "sketch-arc-cut", "sketch-polygon-cut"):
+            "sketch-hole-wall", "sketch-rect-cut", "sketch-arc-cut", "sketch-polygon-cut",
+            "sketch-capsule-cut"):
         vertical = (f"STEP 圆孔直径 Ø{detail['model_size'][1]:g} mm"
                     if detail["subshape_kind"] == "sketch-hole-wall"
                     else f"STEP 切削宽度 {detail['model_size'][1]:g} mm")

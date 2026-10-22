@@ -485,6 +485,27 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         }})
         assert triangle_cut.status_code == 200, triangle_cut.text
         project = triangle_cut.json()["project"]
+        capsule_sketch = _tool(client, project["id"], "create_sketch", project["current_version"], {"sketch": {
+            "sketch_id": "four-cnc-capsule-sketch", "name": "CNC 胶囊槽",
+            "plane": "XY", "origin": [0, 0, -5], "constraints": [], "entities": [
+                {"entity_id": "capsule-top", "type": "line", "start": [-1, -5], "end": [1, -5]},
+                {"entity_id": "capsule-right", "type": "arc", "start": [1, -5],
+                 "through": [3, -7], "end": [1, -9]},
+                {"entity_id": "capsule-bottom", "type": "line", "start": [1, -9], "end": [-1, -9]},
+                {"entity_id": "capsule-left", "type": "arc", "start": [-1, -9],
+                 "through": [-3, -7], "end": [-1, -5]},
+            ],
+        }})
+        assert capsule_sketch.status_code == 200, capsule_sketch.text
+        project = capsule_sketch.json()["project"]
+        capsule_cut = _tool(client, project["id"], "create_feature", project["current_version"], {"feature": {
+            "feature_id": "four-cnc-capsule-cut", "name": "CNC 胶囊槽", "type": "cut",
+            "parameters": {"sketch_id": "four-cnc-capsule-sketch", "length": 10,
+                           "reverse": False},
+            "depends_on": [], "target_definition_id": cnc["definition_id"],
+        }})
+        assert capsule_cut.status_code == 200, capsule_cut.text
+        project = capsule_cut.json()["project"]
         version = project["current_version"]
         blank = _tool(client, project["id"], "create_feature", version, {"feature": {
             "feature_id": "four-sheet-blank", "name": "显式钣金平板", "type": "sheet_blank",
@@ -582,6 +603,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "parameter": "length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-capsule-length", "feature_id": "four-cnc-capsule-cut",
+             "parameter": "length", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
             {"annotation_id": "four-cnc-arc-radius", "sketch_id": "four-cnc-arc-sketch",
              "constraint_id": "arc-radius", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
@@ -635,8 +660,11 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         drawing_step = cq.importers.importStep(str(
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
+        missing_projections = {key: value for key, value in projection_status.items()
+                               if not value.startswith("已唯一映射")}
+        assert not missing_projections, missing_projections
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 32, projection_status
+        assert len(projection_pages) == 34, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -645,6 +673,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert {item["feature"]["feature_id"] for item in projection_pages} == {
             "four-cnc-pocket", "four-cnc-counterbore", "four-cnc-sketch-hole",
             "four-cnc-rectangle-cut", "four-cnc-d-profile-cut", "four-cnc-triangle-cut",
+            "four-cnc-capsule-cut",
         }
         assert projection_status["four-cnc-pocket-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-pocket-width"] == "已唯一映射 2 个同版 STEP 子形状"
@@ -654,6 +683,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert projection_status["four-cnc-rectangle-cut-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-d-profile-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-triangle-length"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-capsule-length"] == "已唯一映射 2 个同版 STEP 子形状"
         pocket_pages = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-pocket"
                         and item["annotation"]["parameter"] in ("length", "width")]
@@ -806,6 +836,20 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             assert "STEP 切削宽度 6 mm" in labels
         finally:
             plt.close(triangle_fig)
+        capsule_lengths = [item for item in projection_pages
+                           if item["feature"]["feature_id"] == "four-cnc-capsule-cut"
+                           and item.get("sketch_constraint") is None]
+        assert len(capsule_lengths) == 2
+        assert all(item["subshape_kind"] == "sketch-capsule-cut"
+                   and item["model_size"] == pytest.approx((10, 4)) for item in capsule_lengths)
+        capsule_fig = _draw_step_dimension_page(capsule_lengths[1], _font(), project, "a" * 64)
+        try:
+            capsule_fig.canvas.draw()
+            labels = [item.get_text() for item in capsule_fig.axes[0].texts]
+            assert "CNC 胶囊槽.length 10 ±0.1 mm" in labels
+            assert "STEP 切削宽度 4 mm" in labels
+        finally:
+            plt.close(capsule_fig)
         constraint_projections = [item for item in projection_pages
                                   if (item.get("sketch_constraint") or {}).get("constraint_id")
                                   in ("rect-width", "rect-height")]

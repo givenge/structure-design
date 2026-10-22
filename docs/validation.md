@@ -718,3 +718,12 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **19 passed / 1 Starlette/httpx 弃用提醒 / 32.35s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-polygon-profile-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 38.21s**；`git diff --check` 通过。
 - `.artifacts/pdf-qa/pytest-polygon-profile-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 经 `pdfinfo` 确认为52页 A3（1190.88×841.68 pt，365,232 bytes）；`pdftotext` 确认原件/旋转副本的 `10 ±0.1 mm` 与 `STEP 切削宽度 6 mm`；目视检查第39/40页，轮廓投影、尺寸、公差、修订号及 STEP SHA 可读。
 - P7.4 保持 `[ ]`。当前仅支持无约束、单闭合、纯直线 XY profile；圆弧/多轮廓、倾斜实例、其他旋转特征参数和完整 GD&T 几何验算仍未覆盖。下一步评估两直线、两半圆弧组成的 XY 胶囊槽 profile，并要求 solver 最终轮廓和 STEP 圆柱弧壁/直壁逐项唯一匹配。
+
+
+## 2026-10-22：P7.4 XY 胶囊槽切削长度 STEP 映射（进行中）
+
+- 新增无约束单闭合 XY 胶囊槽映射：仅接受两条直线和两个等半径半圆弧；solver 必须输出唯一闭合 wire。两弧分别按圆心、半径、扫角对应面积、变换后包围盒和切深唯一匹配 STEP 圆柱面；两条直线则通过端点、方向、面积和切深匹配唯一 STEP 平面。只有四个侧壁都不同且唯一时生成局部侧投影；倾斜姿态、约束轮廓、重复目标或任一侧壁不唯一均只列参数索引。
+- 单测用真实 B-rep 胶囊槽检查两圆柱壁、两平面壁、`10 ±0.1 mm` 切深和 `4 mm` STEP 局部宽度；不同 sketch ID 复用同一轮廓时回退索引。混合 STEP 集成测试在两个 CNC 实例（一个绕 Z 轴45°）中增加胶囊槽，并断言其他标注仍唯一、完整 PDF 页数和内容正确。测试切槽位置避开原 pocket、沉孔及其他轮廓，避免相交切削改变其 STEP 壁面。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **20 passed / 1 Starlette/httpx 弃用提醒 / 30.38s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-capsule-slot-final-2 backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 40.10s**；`git diff --check` 通过。
+- `.artifacts/pdf-qa/pytest-capsule-slot-final-2/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 为54页 A3（1190.88×841.68 pt，373,660 bytes）。`pdftotext -layout` 核对胶囊槽两实例的 `10 ±0.1 mm` 和 `STEP 切削宽度 4 mm`；渲染目视检查第41/42页，侧投影、公差、修订号、STEP SHA 和排版清楚。PDF/PNG/STEP 仅位于忽略的 `.artifacts/pdf-qa/`。
+- P7.4 保持 `[ ]`。胶囊槽仅支持无约束 XY 两半圆两直线、局部侧投影；含约束的非矩形 profile、多轮廓、倾斜实例和完整 GD&T 几何验算仍未完成。下一步评估含尺寸约束的单闭合 XY 直线多边形切削：要求 solver 最终 wire 逐边唯一匹配 STEP 平面侧壁，并按求解后轮廓回退重复目标。

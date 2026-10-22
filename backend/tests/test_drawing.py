@@ -457,6 +457,72 @@ def test_duplicate_polygon_sketch_features_refuse_to_claim_the_same_step_faces()
     assert statuses["triangle-length"] == "仅参数索引：不同草图引用同一 STEP 多边形切削侧壁"
 
 
+def test_capsule_sketch_cut_maps_unique_step_faces_and_rejects_duplicate_profiles():
+    stock = cq.Solid.makeBox(40, 30, 10, cq.Vector(-20, -15, -5))
+    point = lambda x, y: cq.Vector(x, y, 0)
+    wire = cq.Wire.combine([
+        cq.Edge.makeLine(point(-6, 3), point(6, 3)),
+        cq.Edge.makeThreePointArc(point(6, 3), point(9, 0), point(6, -3)),
+        cq.Edge.makeLine(point(6, -3), point(-6, -3)),
+        cq.Edge.makeThreePointArc(point(-6, -3), point(-9, 0), point(-6, 3)),
+    ])[0]
+    cutter = cq.Solid.extrudeLinear(wire, [], cq.Vector(0, 0, 10)).translate((0, 0, -5))
+    shape = stock.cut(cutter).clean()
+    solid = shape.Solids()[0]
+    entities = [
+        {"entity_id": "top", "type": "line", "start": [-6, 3], "end": [6, 3]},
+        {"entity_id": "right", "type": "arc", "start": [6, 3], "through": [9, 0], "end": [6, -3]},
+        {"entity_id": "bottom", "type": "line", "start": [6, -3], "end": [-6, -3]},
+        {"entity_id": "left", "type": "arc", "start": [-6, -3], "through": [-9, 0], "end": [-6, 3]},
+    ]
+    features = [{"feature_id": "capsule-cut", "name": "胶囊槽", "type": "cut",
+                 "target_definition_id": "cnc-definition",
+                 "parameters": {"sketch_id": "capsule-sketch", "length": 10, "reverse": False}}]
+    sketches = [{"sketch_id": "capsule-sketch", "name": "胶囊槽", "plane": "XY", "origin": [0, 0, -5],
+                 "entities": [dict(item) for item in entities], "constraints": []}]
+    project = {
+        "current_version": 1,
+        "features": features,
+        "sketches": sketches,
+        "instances": [{"instance_id": "cnc-1", "definition_id": "cnc-definition",
+                       "pose": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]}}],
+        "part_definitions": [{"definition_id": "cnc-definition", "manufacturing": {"process": "cnc"}}],
+        "geometry": {"parts": [{"part_id": "cnc-1", "feature_ids": ["capsule-cut"],
+            "name": "CNC 件", "kind": "manufactured", "bbox": {
+                "min": [-20, -15, -5], "max": [20, 15, 5]},
+            "volume_mm3": solid.Volume(), "solid_count": 1}]},
+        "drawing_annotations": [{"annotation_id": "capsule-length", "feature_id": "capsule-cut",
+            "parameter": "length", "kind": "linear", "value": 0.1,
+            "source_kind": "user_instruction", "source_reference": "测试尺寸"}],
+    }
+    projections, statuses = _step_dimension_annotations(project, shape)
+
+    assert len(projections) == 1, statuses
+    assert projections[0]["subshape_kind"] == "sketch-capsule-cut"
+    assert projections[0]["model_size"] == pytest.approx((10, 6))
+    assert {face.geomType() for face in projections[0]["shape"].Faces()} == {"CYLINDER", "PLANE"}
+    assert statuses["capsule-length"] == "已唯一映射 1 个同版 STEP 子形状"
+    fig = _draw_step_dimension_page(projections[0], _font(), project, "a" * 64)
+    try:
+        fig.canvas.draw()
+        labels = [item.get_text() for item in fig.axes[0].texts]
+        assert "胶囊槽.length 10 ±0.1 mm" in labels
+        assert "STEP 切削宽度 6 mm" in labels
+    finally:
+        plt.close(fig)
+
+    duplicate = {**features[0], "feature_id": "capsule-cut-copy",
+                 "parameters": {**features[0]["parameters"], "sketch_id": "capsule-sketch-copy"}}
+    duplicate_sketch = {**sketches[0], "sketch_id": "capsule-sketch-copy",
+                        "entities": [dict(item) for item in entities]}
+    project["features"].append(duplicate)
+    project["sketches"].append(duplicate_sketch)
+    project["geometry"]["parts"][0]["feature_ids"].append("capsule-cut-copy")
+    projections, statuses = _step_dimension_annotations(project, shape)
+    assert projections == []
+    assert statuses["capsule-length"] == "仅参数索引：不同草图引用同一 STEP 胶囊槽切削侧壁"
+
+
 def test_cnc_counterbore_dimensions_map_to_unique_step_cylinder_faces(tmp_path):
     stock = cq.Solid.makeBox(50, 40, 20, cq.Vector(10, 20, 30))
     drill = cq.Solid.makeCylinder(2, 12.001, cq.Vector(20, 30, 38))
