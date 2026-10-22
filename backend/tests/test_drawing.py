@@ -406,14 +406,19 @@ def test_duplicate_pocket_features_refuse_to_claim_the_same_step_bottom_face():
                 "min": [0, 0, 0], "max": [50, 40, 20]},
             "local_bbox": {"min": [0, 0, 0], "max": [50, 40, 20]},
             "volume_mm3": solid.Volume(), "solid_count": 1}]},
-        "drawing_annotations": [{"annotation_id": "pocket-a-length", "feature_id": "pocket-a",
-            "parameter": "length", "kind": "linear", "value": 0.1}],
+        "drawing_annotations": [
+            {"annotation_id": "pocket-a-length", "feature_id": "pocket-a",
+             "parameter": "length", "kind": "linear", "value": 0.1},
+            {"annotation_id": "pocket-a-corner-radius", "feature_id": "pocket-a",
+             "parameter": "corner_radius", "kind": "linear", "value": 0.1},
+        ],
     }
 
     projections, statuses = _step_dimension_annotations(project, shape)
 
     assert projections == []
     assert statuses["pocket-a-length"] == "仅参数索引：多个腔槽特征对应同一 STEP 底面"
+    assert statuses["pocket-a-corner-radius"] == "仅参数索引：多个腔槽特征对应同一 STEP 圆角侧壁"
 
 
 def test_cnc_counterbore_dimensions_map_to_unique_step_cylinder_faces(tmp_path):

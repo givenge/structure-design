@@ -701,3 +701,12 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **18 passed / 1 Starlette/httpx 弃用提醒 / 35.70s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-square-pocket-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 34.17s**；`git diff --check` 通过。
 - `.artifacts/pdf-qa/pytest-square-pocket-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 经 `pdfinfo` 确认为48页 A3（1190.88×841.68 pt，354,040 bytes）；文本确认两个实例的 pocket length/width 均为“已唯一映射 2 个同版 STEP 子形状”且标注 `8 ±0.1 mm`。渲染并目视检查第13–16页，确认根实例水平/垂直标注和旋转副本两条斜向标注与圆角方形轮廓相符，修订及 STEP SHA 可读。
 - P7.4 保持 `[ ]`。此项只扩展 pocket 长宽相等的底面尺寸；`corner_radius` 特征标注、倾斜实例、未支持 profile/复杂多轮廓和完整 GD&T 几何验算尚未覆盖。下一步评估 CNC pocket `corner_radius` 与最终 STEP 圆柱角壁的唯一映射。
+
+## 2026-10-22：P7.4 CNC pocket 圆角半径 STEP 映射（进行中）
+
+- 为 CNC pocket 的正值 `corner_radius` 增加 STEP 投影。四个来源局部角圆心经实例变换后，须分别唯一匹配同一零件的竖向圆柱面；逐面核对半径、圆心、切削 Z 跨度和四分之一圆柱面面积，并唯一匹配同一 pocket 底面轮廓。匹配失败、重复 pocket 或缺少 `local_bbox` 时只列参数来源索引。
+- 从匹配的 pocket 底面外边线生成完整顶视轮廓，以其中一个已匹配圆柱壁的真实弧边建立 R 引线。修复半径页坐标范围按单个圆角裁剪轮廓的问题；图面范围现在包含全部 STEP 路径。旋转副本的弧心与引线点使用变换后的世界坐标。
+- 真实混合装配的8×8 mm、圆角半径2 mm pocket 在两个 CNC 实例（其中一个绕 Z 轴45°）上均映射；集成回归检查两个 `R2 ±0.1 mm` 页面都含完整轮廓、引线箭头且轴范围包住所有 STEP 投影路径。重复 pocket 角半径仍回退为参数索引。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **18 passed / 1 Starlette/httpx 弃用提醒 / 32.98s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-pocket-radius-acceptance backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 32.67s**；`git diff --check` 通过。
+- `.artifacts/pdf-qa/pytest-pocket-radius-acceptance/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 经 `pdfinfo` 确认为50页 A3（1190.88×841.68 pt，360,334 bytes）；`pdftotext` 核实两个实例均显示 `R2 ±0.1 mm` 和同版 STEP SHA；渲染目视检查第17/18页，完整圆角方形轮廓、半径引线、修订号及来源均清楚。
+- P7.4 保持 `[ ]`。当前半径映射限 CNC pocket 圆角；其他参数圆角、倾斜实例、旋转实例上的其他特征尺寸、未支持 profile/复杂多轮廓和完整 GD&T 几何验算仍未覆盖。下一步评估导入 CNC 件 `stock.length`/`width` 在纯 Z 轴旋转实例上的局部尺寸投影。

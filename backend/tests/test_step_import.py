@@ -516,6 +516,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "parameter": "width", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-pocket-radius", "feature_id": "four-cnc-pocket",
+             "parameter": "corner_radius", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
             {"annotation_id": "four-cnc-counterbore-depth", "feature_id": "four-cnc-counterbore",
              "parameter": "depth", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
@@ -610,7 +614,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 28, projection_status
+        assert len(projection_pages) == 30, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -622,16 +626,39 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         }
         assert projection_status["four-cnc-pocket-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-pocket-width"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-pocket-radius"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-counterbore-depth"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-sketch-hole-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-rectangle-cut-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-d-profile-length"] == "已唯一映射 2 个同版 STEP 子形状"
         pocket_pages = [item for item in projection_pages
-                        if item["feature"]["feature_id"] == "four-cnc-pocket"]
+                        if item["feature"]["feature_id"] == "four-cnc-pocket"
+                        and item["annotation"]["parameter"] in ("length", "width")]
         assert len(pocket_pages) == 4
         assert {item["axis"] for item in pocket_pages} == {0, 1}
         assert all(math.dist(*item["constraint_points"]) == pytest.approx(8)
                    for item in pocket_pages)
+        corner_radius_pages = [item for item in projection_pages
+                               if item["feature"]["feature_id"] == "four-cnc-pocket"
+                               and item["annotation"]["parameter"] == "corner_radius"]
+        assert len(corner_radius_pages) == 2
+        assert all(item["subshape_kind"] == "pocket-corner-radius"
+                   and item["radius_geometry"][2] == pytest.approx(2)
+                   for item in corner_radius_pages)
+        for detail in corner_radius_pages:
+            radius_fig = _draw_step_dimension_page(detail, _font(), project, "a" * 64)
+            try:
+                radius_fig.canvas.draw()
+                labels = [item for item in radius_fig.axes[0].texts if item.get_text() == "R2 ±0.1 mm"]
+                assert len(labels) == 1 and labels[0].arrow_patch is not None
+                xs = [point[0] for path in detail["paths"] for point in path]
+                ys = [point[1] for path in detail["paths"] for point in path]
+                assert radius_fig.axes[0].get_xlim()[0] <= min(xs)
+                assert radius_fig.axes[0].get_xlim()[1] >= max(xs)
+                assert radius_fig.axes[0].get_ylim()[0] <= min(ys)
+                assert radius_fig.axes[0].get_ylim()[1] >= max(ys)
+            finally:
+                plt.close(radius_fig)
         counterbore_pages = [item for item in projection_pages
                              if item["feature"]["feature_id"] == "four-cnc-counterbore"]
         assert len(counterbore_pages) == 2
