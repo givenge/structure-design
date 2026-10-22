@@ -494,6 +494,25 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         }})
         assert triangle_cut.status_code == 200, triangle_cut.text
         project = triangle_cut.json()["project"]
+        angle_sketch = _tool(client, project["id"], "create_sketch", project["current_version"], {"sketch": {
+            "sketch_id": "four-cnc-polygon-angle-sketch", "name": "CNC 多边形角",
+            "plane": "XY", "origin": [0, 0, -5], "entities": [
+                {"entity_id": "angle-bottom", "type": "line", "start": [-4, 8], "end": [2, 8]},
+                {"entity_id": "angle-right", "type": "line", "start": [2, 8], "end": [2, 14]},
+                {"entity_id": "angle-slope", "type": "line", "start": [2, 14], "end": [-4, 8]},
+            ], "constraints": [{"constraint_id": "polygon-right-angle", "kind": "angle",
+                                "entity_ids": ["angle-bottom", "angle-right"], "value": -90}],
+        }})
+        assert angle_sketch.status_code == 200, angle_sketch.text
+        project = angle_sketch.json()["project"]
+        angle_cut = _tool(client, project["id"], "create_feature", project["current_version"], {"feature": {
+            "feature_id": "four-cnc-polygon-angle-cut", "name": "CNC 多边形角切口", "type": "cut",
+            "parameters": {"sketch_id": "four-cnc-polygon-angle-sketch", "length": 10,
+                           "reverse": False},
+            "depends_on": [], "target_definition_id": cnc["definition_id"],
+        }})
+        assert angle_cut.status_code == 200, angle_cut.text
+        project = angle_cut.json()["project"]
         capsule_sketch = _tool(client, project["id"], "create_sketch", project["current_version"], {"sketch": {
             "sketch_id": "four-cnc-capsule-sketch", "name": "CNC 胶囊槽",
             "plane": "XY", "origin": [0, 0, -5], "entities": [
@@ -631,6 +650,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "constraint_id": "triangle-bottom-length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-polygon-right-angle", "sketch_id": "four-cnc-polygon-angle-sketch",
+             "constraint_id": "polygon-right-angle", "kind": "angular", "value": 1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±1°"},
             {"annotation_id": "four-cnc-capsule-length", "feature_id": "four-cnc-capsule-cut",
              "parameter": "length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
@@ -692,7 +715,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                                if not value.startswith("已唯一映射")}
         assert not missing_projections, missing_projections
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 36, projection_status
+        assert len(projection_pages) == 38, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -701,7 +724,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert {item["feature"]["feature_id"] for item in projection_pages} == {
             "four-cnc-pocket", "four-cnc-counterbore", "four-cnc-sketch-hole",
             "four-cnc-rectangle-cut", "four-cnc-d-profile-cut", "four-cnc-triangle-cut",
-            "four-cnc-capsule-cut",
+            "four-cnc-capsule-cut", "four-cnc-polygon-angle-cut",
         }
         assert projection_status["four-cnc-pocket-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-pocket-width"] == "已唯一映射 2 个同版 STEP 子形状"
@@ -712,6 +735,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert projection_status["four-cnc-d-profile-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-triangle-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-triangle-bottom-length"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-polygon-right-angle"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-capsule-length"] == "已唯一映射 2 个同版 STEP 子形状"
         pocket_pages = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-pocket"
@@ -881,6 +905,21 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             assert "STEP 切削深度 10 mm" in labels
         finally:
             plt.close(triangle_edge_fig)
+        polygon_angle_pages = [item for item in projection_pages
+                               if (item.get("sketch_constraint") or {}).get("constraint_id")
+                               == "polygon-right-angle"]
+        assert len(polygon_angle_pages) == 2
+        assert all(item["subshape_kind"] == "sketch-polygon-angle"
+                   and item["angle_geometry"][3] == pytest.approx(90)
+                   for item in polygon_angle_pages)
+        polygon_angle_fig = _draw_step_dimension_page(
+            polygon_angle_pages[1], _font(), project, "a" * 64)
+        try:
+            polygon_angle_fig.canvas.draw()
+            labels = [item.get_text() for item in polygon_angle_fig.axes[0].texts]
+            assert "90° ±1°" in labels
+        finally:
+            plt.close(polygon_angle_fig)
         capsule_lengths = [item for item in projection_pages
                            if item["feature"]["feature_id"] == "four-cnc-capsule-cut"
                            and item.get("sketch_constraint") is None]

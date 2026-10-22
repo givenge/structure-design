@@ -1034,6 +1034,53 @@ def _sketch_polygon_line_face(solid, feature, sketch, instance, instances, const
     return face, (feature["parameters"]["length"], edge.Length()), direction
 
 
+# shortcut: endpoint identity comes from source coordinates; upgrade when the solver returns solved edges with entity IDs.
+def _sketch_polygon_angle_faces(solid, feature, sketch, instance, instances, constraint):
+    profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
+    lines = {item["entity_id"]: item for item in profile if item.get("type") == "line"}
+    entity_ids = constraint.get("entity_ids", [])
+    geometry = _sketch_angle_geometry(sketch, constraint)
+    if (sketch.get("plane") != "XY" or len(profile) < 3 or len(lines) != len(profile)
+            or constraint.get("kind") != "angle" or len(entity_ids) != 2
+            or any(entity_id not in lines for entity_id in entity_ids) or geometry is None):
+        return None
+    from .sketch_solver import solve_sketch
+    report, wires = solve_sketch(sketch, return_wires=True)
+    if report["closed_wire_count"] != 1 or len(wires) != 1:
+        return None
+    edges = wires[0].Edges()
+    if len(edges) != len(profile) or any(edge.geomType() != "LINE" for edge in edges):
+        return None
+    edge_indices = []
+    for entity_id in entity_ids:
+        source = lines[entity_id]
+        matches = [index for index, edge in enumerate(edges)
+                   if (math.dist((edge.startPoint().x, edge.startPoint().y), source["start"]) <= 1e-6
+                       and math.dist((edge.endPoint().x, edge.endPoint().y), source["end"]) <= 1e-6
+                       or math.dist((edge.startPoint().x, edge.startPoint().y), source["end"]) <= 1e-6
+                       and math.dist((edge.endPoint().x, edge.endPoint().y), source["start"]) <= 1e-6)]
+        if len(matches) != 1:
+            return None
+        edge_indices.append(matches[0])
+    if len(set(edge_indices)) != 2:
+        return None
+    transform = _instance_transform(instance, instances)
+    if transform is None:
+        return None
+    profile_edges = [((edge.startPoint().x, edge.startPoint().y),
+                      (edge.endPoint().x, edge.endPoint().y)) for edge in edges]
+    faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
+    if faces is None:
+        return None
+    origin = sketch.get("origin", [0, 0, 0])
+    angle_geometry = tuple(_instance_point((origin[0] + point[0], origin[1] + point[1], origin[2]),
+                                           transform)[:2]
+                           for point in geometry[:3]) + (geometry[3],)
+    world_points = _sketch_rectangle_world_points(sketch, transform)
+    xs, ys = [point[0] for point in world_points], [point[1] for point in world_points]
+    return cq.Compound.makeCompound(faces), angle_geometry, (max(xs) - min(xs), max(ys) - min(ys))
+
+
 def _sketch_profile_signature(sketch):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     if (sketch.get("plane") != "XY" or len(profile) < 3
@@ -1416,21 +1463,32 @@ def _step_dimension_annotations(project, step_shape):
                                                                 instances.get(part.get("part_id"), {}), instances)
                                 angle_geometry = _sketch_angle_geometry(sketch, sketch_constraint)
                                 transform = _instance_transform(instances.get(part.get("part_id"), {}), instances)
-                                if faces is None or angle_geometry is None or transform is None:
-                                    reason = "仅参数索引：草图夹角端点不能唯一匹配 STEP 矩形轮廓"
-                                    break
-                                subshape = cq.Compound.makeCompound(faces)
-                                origin = sketch.get("origin", [0, 0, 0])
-                                angle_geometry = tuple(_instance_point((origin[0] + point[0],
-                                                                       origin[1] + point[1], origin[2]),
-                                                                      transform)[:2]
-                                                       for point in angle_geometry[:3]) + (angle_geometry[3],)
-                                world_points = _sketch_rectangle_world_points(sketch, transform)
-                                xs_profile, ys_profile = [point[0] for point in world_points], [point[1] for point in world_points]
-                                model_size = (max(xs_profile) - min(xs_profile),
-                                              max(ys_profile) - min(ys_profile))
+                                if faces is not None and angle_geometry is not None and transform is not None:
+                                    subshape = cq.Compound.makeCompound(faces)
+                                    origin = sketch.get("origin", [0, 0, 0])
+                                    angle_geometry = tuple(_instance_point((origin[0] + point[0],
+                                                                           origin[1] + point[1], origin[2]),
+                                                                          transform)[:2]
+                                                           for point in angle_geometry[:3]) + (angle_geometry[3],)
+                                    world_points = _sketch_rectangle_world_points(sketch, transform)
+                                    xs_profile, ys_profile = [point[0] for point in world_points], [point[1] for point in world_points]
+                                    model_size = (max(xs_profile) - min(xs_profile),
+                                                  max(ys_profile) - min(ys_profile))
+                                    subshape_kind = "sketch-rect-angle"
+                                else:
+                                    if _duplicate_profile_feature(features.values(), sketches, feature):
+                                        reason = "仅参数索引：不同草图引用同一 STEP 多边形角度轮廓"
+                                        break
+                                    mapped = _sketch_polygon_angle_faces(
+                                        solid, feature, sketch, instances.get(part.get("part_id"), {}),
+                                        instances, sketch_constraint)
+                                    if mapped is None:
+                                        reason = "仅参数索引：多边形夹角两直壁/共用顶点不能唯一映射到 STEP"
+                                        break
+                                    subshape, angle_geometry, model_size = mapped
+                                    subshape_kind = "sketch-polygon-angle"
                                 axis, direction = 0, (0, 0, 1)
-                                view_name, subshape_kind = "俯视 / XY 草图角度", "sketch-rect-angle"
+                                view_name = "俯视 / XY 草图角度"
                             else:
                                 reason = "仅参数索引：草图约束不能映射到当前支持的 STEP 子形状"
                                 break
@@ -1904,7 +1962,7 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         "sketch-hole-radius", "sketch-arc-radius", "pocket-corner-radius")
     distance_detail = detail.get("subshape_kind") in (
         "sketch-rect-distance", "sketch-rect-length", "pocket-bottom")
-    angle_detail = detail.get("subshape_kind") == "sketch-rect-angle"
+    angle_detail = detail.get("subshape_kind") in ("sketch-rect-angle", "sketch-polygon-angle")
     orientation_detail = detail.get("subshape_kind") == "sketch-rect-orientation"
     arc_angle_detail = detail.get("subshape_kind") == "sketch-arc-angle"
     if radius_detail:

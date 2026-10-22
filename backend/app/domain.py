@@ -1122,6 +1122,11 @@ class Project(StrictModel):
                                 and len(profile) == 4 and len(line_ids) == 4
                                 and set(constraint.entity_ids) <= line_ids and consumers
                                 and consumers[0].type == "cut" and dimension_constraints)
+                polygon_angle_target = (constraint is not None and constraint.kind == "angle"
+                                        and len(profile) >= 3 and len(line_ids) == len(profile)
+                                        and set(constraint.entity_ids) <= line_ids
+                                        and consumers and consumers[0].type == "cut")
+                angle_target = angle_target or polygon_angle_target
                 orientation_target = (constraint is not None and constraint.kind == "orientation"
                                       and entity is not None and entity.type == "line"
                                       and len(profile) == 4 and len(line_ids) == 4 and consumers

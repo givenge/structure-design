@@ -542,6 +542,56 @@ def test_polygon_edge_length_annotation_falls_back_when_multiple_step_walls_matc
     assert statuses["ambiguous-side-length"] == "仅参数索引：多边形边长不能唯一映射到 STEP 直壁"
 
 
+def test_polygon_angle_annotation_maps_unique_step_walls_and_vertex():
+    stock = cq.Solid.makeBox(30, 30, 10, cq.Vector(-15, -15, -5))
+    entities = [
+        {"entity_id": "bottom", "type": "line", "start": [-3, 0], "end": [3, 0]},
+        {"entity_id": "right", "type": "line", "start": [3, 0], "end": [3, 6]},
+        {"entity_id": "slope", "type": "line", "start": [3, 6], "end": [-3, 0]},
+    ]
+    sketch = {"sketch_id": "angle-sketch", "name": "直角三角轮廓", "plane": "XY",
+              "origin": [0, 0, -5], "entities": entities, "constraints": [
+                  {"constraint_id": "right-angle", "kind": "angle",
+                   "entity_ids": ["bottom", "right"], "value": -90}]}
+    from app.sketch_solver import solve_sketch
+    report, wires = solve_sketch(sketch, return_wires=True)
+    assert report["closed_wire_count"] == 1
+    cutter = cq.Solid.extrudeLinear(wires[0], [], cq.Vector(0, 0, 10)).translate((0, 0, -5))
+    shape = stock.cut(cutter).clean()
+    solid = shape.Solids()[0]
+    project = {
+        "current_version": 1,
+        "features": [{"feature_id": "angle-cut", "name": "直角三角切口", "type": "cut",
+                      "target_definition_id": "cnc-definition",
+                      "parameters": {"sketch_id": "angle-sketch", "length": 10, "reverse": False}}],
+        "sketches": [sketch],
+        "instances": [{"instance_id": "cnc-1", "definition_id": "cnc-definition",
+                       "pose": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]}}],
+        "part_definitions": [{"definition_id": "cnc-definition", "manufacturing": {"process": "cnc"}}],
+        "geometry": {"parts": [{"part_id": "cnc-1", "feature_ids": ["angle-cut"],
+            "name": "CNC 件", "kind": "manufactured", "bbox": {
+                "min": [-15, -15, -5], "max": [15, 15, 5]},
+            "volume_mm3": solid.Volume(), "solid_count": 1}]},
+        "drawing_annotations": [{"annotation_id": "triangle-angle", "sketch_id": "angle-sketch",
+            "constraint_id": "right-angle", "kind": "angular", "value": 1,
+            "source_kind": "user_instruction", "source_reference": "测试尺寸"}],
+    }
+
+    projections, statuses = _step_dimension_annotations(project, shape)
+
+    assert len(projections) == 1
+    assert projections[0]["subshape_kind"] == "sketch-polygon-angle"
+    assert projections[0]["angle_geometry"][3] == pytest.approx(90)
+    assert statuses["triangle-angle"] == "已唯一映射 1 个同版 STEP 子形状"
+    fig = _draw_step_dimension_page(projections[0], _font(), project, "a" * 64)
+    try:
+        fig.canvas.draw()
+        labels = [item.get_text() for item in fig.axes[0].texts]
+        assert "90° ±1°" in labels
+    finally:
+        plt.close(fig)
+
+
 def test_capsule_sketch_cut_maps_unique_step_faces_and_rejects_duplicate_profiles():
     stock = cq.Solid.makeBox(40, 30, 10, cq.Vector(-20, -15, -5))
     point = lambda x, y: cq.Vector(x, y, 0)

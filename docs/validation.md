@@ -754,3 +754,12 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **21 passed / 1 Starlette/httpx 弃用提醒 / 30.15s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-polygon-edge-length-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 40.68s**；`git diff --check` 通过。
 - `.artifacts/pdf-qa/pytest-polygon-edge-length-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 为56页 A3（1190.88×841.68 pt，379,118 bytes）；文本确认两个实例均显示 `7 ±0.1 mm` 与 `STEP 切削深度 10 mm`，第52页约束索引显示7 mm。已渲染目视检查第41/42页，尺寸方向、箭头、公差、修订号及 STEP SHA 清楚。PDF/PNG/STEP 仅在忽略的 `.artifacts/pdf-qa/`。
 - P7.4 保持 `[ ]`。当前只覆盖轮廓内边长唯一的多边形线长约束。下一步评估非矩形多边形 `SketchConstraint.angle`：两条约束边 STEP 平面和共用顶点/内角都唯一时才画角弧，否则只保留约束索引。
+
+
+## 2026-10-23：P7.4 多边形 angle 约束的 STEP 角弧（进行中）
+
+- 为单闭合 XY 纯直线多边形增加有限 `SketchConstraint.angle` 投影：仅当两条约束源线的端点在 solver 最终闭合 wire 中各自唯一对应一条边、所有边对应 STEP 唯一平面侧壁、共享角点在 STEP 投影中仍唯一且有向角约束可验证时生成内角弧。受约束边端点一旦被 solver 移动而不能维持源 ID/端点对应，整项仅列索引。重复切削轮廓也回退索引。
+- 单元测试用 XY 直角三角切口匹配三面 STEP 直壁和90°角弧，检查 `90° ±1°` 标签；真实混合装配测试加入位于其他加工区之外的独立三角轮廓，根 CNC 件和45°副本均生成角度页。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **22 passed / 1 Starlette/httpx 弃用提醒 / 30.48s**；真实混合装配/PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-polygon-angle-rerun backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 45.40s**；`git diff --check` 通过。
+- `.artifacts/pdf-qa/pytest-polygon-angle-rerun/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 为59页 A3（1190.88×841.68 pt，385,957 bytes）；文本核对两个多边形角度页为 `90° ±1°`，第54页来源索引保留有向约束 `-90°`。渲染目视检查第43/44页，完整轮廓、共用角点角弧/箭头、公差、修订和 STEP SHA 清楚。PDF/PNG/STEP 仅在忽略的 `.artifacts/pdf-qa/`。
+- P7.4 保持 `[ ]`。多边形 angle 当前要求源线端点保留到 solver 最终边；约束移动端点时回退索引。下一步评估 solver 能否稳定返回 solved edge/entity ID 映射，再覆盖已移动端点的 angle/length 来源目标。
