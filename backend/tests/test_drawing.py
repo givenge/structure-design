@@ -573,7 +573,9 @@ def test_polygon_angle_annotation_maps_unique_step_walls_and_vertex():
                   {"constraint_id": "slope-bottom-join", "kind": "coincident",
                    "entity_ids": ["slope", "bottom"]},
                   {"constraint_id": "polygon-position", "kind": "distance",
-                   "entity_ids": ["bottom", "right"], "positions": [0.5, 0.5], "value": 4.5}]}
+                   "entity_ids": ["bottom", "right"], "positions": [0.5, 0.5], "value": 4.5},
+                  {"constraint_id": "bottom-orientation", "kind": "orientation",
+                   "entity_ids": ["bottom"], "value": 30}]}
     from app.sketch_solver import solve_sketch
     report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
     assert report["closed_wire_count"] == 1
@@ -605,26 +607,34 @@ def test_polygon_angle_annotation_maps_unique_step_walls_and_vertex():
             {"annotation_id": "triangle-position", "sketch_id": "angle-sketch",
              "constraint_id": "polygon-position", "kind": "linear", "value": 0.1,
              "source_kind": "user_instruction", "source_reference": "测试尺寸"},
+            {"annotation_id": "triangle-orientation", "sketch_id": "angle-sketch",
+             "constraint_id": "bottom-orientation", "kind": "angular", "value": 1,
+             "source_kind": "user_instruction", "source_reference": "测试尺寸"},
         ],
     }
 
     projections, statuses = _step_dimension_annotations(project, shape)
 
-    assert len(projections) == 3, statuses
+    assert len(projections) == 4, statuses
     angle_projection = next(item for item in projections
                             if item["annotation"]["annotation_id"] == "triangle-angle")
     length_projection = next(item for item in projections
                               if item["annotation"]["annotation_id"] == "triangle-bottom-length")
     distance_projection = next(item for item in projections
                                if item["annotation"]["annotation_id"] == "triangle-position")
+    orientation_projection = next(item for item in projections
+                                  if item["annotation"]["annotation_id"] == "triangle-orientation")
     assert angle_projection["subshape_kind"] == "sketch-polygon-angle"
     assert angle_projection["angle_geometry"][3] == pytest.approx(90)
     assert length_projection["subshape_kind"] == "sketch-polygon-line-length"
     assert length_projection["model_size"][0] == pytest.approx(10, abs=1e-4)
     assert distance_projection["subshape_kind"] == "sketch-polygon-distance"
     assert math.dist(*distance_projection["constraint_points"]) == pytest.approx(4.5, abs=1e-4)
+    assert orientation_projection["subshape_kind"] == "sketch-polygon-orientation"
+    assert orientation_projection["orientation_geometry"][4] == pytest.approx(math.radians(30))
     assert statuses["triangle-angle"] == "已唯一映射 1 个同版 STEP 子形状"
     assert statuses["triangle-position"] == "已唯一映射 1 个同版 STEP 子形状"
+    assert statuses["triangle-orientation"] == "已唯一映射 1 个同版 STEP 子形状"
     fig = _draw_step_dimension_page(angle_projection, _font(), project, "a" * 64)
     try:
         fig.canvas.draw()
@@ -641,6 +651,13 @@ def test_polygon_angle_annotation_maps_unique_step_walls_and_vertex():
                    for item in distance_fig.axes[0].texts)
     finally:
         plt.close(distance_fig)
+    orientation_fig = _draw_step_dimension_page(orientation_projection, _font(), project, "a" * 64)
+    try:
+        orientation_fig.canvas.draw()
+        labels = [item.get_text() for item in orientation_fig.axes[0].texts]
+        assert "30° ±1°" in labels
+    finally:
+        plt.close(orientation_fig)
 
 
 def test_capsule_sketch_cut_maps_unique_step_faces_and_rejects_duplicate_profiles():

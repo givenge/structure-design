@@ -1137,6 +1137,12 @@ class Project(StrictModel):
                                       and len(profile) == 4 and len(line_ids) == 4 and consumers
                                       and consumers[0].type == "cut" and dimension_constraints
                                       and _rectangle_orientation_matches(sketch, constraint))
+                polygon_orientation_target = (constraint is not None and constraint.kind == "orientation"
+                                              and entity is not None and entity.type == "line"
+                                              and entity.entity_id in line_ids and len(profile) >= 3
+                                              and len(line_ids) == len(profile) and consumers
+                                              and consumers[0].type == "cut")
+                orientation_target = orientation_target or polygon_orientation_target
                 circle_target = (constraint is not None and constraint.kind == "radius" and entity is not None
                                  and entity.type == "circle" and len(profile) == 1 and profile[0] == entity
                                  and all(item.kind == "radius" and item.entity_ids == [entity.entity_id]

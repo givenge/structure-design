@@ -778,3 +778,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **22 passed / 1 Starlette/httpx 弃用提醒 / 30.87s**；真实混合装配与完整 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-polygon-distance backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 47.29s**。
 - `.artifacts/pdf-qa/pytest-polygon-distance/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 为63页 A3（1190.88×841.68 pt，395,739 bytes）。`pdftotext` 可读到45°副本的 `4.5 mm` 距离行；渲染目视检查第43–48页，根件与45°副本的角弧、侧壁边长和两点距离标注清楚。PDF/PNG/STEP 仅在忽略的 `.artifacts/pdf-qa/`。
 - P7.4 保持 `[ ]`；本轮未运行完整 `make test`。下一步评估多边形 `SketchConstraint.orientation` 是否可按 solver 实体 ID 匹配有向 STEP 侧壁。
+
+## 2026-10-23：P7.4 多边形 `SketchConstraint.orientation` 方向角（进行中）
+
+- Project 校验允许唯一 CNC cut 使用的单闭合 XY 直线多边形 orientation 标注。绘图使用约束 entity ID 取得 solver 最终线段，校验有向角与约束一致，再将方向角弧投影到唯一匹配的 STEP 侧壁。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **22 passed / 1 Starlette/httpx 弃用提醒 / 30.70s**；真实混合装配与完整 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-polygon-orientation-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 47.65s**。
+- `.artifacts/pdf-qa/pytest-polygon-orientation-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 为65页 A3（1190.88×841.68 pt，401,587 bytes）。第49/50页文本和渲染显示根件与45°副本的 `30° ±1°` 方向角弧；目视检查第43–50页，既有角弧、边长、两点距离和新增方向角均清楚。PDF/PNG/STEP 仅在忽略的 `.artifacts/pdf-qa/`。
+- P7.4 保持 `[ ]`；本轮未运行完整 `make test`。下一步检查多个闭合 XY 轮廓 wire 的实体 ID 到最终 STEP 侧壁对应关系。
