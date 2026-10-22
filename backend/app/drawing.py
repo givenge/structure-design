@@ -998,6 +998,42 @@ def _sketch_polygon_faces(solid, feature, sketch, instance, instances):
     return (faces, max(y_values) - min(y_values)) if faces is not None else None
 
 
+def _sketch_polygon_line_face(solid, feature, sketch, instance, instances, constraint):
+    profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
+    entity_id = constraint.get("entity_ids", [None])[0]
+    target_length = constraint.get("value")
+    if (sketch.get("plane") != "XY" or constraint.get("kind") != "length"
+            or target_length is None
+            or len(profile) < 3 or any(item.get("type") != "line" for item in profile)
+            or not any(item["entity_id"] == entity_id for item in profile)):
+        return None
+    from .sketch_solver import solve_sketch
+    report, wires = solve_sketch(sketch, return_wires=True)
+    if report["closed_wire_count"] != 1 or len(wires) != 1:
+        return None
+    edges = wires[0].Edges()
+    if len(edges) != len(profile) or any(edge.geomType() != "LINE" for edge in edges):
+        return None
+    transform = _instance_transform(instance, instances)
+    if transform is None:
+        return None
+    profile_edges = [((edge.startPoint().x, edge.startPoint().y),
+                      (edge.endPoint().x, edge.endPoint().y)) for edge in edges]
+    faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
+    if faces is None:
+        return None
+    matches = [(edge, face) for edge, face in zip(edges, faces)
+               if math.isclose(edge.Length(), target_length, rel_tol=1e-7, abs_tol=1e-4)]
+    if len(matches) != 1:
+        return None
+    edge, face = matches[0]
+    dx = edge.endPoint().x - edge.startPoint().x
+    dy = edge.endPoint().y - edge.startPoint().y
+    length = math.hypot(dx, dy)
+    direction = (dy / length, -dx / length, 0)
+    return face, (feature["parameters"]["length"], edge.Length()), direction
+
+
 def _sketch_profile_signature(sketch):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     if (sketch.get("plane") != "XY" or len(profile) < 3
@@ -1264,29 +1300,41 @@ def _step_dimension_annotations(project, step_shape):
                                                                 instances.get(part.get("part_id"), {}), instances)
                                 entity = next((item for item in sketch["entities"]
                                                if item["entity_id"] == sketch_constraint["entity_ids"][0]), None)
-                                if faces is None or entity is None or entity.get("type") != "line":
-                                    reason = "仅参数索引：草图约束不能唯一映射到 STEP 矩形轮廓"
-                                    break
-                                subshape = cq.Compound.makeCompound(faces)
-                                transform = _instance_transform(instances.get(part.get("part_id"), {}), instances)
-                                world_points = _sketch_rectangle_world_points(sketch, transform)
-                                xs_profile, ys_profile = [point[0] for point in world_points], [point[1] for point in world_points]
-                                model_size = (max(xs_profile) - min(xs_profile),
-                                              max(ys_profile) - min(ys_profile))
-                                origin = sketch.get("origin", [0, 0, 0])
-                                line_start = _instance_point((origin[0] + entity["start"][0],
-                                                              origin[1] + entity["start"][1], origin[2]), transform)
-                                line_end = _instance_point((origin[0] + entity["end"][0],
-                                                            origin[1] + entity["end"][1], origin[2]), transform)
-                                if (abs(line_start[0] - line_end[0]) > 1e-7
-                                        and abs(line_start[1] - line_end[1]) > 1e-7):
-                                    constraint_points = (line_start[:2], line_end[:2])
-                                    subshape_kind = "sketch-rect-length"
-                                    axis = 0
+                                if faces is not None and entity is not None and entity.get("type") == "line":
+                                    subshape = cq.Compound.makeCompound(faces)
+                                    transform = _instance_transform(instances.get(part.get("part_id"), {}), instances)
+                                    world_points = _sketch_rectangle_world_points(sketch, transform)
+                                    xs_profile, ys_profile = [point[0] for point in world_points], [point[1] for point in world_points]
+                                    model_size = (max(xs_profile) - min(xs_profile),
+                                                  max(ys_profile) - min(ys_profile))
+                                    origin = sketch.get("origin", [0, 0, 0])
+                                    line_start = _instance_point((origin[0] + entity["start"][0],
+                                                                  origin[1] + entity["start"][1], origin[2]), transform)
+                                    line_end = _instance_point((origin[0] + entity["end"][0],
+                                                                origin[1] + entity["end"][1], origin[2]), transform)
+                                    if (abs(line_start[0] - line_end[0]) > 1e-7
+                                            and abs(line_start[1] - line_end[1]) > 1e-7):
+                                        constraint_points = (line_start[:2], line_end[:2])
+                                        subshape_kind = "sketch-rect-length"
+                                        axis = 0
+                                    else:
+                                        axis = 0 if abs(line_start[1] - line_end[1]) <= 1e-7 else 1
+                                        subshape_kind = "sketch-rect-profile"
+                                    direction, view_name = (0, 0, 1), "俯视 / XY 草图尺寸约束"
                                 else:
-                                    axis = 0 if abs(line_start[1] - line_end[1]) <= 1e-7 else 1
-                                    subshape_kind = "sketch-rect-profile"
-                                direction, view_name = (0, 0, 1), "俯视 / XY 草图尺寸约束"
+                                    if _duplicate_profile_feature(features.values(), sketches, feature):
+                                        reason = "仅参数索引：不同草图引用同一 STEP 多边形侧壁"
+                                        break
+                                    mapped = _sketch_polygon_line_face(
+                                        solid, feature, sketch, instances.get(part.get("part_id"), {}),
+                                        instances, sketch_constraint)
+                                    if mapped is None:
+                                        reason = "仅参数索引：多边形边长不能唯一映射到 STEP 直壁"
+                                        break
+                                    subshape, model_size, direction = mapped
+                                    axis = 0
+                                    subshape_kind = "sketch-polygon-line-length"
+                                    view_name = "侧视 / STEP 多边形直壁长度"
                             elif sketch_constraint.get("kind") == "radius":
                                 entity = next((item for item in sketch["entities"]
                                                if item["entity_id"] == sketch_constraint["entity_ids"][0]), None)
@@ -1460,11 +1508,13 @@ def _step_dimension_annotations(project, step_shape):
                             direction, view_name, model_size = (0, -1, 0), "正视 / XZ", (spans[0], spans[2])
                         else:
                             direction, view_name, model_size = (0, 0, 1), "俯视 / XY", (spans[0], spans[1])
-                    if (is_sketch_cut and sketch_constraint is None
+                    if (is_sketch_cut and (sketch_constraint is None
+                                           or subshape_kind == "sketch-polygon-line-length")
                             and abs(math.remainder(transform[0], 2 * math.pi)) > 1e-8):
                         subshape = (subshape.translate((-transform[1], -transform[2], -transform[3]))
                                     .rotate((0, 0, 0), (0, 0, 1), -math.degrees(transform[0])))
-                        direction = (1, 0, 0)
+                        if sketch_constraint is None:
+                            direction = (1, 0, 0)
                     try:
                         paths = _projected_paths(subshape, direction)
                     except ValueError:
@@ -1871,6 +1921,9 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
                     if detail["subshape_kind"] == "sketch-hole-wall"
                     else f"STEP 切削宽度 {detail['model_size'][1]:g} mm")
         horizontal = target
+    elif detail.get("subshape_kind") == "sketch-polygon-line-length":
+        horizontal = f"STEP 切削深度 {detail['model_size'][0]:g} mm"
+        vertical = target
     elif detail.get("subshape_kind") in ("counterbore-cylinder", "counterbore-depth"):
         parameter = annotation["parameter"]
         target = (f"{feature['name']}.{PARAMETER_LABELS[parameter]} "

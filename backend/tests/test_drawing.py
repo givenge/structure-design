@@ -381,7 +381,7 @@ def test_cnc_square_pocket_dimensions_map_to_the_unique_step_bottom_face(tmp_pat
     part["bbox"] = {"min": [box.xmin, box.ymin, box.zmin],
                     "max": [box.xmax, box.ymax, box.zmax]}
     projections, statuses = _step_dimension_annotations(project, step_shape)
-    assert len(projections) == 2
+    assert len(projections) == 2, statuses
     assert all(item["model_size"] == pytest.approx((8 * math.sqrt(2),) * 2) for item in projections)
     assert {round(math.dist(*item["constraint_points"])) for item in projections} == {8}
     assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
@@ -444,6 +444,7 @@ def test_duplicate_polygon_sketch_features_refuse_to_claim_the_same_step_faces()
     shape = stock.cut(cutter).clean()
     solid = shape.Solids()[0]
     project = {
+        "current_version": 1,
         "features": [{"feature_id": feature_id, "name": feature_id, "type": "cut",
                       "target_definition_id": "cnc-definition",
                       "parameters": {"sketch_id": sketch_id, "length": 10, "reverse": False}}
@@ -456,18 +457,39 @@ def test_duplicate_polygon_sketch_features_refuse_to_claim_the_same_step_faces()
             "name": "CNC 件", "kind": "manufactured", "bbox": {
                 "min": [-15, -15, -5], "max": [15, 15, 5]},
             "volume_mm3": solid.Volume(), "solid_count": 1}]},
-        "drawing_annotations": [{"annotation_id": "triangle-length", "feature_id": "cut-a",
-            "parameter": "length", "kind": "linear", "value": 0.1}],
+        "drawing_annotations": [
+            {"annotation_id": "triangle-length", "feature_id": "cut-a",
+             "parameter": "length", "kind": "linear", "value": 0.1,
+             "source_kind": "user_instruction", "source_reference": "测试尺寸"},
+            {"annotation_id": "triangle-bottom-dimension", "sketch_id": "sketch-a",
+             "constraint_id": "bottom-length", "kind": "linear", "value": 0.1,
+             "source_kind": "user_instruction", "source_reference": "测试尺寸"},
+        ],
     }
     duplicate_feature = project["features"].pop()
     duplicate_sketch = project["sketches"].pop()
 
     projections, statuses = _step_dimension_annotations(project, shape)
 
-    assert len(projections) == 1
-    assert projections[0]["subshape_kind"] == "sketch-polygon-cut"
-    assert projections[0]["model_size"] == pytest.approx((10, 6))
+    assert len(projections) == 2, statuses
+    polygon_length = next(item for item in projections
+                          if item["annotation"]["annotation_id"] == "triangle-length")
+    bottom_length = next(item for item in projections
+                         if item["annotation"]["annotation_id"] == "triangle-bottom-dimension")
+    assert polygon_length["subshape_kind"] == "sketch-polygon-cut"
+    assert polygon_length["model_size"] == pytest.approx((10, 6))
+    assert bottom_length["subshape_kind"] == "sketch-polygon-line-length"
+    assert bottom_length["model_size"] == pytest.approx((10, 7))
     assert statuses["triangle-length"] == "已唯一映射 1 个同版 STEP 子形状"
+    assert statuses["triangle-bottom-dimension"] == "已唯一映射 1 个同版 STEP 子形状"
+    fig = _draw_step_dimension_page(bottom_length, _font(), project, "a" * 64)
+    try:
+        fig.canvas.draw()
+        labels = [item.get_text() for item in fig.axes[0].texts]
+        assert "带约束三角切口.bottom-length · bottom 长度 7 ±0.1 mm" in labels
+        assert "STEP 切削深度 10 mm" in labels
+    finally:
+        plt.close(fig)
 
     project["features"].append(duplicate_feature)
     project["sketches"].append(duplicate_sketch)
@@ -476,6 +498,48 @@ def test_duplicate_polygon_sketch_features_refuse_to_claim_the_same_step_faces()
 
     assert projections == []
     assert statuses["triangle-length"] == "仅参数索引：不同草图引用同一 STEP 多边形切削侧壁"
+    assert statuses["triangle-bottom-dimension"] == "仅参数索引：不同草图引用同一 STEP 多边形侧壁"
+
+
+def test_polygon_edge_length_annotation_falls_back_when_multiple_step_walls_match():
+    height = 7 * math.sqrt(3) / 2
+    points = [(-3.5, 0), (3.5, 0), (0, height)]
+    wire = cq.Wire.combine([
+        cq.Edge.makeLine(cq.Vector(*points[index], 0), cq.Vector(*points[(index + 1) % 3], 0))
+        for index in range(3)
+    ])[0]
+    cutter = cq.Solid.extrudeLinear(wire, [], cq.Vector(0, 0, 10)).translate((0, 0, -5))
+    stock = cq.Solid.makeBox(30, 30, 10, cq.Vector(-15, -15, -5))
+    shape = stock.cut(cutter).clean()
+    solid = shape.Solids()[0]
+    entities = [{"entity_id": f"side-{index}", "type": "line",
+                 "start": list(points[index]), "end": list(points[(index + 1) % 3])}
+                for index in range(3)]
+    project = {
+        "current_version": 1,
+        "features": [{"feature_id": "triangle-cut", "name": "等边三角切口", "type": "cut",
+                      "target_definition_id": "cnc-definition",
+                      "parameters": {"sketch_id": "triangle-sketch", "length": 10, "reverse": False}}],
+        "sketches": [{"sketch_id": "triangle-sketch", "name": "等边三角切口", "plane": "XY",
+                       "origin": [0, 0, -5], "entities": entities, "constraints": [
+                           {"constraint_id": "side-length", "kind": "length",
+                            "entity_ids": ["side-0"], "value": 7}]}],
+        "instances": [{"instance_id": "cnc-1", "definition_id": "cnc-definition",
+                       "pose": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]}}],
+        "part_definitions": [{"definition_id": "cnc-definition", "manufacturing": {"process": "cnc"}}],
+        "geometry": {"parts": [{"part_id": "cnc-1", "feature_ids": ["triangle-cut"],
+            "name": "CNC 件", "kind": "manufactured", "bbox": {
+                "min": [-15, -15, -5], "max": [15, 15, 5]},
+            "volume_mm3": solid.Volume(), "solid_count": 1}]},
+        "drawing_annotations": [{"annotation_id": "ambiguous-side-length", "sketch_id": "triangle-sketch",
+            "constraint_id": "side-length", "kind": "linear", "value": 0.1,
+            "source_kind": "user_instruction", "source_reference": "测试尺寸"}],
+    }
+
+    projections, statuses = _step_dimension_annotations(project, shape)
+
+    assert projections == []
+    assert statuses["ambiguous-side-length"] == "仅参数索引：多边形边长不能唯一映射到 STEP 直壁"
 
 
 def test_capsule_sketch_cut_maps_unique_step_faces_and_rejects_duplicate_profiles():

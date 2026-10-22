@@ -745,3 +745,12 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **20 passed / 1 Starlette/httpx 弃用提醒 / 30.49s**；真实混合装配与完整 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-constrained-capsule backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 40.21s**；`git diff --check` 通过。
 - `.artifacts/pdf-qa/pytest-constrained-capsule/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 共54页 A3（1190.88×841.68 pt，374,085 bytes）；文本核对两个胶囊槽实例均有 `10 ±0.1 mm`、`STEP 切削宽度 4 mm`，约束索引含长度2 mm与两项R2 mm。已渲染目视复核第41/42页轮廓框、切深、宽度、公差、修订及 STEP SHA。PDF/PNG/STEP 均在忽略的 `.artifacts/pdf-qa/`。
 - P7.4 保持 `[ ]`。槽投影只证明最终 STEP 局部侧壁尺寸，不把约束来源本身作为尺寸引线；下一步评估多边形直线边 `SketchConstraint.length` 的来源实体识别和 STEP 方向尺寸线。
+
+
+## 2026-10-23：P7.4 约束多边形单边 length 的 STEP 方向尺寸线（进行中）
+
+- 新增带约束 XY 纯直线多边形边长公差投影。只接受非 construction 直线轮廓边；solver 必须给出唯一闭合 wire，全部边都唯一匹配 STEP 平面侧壁；被注释边的 solver 实际长度还须在该轮廓中唯一出现。尺寸页只投影匹配侧壁，并逆变换到零件局部姿态，使实际边长和切深分别落在正确的尺寸轴；不同边等长、重复多边形、姿态/面映射失败均只列来源索引。
+- `Project` 校验允许 CNC `cut` 的非 construction 直线多边形长度约束公差目标。真实集成样例把三角底边从来源6 mm约束到7 mm；两个 CNC 实例（含45°副本）都从 STEP 唯一识别目标侧壁，生成 `7 ±0.1 mm` 边长和10 mm切深尺寸页。等边三角形单边长测试因三条 STEP 壁同长而回退索引；不同 sketch ID 的重复轮廓仍整项回退。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **21 passed / 1 Starlette/httpx 弃用提醒 / 30.15s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-polygon-edge-length-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 40.68s**；`git diff --check` 通过。
+- `.artifacts/pdf-qa/pytest-polygon-edge-length-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 为56页 A3（1190.88×841.68 pt，379,118 bytes）；文本确认两个实例均显示 `7 ±0.1 mm` 与 `STEP 切削深度 10 mm`，第52页约束索引显示7 mm。已渲染目视检查第41/42页，尺寸方向、箭头、公差、修订号及 STEP SHA 清楚。PDF/PNG/STEP 仅在忽略的 `.artifacts/pdf-qa/`。
+- P7.4 保持 `[ ]`。当前只覆盖轮廓内边长唯一的多边形线长约束。下一步评估非矩形多边形 `SketchConstraint.angle`：两条约束边 STEP 平面和共用顶点/内角都唯一时才画角弧，否则只保留约束索引。

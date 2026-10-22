@@ -1108,6 +1108,12 @@ class Project(StrictModel):
                 line_target = (constraint is not None and constraint.kind == "length" and entity is not None
                                and entity.type == "line" and consumers and consumers[0].type == "cut"
                                and dimension_constraints)
+                polygon_line_target = (constraint is not None and constraint.kind == "length"
+                                       and entity is not None and entity.type == "line"
+                                       and entity.entity_id in line_ids
+                                       and len(profile) >= 3 and len(line_ids) == len(profile)
+                                       and consumers and consumers[0].type == "cut")
+                line_target = line_target or polygon_line_target
                 distance_target = (constraint is not None and constraint.kind == "distance"
                                    and len(profile) == 4 and len(line_ids) == 4
                                    and set(constraint.entity_ids) <= line_ids and consumers
@@ -1140,7 +1146,7 @@ class Project(StrictModel):
                         or not sketch.constraints or not (line_target or distance_target or angle_target
                                                           or circle_target or arc_target or arc_angle_target
                                                           or orientation_target)):
-                    raise ValueError("Sketch annotations require a CNC rectangular dimension, circle or arc radius/angle target")
+                    raise ValueError("Sketch annotations require a supported CNC profile dimension or circle/arc target")
                 is_angle = constraint.kind in ("angle", "arc_angle", "orientation")
                 if annotation.kind != ("angular" if is_angle else "linear") or annotation.symbol is not None or annotation.datum_ids:
                     raise ValueError("Sketch annotations support linear lengths, distances/radii or angular constraints")
