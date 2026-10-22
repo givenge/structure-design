@@ -800,3 +800,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 负例覆盖根件的嵌套、面积重叠和完全落在毛坯外，以及导入 STEP CNC 件中一个轮廓有效、另一个完全落在实体外；真实双轮廓 CNC 件仍在完整集成流程通过。
 - sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py backend/tests/test_step_import.py::test_declared_units_override_assumption_and_imported_parts_accept_real_cut_features backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision → **16 passed，1 Starlette/httpx 弃用提醒，94.25s**。绘图回归 sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py → **22 passed，1 warning，31.05s**；git diff --check 通过。
 - 多轮廓完整 PDF 及目视检查证据见本节上方记录：67页 A3，第43–52页视觉检查。完整 make test 未运行；多 wire 圆弧/混合曲线与非 XY 仍未支持，P7.4 保持 [ ]。
+
+### 多 wire 曲线轮廓安全拒绝
+
+- 检查了现有 STEP 投影路径：通用多轮廓 entity-ID matcher 只接受直线侧壁；圆弧投影依赖圆心、半径、扫角/面面积和轴向范围唯一匹配圆柱，D 形与胶囊槽匹配器又各自限定单轮廓。没有这些逐 wire 匹配证据前，继续拒绝多 wire 曲线可避免 STEP 切削已改变、工程图却没有可靠尺寸投影。
+- 增加 API 回归：solver 确认双圆 sketch 有两个闭合 wires，但 CNC cut 返回 geometry_failure 且项目修订保持不变。
+- sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py::test_multiwire_cut_rejects_curved_profiles_without_step_mapping → **1 passed，1 Starlette/httpx 弃用提醒，5.46s**。这项只验证 fail-closed 边界，没有开放曲线多 wire。
+- 下一步仅在能为每个 wire 唯一匹配 STEP 平面/圆柱侧壁并有真实多实例 PDF 回归后再开放曲线多 wire；此前接受范围保持为互不重叠、不嵌套且每个 cutter 实际切入材料的 XY 直线多边形。
