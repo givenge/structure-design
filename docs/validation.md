@@ -684,3 +684,12 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **18 passed / 1 Starlette/httpx 弃用提醒 / 31.38s**；真实混合 STEP 与完整 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-rotated-sketch-length-2 backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 33.34s**。本次只改后端绘图/断言及文档，前端测试和构建沿用上一接续点验证。
 - `.artifacts/pdf-qa/pytest-rotated-sketch-length-2/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 经 `pdfinfo` 确认为43页 A3（1190.88×841.68 pt，341,978 bytes）；`pdftotext -layout` 核对两个实例的 feature length 都是“已唯一映射 2 个同版 STEP 子形状”，并渲染目视检查旋转副本圆孔长度第18页和矩形槽长度第22页的侧投影、10 mm标注、孔径/槽宽、修订和 STEP SHA。
 - P7.4 保持 `[ ]`。单弧加弦 D 形切口 feature `length` 仍不能合并匹配圆柱弧壁与弦线直壁；其他 profile、倾斜实例和完整 GD&T 几何验算仍未完成。下一步评估 D 形切口的复合 STEP 侧投影。
+
+## 2026-10-22：P7.4 CNC D 形切口 feature.length STEP 映射（进行中）
+
+- CNC XY 草图只含一个圆弧和一条弦线、两个端点重合约束，且尺寸约束仅为至多一个 `radius` 和一个 `arc_angle` 时，才尝试映射 `feature.length`。求解器最终圆弧的 STEP 圆柱壁与弦线 STEP 平面分别按半径/位置、端点包围盒、切削轴向范围和面积唯一匹配；两者组成真实侧投影，任一目标不唯一则保留参数索引。
+- 最终 STEP 匹配先使用层级实例平移/纯 Z 轴旋转后的弧端点和圆心；局部页将匹配的弧壁/弦壁逆变换至零件侧视方向。标注切深取 `feature.length`，横向宽度取求解后弧的实际包围宽度。
+- 真实多工艺 STEP 回归中的两个 CNC 实例（含一个绕 Z 轴45°旋转副本）均将 D 形切口唯一映射，生成两页 `10 ±0.1 mm` 长度和 `1.96795 mm` STEP 切削宽度投影。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **18 passed / 1 Starlette/httpx 弃用提醒 / 31.41s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-d-profile-length-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 32.49s**。`git diff --check` 随本轮文档复核运行。
+- `.artifacts/pdf-qa/pytest-d-profile-length-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 经 `pdfinfo` 确认为46页 A3（1190.88×841.68 pt，348,658 bytes）；`pdftotext` 确认两个实例的映射状态、长度、公差和实际 STEP 宽度；渲染并目视检查第33/34页的轮廓、10 mm 长度标注、宽度标注、修订号及 STEP SHA。
+- P7.4 保持 `[ ]`。此功能仅覆盖受限 XY 单弧加弦切口；其他 profile、倾斜实例、方形 pocket、旋转实例上的其他特征尺寸、复杂多轮廓和完整 GD&T 几何验算仍未完成。下一步评估方形 pocket 底面尺寸的唯一 STEP 映射及重复目标失败回退。

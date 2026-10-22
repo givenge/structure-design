@@ -627,6 +627,54 @@ def _sketch_arc_cylinder_face(solid, feature, sketch, instance, instances, const
     return matches[0], (cx, cy, radius, start, sweep), (xmax - xmin, ymax - ymin)
 
 
+def _sketch_arc_chord_side_faces(solid, feature, sketch, instance, instances):
+    constraint = next((item for item in sketch.get("constraints", [])
+                       if item.get("kind") in ("radius", "arc_angle")), None)
+    geometry = _sketch_arc_constraint_geometry(sketch, constraint) if constraint else None
+    transform = _instance_transform(instance, instances)
+    if geometry is None or transform is None:
+        return None
+    mapped = _sketch_arc_cylinder_face(solid, feature, sketch, instance, instances, constraint)
+    if mapped is None:
+        return None
+    arc_face, _, _ = mapped
+    cx, cy, radius, start, sweep = geometry
+    local_ends = ((cx + radius * math.cos(start), cy + radius * math.sin(start)),
+                  (cx + radius * math.cos(start + sweep), cy + radius * math.sin(start + sweep)))
+    origin = sketch.get("origin", [0, 0, 0])
+    chord = [_instance_point((origin[0] + x, origin[1] + y, origin[2]), transform)
+             for x, y in local_ends]
+    z_start = origin[2] + transform[3]
+    z_end = z_start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
+    zmin, zmax = min(z_start, z_end), max(z_start, z_end)
+    dx, dy = chord[1][0] - chord[0][0], chord[1][1] - chord[0][1]
+    chord_length = math.hypot(dx, dy)
+    expected = (min(chord[0][0], chord[1][0]), min(chord[0][1], chord[1][1]), zmin,
+                max(chord[0][0], chord[1][0]), max(chord[0][1], chord[1][1]), zmax)
+    normal = (dy / chord_length, -dx / chord_length)
+    faces = []
+    for face in solid.Faces():
+        if face.geomType() != "PLANE":
+            continue
+        try:
+            actual_normal = face.normalAt().toTuple()
+        except Exception:
+            continue
+        if abs(abs(actual_normal[0] * normal[0] + actual_normal[1] * normal[1]) - 1) > 1e-7:
+            continue
+        box = face.BoundingBox()
+        actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
+        if (all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+                for a, b in zip(actual, expected))
+                and math.isclose(face.Area(), chord_length * feature["parameters"]["length"],
+                                 rel_tol=1e-7, abs_tol=1e-4)):
+            faces.append(face)
+    if len(faces) != 1:
+        return None
+    _, ymin, _, ymax = _arc_bounds(cx, cy, radius, start, sweep)
+    return cq.Compound.makeCompound([arc_face, faces[0]]), (feature["parameters"]["length"], ymax - ymin)
+
+
 def _sketch_distance_points(sketch, constraint):
     if constraint.get("kind") != "distance" or len(constraint.get("entity_ids", [])) != 2:
         return None
@@ -1122,6 +1170,17 @@ def _step_dimension_annotations(project, step_shape):
                             model_size = (feature["parameters"]["length"], 2 * radius)
                             subshape_kind = "sketch-hole-wall"
                             view_name = "侧视 / YZ 圆孔壁"
+                        elif (sketch_constraint is None
+                              and any(item.get("type") == "arc" and not item.get("construction")
+                                      for item in sketch["entities"])):
+                            mapped = _sketch_arc_chord_side_faces(
+                                solid, feature, sketch, instances.get(part.get("part_id"), {}), instances)
+                            if mapped is None:
+                                reason = "仅参数索引：圆弧和弦线不能唯一映射到 STEP 切削侧壁"
+                                break
+                            subshape, model_size = mapped
+                            subshape_kind = "sketch-arc-cut"
+                            view_name = "侧视 / YZ 圆弧切削壁"
                         elif sketch_constraint is None:
                             faces = _sketch_rectangle_faces(solid, feature, sketch,
                                                             instances.get(part.get("part_id"), {}), instances)
@@ -1550,7 +1609,7 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     elif detail.get("subshape_kind") == "sketch-rect-profile":
         horizontal = target if detail["axis"] == 0 else f"STEP 外形 X {detail['model_size'][0]:g} mm"
         vertical = target if detail["axis"] == 1 else f"STEP 外形 Y {detail['model_size'][1]:g} mm"
-    elif detail.get("subshape_kind") in ("sketch-hole-wall", "sketch-rect-cut"):
+    elif detail.get("subshape_kind") in ("sketch-hole-wall", "sketch-rect-cut", "sketch-arc-cut"):
         vertical = (f"STEP 圆孔直径 Ø{detail['model_size'][1]:g} mm"
                     if detail["subshape_kind"] == "sketch-hole-wall"
                     else f"STEP 切削宽度 {detail['model_size'][1]:g} mm")

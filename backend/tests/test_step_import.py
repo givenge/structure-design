@@ -548,6 +548,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "constraint_id": "rect-orientation", "kind": "angular", "value": 1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±1°"},
+            {"annotation_id": "four-cnc-d-profile-length", "feature_id": "four-cnc-d-profile-cut",
+             "parameter": "length", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
             {"annotation_id": "four-cnc-arc-radius", "sketch_id": "four-cnc-arc-sketch",
              "constraint_id": "arc-radius", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
@@ -602,7 +606,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 24, projection_status
+        assert len(projection_pages) == 26, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -616,6 +620,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert projection_status["four-cnc-counterbore-depth"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-sketch-hole-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-rectangle-cut-length"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-d-profile-length"] == "已唯一映射 2 个同版 STEP 子形状"
         pocket_pages = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-pocket"]
         assert len(pocket_pages) == 2
@@ -717,6 +722,20 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert len(rectangle_cuts) == 2
         assert all(item["model_size"] == pytest.approx((item["feature"]["parameters"]["length"], 4))
                    for item in rectangle_cuts)
+        d_profile_lengths = [item for item in projection_pages
+                             if item["feature"]["feature_id"] == "four-cnc-d-profile-cut"
+                             and item.get("sketch_constraint") is None]
+        assert len(d_profile_lengths) == 2
+        assert all(item["subshape_kind"] == "sketch-arc-cut"
+                   and item["model_size"][0] == pytest.approx(10)
+                   and item["model_size"][1] > 0 for item in d_profile_lengths)
+        d_profile_fig = _draw_step_dimension_page(d_profile_lengths[1], _font(), project, "a" * 64)
+        try:
+            d_profile_fig.canvas.draw()
+            labels = [item.get_text() for item in d_profile_fig.axes[0].texts]
+            assert f"STEP 切削宽度 {d_profile_lengths[1]['model_size'][1]:g} mm" in labels
+        finally:
+            plt.close(d_profile_fig)
         constraint_projections = [item for item in projection_pages
                                   if (item.get("sketch_constraint") or {}).get("constraint_id")
                                   in ("rect-width", "rect-height")]
