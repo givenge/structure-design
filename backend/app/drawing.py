@@ -787,6 +787,45 @@ def _sketch_orientation_geometry(sketch, constraint):
     return line["start"], line["end"], constraint["value"]
 
 
+def _sketch_profile_faces(solid, feature, sketch, transform, profile_edges):
+    origin = sketch.get("origin", [0, 0, 0])
+    z_start = _instance_point(tuple(origin), transform)[2]
+    z_end = z_start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
+    z0, z1 = min(z_start, z_end), max(z_start, z_end)
+    faces = []
+    for local_start, local_end in profile_edges:
+        start = _instance_point((origin[0] + local_start[0], origin[1] + local_start[1], origin[2]), transform)
+        end = _instance_point((origin[0] + local_end[0], origin[1] + local_end[1], origin[2]), transform)
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        edge_length = math.hypot(dx, dy)
+        if edge_length <= 1e-7:
+            return None
+        normal = (dy / edge_length, -dx / edge_length)
+        expected = (min(start[0], end[0]), min(start[1], end[1]), z0,
+                    max(start[0], end[0]), max(start[1], end[1]), z1)
+        matches = []
+        for face in solid.Faces():
+            if face.geomType() != "PLANE":
+                continue
+            try:
+                actual_normal = face.normalAt().toTuple()
+            except Exception:
+                continue
+            if abs(abs(actual_normal[0] * normal[0] + actual_normal[1] * normal[1]) - 1) > 1e-7:
+                continue
+            box = face.BoundingBox()
+            actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
+            if (all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+                    for a, b in zip(actual, expected))
+                    and math.isclose(face.Area(), edge_length * feature["parameters"]["length"],
+                                     rel_tol=1e-7, abs_tol=1e-4)):
+                matches.append(face)
+        if len(matches) != 1:
+            return None
+        faces.append(matches[0])
+    return faces
+
+
 def _sketch_rectangle_faces(solid, feature, sketch, instance, instances):
     if sketch.get("plane") != "XY":
         return None
@@ -849,44 +888,64 @@ def _sketch_rectangle_faces(solid, feature, sketch, instance, instances):
     transform = _instance_transform(instance, instances)
     if transform is None:
         return None
+    return _sketch_profile_faces(
+        solid, feature, sketch, transform,
+        ((line["start"], line["end"]) for line in profile))
+
+
+# shortcut: non-rectangular profiles stay unconstrained until constrained edge identity is verified.
+def _sketch_polygon_faces(solid, feature, sketch, instance, instances):
+    profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
+    if (sketch.get("plane") != "XY" or len(profile) < 3
+            or sketch.get("constraints")
+            or any(item.get("type") != "line" for item in profile)):
+        return None
+    from .sketch_solver import solve_sketch
+    report, wires = solve_sketch(sketch, return_wires=True)
+    if report["closed_wire_count"] != 1 or len(wires) != 1:
+        return None
+    edges = wires[0].Edges()
+    if len(edges) != len(profile) or any(edge.geomType() != "LINE" for edge in edges):
+        return None
+    transform = _instance_transform(instance, instances)
+    if transform is None:
+        return None
+    profile_edges = [((edge.startPoint().x, edge.startPoint().y),
+                      (edge.endPoint().x, edge.endPoint().y)) for edge in edges]
+    faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
+    y_values = [point[1] for edge in profile_edges for point in edge]
+    return (faces, max(y_values) - min(y_values)) if faces is not None else None
+
+
+def _sketch_polygon_signature(sketch):
+    profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
+    if (sketch.get("plane") != "XY" or sketch.get("constraints") or len(profile) < 3
+            or any(item.get("type") != "line" for item in profile)):
+        return None
     origin = sketch.get("origin", [0, 0, 0])
-    z_start = _instance_point(tuple(origin), transform)[2]
-    z_end = z_start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
-    z0, z1 = min(z_start, z_end), max(z_start, z_end)
     edges = []
-    for line in profile:
-        start = _instance_point((origin[0] + line["start"][0],
-                                 origin[1] + line["start"][1], origin[2]), transform)
-        end = _instance_point((origin[0] + line["end"][0],
-                               origin[1] + line["end"][1], origin[2]), transform)
-        dx, dy = end[0] - start[0], end[1] - start[1]
-        edge_length = math.hypot(dx, dy)
-        edges.append((start, end, edge_length, (dy / edge_length, -dx / edge_length)))
-    faces = []
-    for start, end, edge_length, normal in edges:
-        expected = (min(start[0], end[0]), min(start[1], end[1]), z0,
-                    max(start[0], end[0]), max(start[1], end[1]), z1)
-        matches = []
-        for face in solid.Faces():
-            if face.geomType() != "PLANE":
-                continue
-            try:
-                actual_normal = face.normalAt().toTuple()
-            except Exception:
-                continue
-            if abs(abs(actual_normal[0] * normal[0] + actual_normal[1] * normal[1]) - 1) > 1e-7:
-                continue
-            box = face.BoundingBox()
-            actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
-            if (all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
-                    for a, b in zip(actual, expected))
-                    and math.isclose(face.Area(), edge_length * feature["parameters"]["length"],
-                                     rel_tol=1e-7, abs_tol=1e-4)):
-                matches.append(face)
-        if len(matches) != 1:
-            return None
-        faces.append(matches[0])
-    return faces if len(faces) == 4 else None
+    for item in profile:
+        endpoints = tuple(sorted((
+            (origin[0] + item["start"][0], origin[1] + item["start"][1], origin[2]),
+            (origin[0] + item["end"][0], origin[1] + item["end"][1], origin[2]),
+        )))
+        edges.append(endpoints)
+    return tuple(sorted(edges))
+
+
+def _duplicate_polygon_feature(features, sketches, feature):
+    parameters = feature.get("parameters") or {}
+    sketch = sketches.get(parameters.get("sketch_id"))
+    signature = _sketch_polygon_signature(sketch) if sketch else None
+    if signature is None:
+        return False
+    return any(item["feature_id"] != feature["feature_id"]
+               and item.get("type") in ("cut", "hole")
+               and item.get("target_definition_id") == feature.get("target_definition_id")
+               and (item.get("parameters") or {}).get("length") == parameters.get("length")
+               and (item.get("parameters") or {}).get("reverse", False) == parameters.get("reverse", False)
+               and _sketch_polygon_signature(sketches.get((item.get("parameters") or {}).get("sketch_id")))
+               == signature for item in features)
 
 
 def _duplicate_feature(features, feature, parameter_names):
@@ -1252,15 +1311,27 @@ def _step_dimension_annotations(project, step_shape):
                         elif sketch_constraint is None:
                             faces = _sketch_rectangle_faces(solid, feature, sketch,
                                                             instances.get(part.get("part_id"), {}), instances)
-                            if faces is None:
-                                reason = "仅参数索引：草图切削不能唯一映射到 STEP 圆柱或四个直壁"
-                                break
+                            if faces is not None:
+                                y_values = [point[1] for item in sketch["entities"]
+                                            if item.get("type") == "line" and not item.get("construction")
+                                            for point in (item["start"], item["end"])]
+                                model_size = (feature["parameters"]["length"], max(y_values) - min(y_values))
+                                subshape_kind = "sketch-rect-cut"
+                                view_name = "侧视 / YZ 矩形切削壁"
+                            else:
+                                if _duplicate_polygon_feature(features.values(), sketches, feature):
+                                    reason = "仅参数索引：不同草图引用同一 STEP 多边形切削侧壁"
+                                    break
+                                mapped = _sketch_polygon_faces(
+                                    solid, feature, sketch, instances.get(part.get("part_id"), {}), instances)
+                                if mapped is None:
+                                    reason = "仅参数索引：草图切削不能唯一映射到 STEP 圆柱或多边形直壁"
+                                    break
+                                faces, profile_width = mapped
+                                model_size = (feature["parameters"]["length"], profile_width)
+                                subshape_kind = "sketch-polygon-cut"
+                                view_name = "侧视 / YZ 多边形切削壁"
                             subshape = cq.Compound.makeCompound(faces)
-                            y_values = [point[1] for item in sketch["entities"]
-                                        for point in (item["start"], item["end"])]
-                            model_size = (feature["parameters"]["length"], max(y_values) - min(y_values))
-                            subshape_kind = "sketch-rect-cut"
-                            view_name = "侧视 / YZ 矩形切削壁"
                         if sketch_constraint is None:
                             axis = 0
                             direction = (math.cos(transform[0]), math.sin(transform[0]), 0)
@@ -1679,7 +1750,8 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     elif detail.get("subshape_kind") == "sketch-rect-profile":
         horizontal = target if detail["axis"] == 0 else f"STEP 外形 X {detail['model_size'][0]:g} mm"
         vertical = target if detail["axis"] == 1 else f"STEP 外形 Y {detail['model_size'][1]:g} mm"
-    elif detail.get("subshape_kind") in ("sketch-hole-wall", "sketch-rect-cut", "sketch-arc-cut"):
+    elif detail.get("subshape_kind") in (
+            "sketch-hole-wall", "sketch-rect-cut", "sketch-arc-cut", "sketch-polygon-cut"):
         vertical = (f"STEP 圆孔直径 Ø{detail['model_size'][1]:g} mm"
                     if detail["subshape_kind"] == "sketch-hole-wall"
                     else f"STEP 切削宽度 {detail['model_size'][1]:g} mm")

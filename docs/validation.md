@@ -710,3 +710,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **18 passed / 1 Starlette/httpx 弃用提醒 / 32.98s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-pocket-radius-acceptance backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 32.67s**；`git diff --check` 通过。
 - `.artifacts/pdf-qa/pytest-pocket-radius-acceptance/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 经 `pdfinfo` 确认为50页 A3（1190.88×841.68 pt，360,334 bytes）；`pdftotext` 核实两个实例均显示 `R2 ±0.1 mm` 和同版 STEP SHA；渲染目视检查第17/18页，完整圆角方形轮廓、半径引线、修订号及来源均清楚。
 - P7.4 保持 `[ ]`。当前半径映射限 CNC pocket 圆角；其他参数圆角、倾斜实例、旋转实例上的其他特征尺寸、未支持 profile/复杂多轮廓和完整 GD&T 几何验算仍未覆盖。下一步评估导入 CNC 件 `stock.length`/`width` 在纯 Z 轴旋转实例上的局部尺寸投影。
+
+## 2026-10-22：P7.4 单闭合 XY 直线多边形 CNC 切削长度 STEP 映射（进行中）
+
+- 对非圆、非矩形的 CNC `cut`/`hole` `feature.length`，新增一个受限 profile：XY 草图的非 construction 轮廓含至少3条直线且没有草图约束；solver 必须输出唯一闭合 wire，且 wire 的每条边都必须对应同版 STEP 中唯一的平面侧壁。逐面校验法向、XY 边界、切削 Z 范围和“边长×切深”面积；任一侧壁不唯一即保留参数索引。实例/祖先纯 Z 轴旋转后按变换端点匹配，并逆变换到局部 YZ 视图。不同 sketch ID 的相同轮廓若会认领同一组 STEP 侧壁，全部回退到来源索引。
+- 真实混合装配加入单三角轮廓（边长6、6、约8.485 mm、切深10 mm），原 CNC 件和45°旋转副本均映射到3个 STEP 直壁；各生成一张 `10 ±0.1 mm` 切削长度页，STEP 的局部侧视投影宽度为 `6 mm`。特征页面继续使用真实侧壁投影，不从参数草图绘制假几何。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **19 passed / 1 Starlette/httpx 弃用提醒 / 32.35s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-polygon-profile-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 38.21s**；`git diff --check` 通过。
+- `.artifacts/pdf-qa/pytest-polygon-profile-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 经 `pdfinfo` 确认为52页 A3（1190.88×841.68 pt，365,232 bytes）；`pdftotext` 确认原件/旋转副本的 `10 ±0.1 mm` 与 `STEP 切削宽度 6 mm`；目视检查第39/40页，轮廓投影、尺寸、公差、修订号及 STEP SHA 可读。
+- P7.4 保持 `[ ]`。当前仅支持无约束、单闭合、纯直线 XY profile；圆弧/多轮廓、倾斜实例、其他旋转特征参数和完整 GD&T 几何验算仍未覆盖。下一步评估两直线、两半圆弧组成的 XY 胶囊槽 profile，并要求 solver 最终轮廓和 STEP 圆柱弧壁/直壁逐项唯一匹配。

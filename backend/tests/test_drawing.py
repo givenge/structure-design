@@ -421,6 +421,42 @@ def test_duplicate_pocket_features_refuse_to_claim_the_same_step_bottom_face():
     assert statuses["pocket-a-corner-radius"] == "仅参数索引：多个腔槽特征对应同一 STEP 圆角侧壁"
 
 
+def test_duplicate_polygon_sketch_features_refuse_to_claim_the_same_step_faces():
+    stock = cq.Solid.makeBox(30, 30, 10, cq.Vector(-15, -15, -5))
+    points = [(-12, 8), (-6, 8), (-6, 14)]
+    cutter = cq.Workplane("XY", origin=(0, 0, -5)).polyline(points).close().extrude(10).val()
+    shape = stock.cut(cutter).clean()
+    solid = shape.Solids()[0]
+    entities = [
+        {"entity_id": "bottom", "type": "line", "start": points[0], "end": points[1]},
+        {"entity_id": "right", "type": "line", "start": points[1], "end": points[2]},
+        {"entity_id": "slope", "type": "line", "start": points[2], "end": points[0]},
+    ]
+    project = {
+        "features": [{"feature_id": feature_id, "name": feature_id, "type": "cut",
+                      "target_definition_id": "cnc-definition",
+                      "parameters": {"sketch_id": sketch_id, "length": 10, "reverse": False}}
+                     for feature_id, sketch_id in (("cut-a", "sketch-a"), ("cut-b", "sketch-b"))],
+        "sketches": [{"sketch_id": sketch_id, "plane": "XY", "origin": [0, 0, -5],
+                       "entities": [dict(item) for item in entities], "constraints": []}
+                      for sketch_id in ("sketch-a", "sketch-b")],
+        "instances": [{"instance_id": "cnc-1", "definition_id": "cnc-definition",
+                       "pose": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]}}],
+        "part_definitions": [{"definition_id": "cnc-definition", "manufacturing": {"process": "cnc"}}],
+        "geometry": {"parts": [{"part_id": "cnc-1", "feature_ids": ["cut-a", "cut-b"],
+            "name": "CNC 件", "kind": "manufactured", "bbox": {
+                "min": [-15, -15, -5], "max": [15, 15, 5]},
+            "volume_mm3": solid.Volume(), "solid_count": 1}]},
+        "drawing_annotations": [{"annotation_id": "triangle-length", "feature_id": "cut-a",
+            "parameter": "length", "kind": "linear", "value": 0.1}],
+    }
+
+    projections, statuses = _step_dimension_annotations(project, shape)
+
+    assert projections == []
+    assert statuses["triangle-length"] == "仅参数索引：不同草图引用同一 STEP 多边形切削侧壁"
+
+
 def test_cnc_counterbore_dimensions_map_to_unique_step_cylinder_faces(tmp_path):
     stock = cq.Solid.makeBox(50, 40, 20, cq.Vector(10, 20, 30))
     drill = cq.Solid.makeCylinder(2, 12.001, cq.Vector(20, 30, 38))
