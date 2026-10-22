@@ -738,10 +738,10 @@ def _sketch_arc_chord_side_faces(solid, feature, sketch, instance, instances):
     return cq.Compound.makeCompound([arc_face, faces[0]]), (feature["parameters"]["length"], ymax - ymin)
 
 
-# shortcut: keep capsule targets unconstrained until duplicate checks use solver-resolved profile identity.
+# shortcut: arc profiles other than a two-semicircle capsule use their own STEP face matcher.
 def _sketch_capsule_cut_faces(solid, feature, sketch, instance, instances):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
-    if (sketch.get("plane") != "XY" or sketch.get("constraints") or len(profile) != 4
+    if (sketch.get("plane") != "XY" or len(profile) != 4
             or sum(item.get("type") == "arc" for item in profile) != 2
             or sum(item.get("type") == "line" for item in profile) != 2):
         return None

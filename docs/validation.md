@@ -736,3 +736,12 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **20 passed / 1 Starlette/httpx 弃用提醒 / 30.14s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-constrained-polygon backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 40.44s**；`git diff --check` 通过。
 - `.artifacts/pdf-qa/pytest-constrained-polygon/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 为54页 A3（1190.88×841.68 pt，373,298 bytes）。文本检查第39/40页的两 CNC 三角切口 `10 ±0.1 mm`/`STEP 切削宽度 6 mm`，第50页列出约束底边7 mm；渲染目视检查第39/40页，两页投影框、尺寸/宽度、公差、修订号和 STEP SHA 清楚。PDF/PNG/STEP 均在忽略的 `.artifacts/pdf-qa/`。
 - P7.4 保持 `[ ]`。多边形尺寸约束只通过最终闭合 wire 和 STEP 侧壁核验；胶囊槽当前仍不接受约束。下一步评估约束胶囊槽，半圆/直边与 STEP 圆柱/平面侧壁必须逐项唯一匹配。
+
+
+## 2026-10-22：P7.4 受约束 XY 胶囊槽切削长度 STEP 映射（进行中）
+
+- 胶囊槽 `feature.length` 映射现在接受 solver 可满足的 profile 约束；B-rep 仍必须由两个等半径半圆弧面和两条相对直壁唯一组成，四个面分别按弧/直线几何、方向、边界、切削深度和面积匹配最终 STEP。当前回归覆盖两条半径约束、直边长度约束和四个端点重合约束；任何约束造成的最终轮廓不再是胶囊或任一 STEP 面不唯一时仍回退索引。
+- 单测检查真实 B-rep 四侧壁和不同 sketch ID 的重复求解后轮廓索引回退。真实混合装配集成在胶囊槽加入半径/长度/重合约束，两个 CNC 实例（含45°副本）依旧唯一映射，原有口袋、沉孔、多边形和 D 形尺寸页均通过。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **20 passed / 1 Starlette/httpx 弃用提醒 / 30.49s**；真实混合装配与完整 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-constrained-capsule backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 40.21s**；`git diff --check` 通过。
+- `.artifacts/pdf-qa/pytest-constrained-capsule/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 共54页 A3（1190.88×841.68 pt，374,085 bytes）；文本核对两个胶囊槽实例均有 `10 ±0.1 mm`、`STEP 切削宽度 4 mm`，约束索引含长度2 mm与两项R2 mm。已渲染目视复核第41/42页轮廓框、切深、宽度、公差、修订及 STEP SHA。PDF/PNG/STEP 均在忽略的 `.artifacts/pdf-qa/`。
+- P7.4 保持 `[ ]`。槽投影只证明最终 STEP 局部侧壁尺寸，不把约束来源本身作为尺寸引线；下一步评估多边形直线边 `SketchConstraint.length` 的来源实体识别和 STEP 方向尺寸线。

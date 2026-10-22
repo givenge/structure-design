@@ -496,13 +496,28 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         project = triangle_cut.json()["project"]
         capsule_sketch = _tool(client, project["id"], "create_sketch", project["current_version"], {"sketch": {
             "sketch_id": "four-cnc-capsule-sketch", "name": "CNC 胶囊槽",
-            "plane": "XY", "origin": [0, 0, -5], "constraints": [], "entities": [
+            "plane": "XY", "origin": [0, 0, -5], "entities": [
                 {"entity_id": "capsule-top", "type": "line", "start": [-1, -5], "end": [1, -5]},
                 {"entity_id": "capsule-right", "type": "arc", "start": [1, -5],
                  "through": [3, -7], "end": [1, -9]},
                 {"entity_id": "capsule-bottom", "type": "line", "start": [1, -9], "end": [-1, -9]},
                 {"entity_id": "capsule-left", "type": "arc", "start": [-1, -9],
                  "through": [-3, -7], "end": [-1, -5]},
+            ], "constraints": [
+                {"constraint_id": "capsule-top-length", "kind": "length",
+                 "entity_ids": ["capsule-top"], "value": 2},
+                {"constraint_id": "capsule-right-radius", "kind": "radius",
+                 "entity_ids": ["capsule-right"], "value": 2},
+                {"constraint_id": "capsule-left-radius", "kind": "radius",
+                 "entity_ids": ["capsule-left"], "value": 2},
+                {"constraint_id": "capsule-join-right", "kind": "coincident",
+                 "entity_ids": ["capsule-top", "capsule-right"]},
+                {"constraint_id": "capsule-join-bottom", "kind": "coincident",
+                 "entity_ids": ["capsule-right", "capsule-bottom"]},
+                {"constraint_id": "capsule-join-left", "kind": "coincident",
+                 "entity_ids": ["capsule-bottom", "capsule-left"]},
+                {"constraint_id": "capsule-join-top", "kind": "coincident",
+                 "entity_ids": ["capsule-left", "capsule-top"]},
             ],
         }})
         assert capsule_sketch.status_code == 200, capsule_sketch.text

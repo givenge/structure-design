@@ -499,8 +499,16 @@ def test_capsule_sketch_cut_maps_unique_step_faces_and_rejects_duplicate_profile
     features = [{"feature_id": "capsule-cut", "name": "胶囊槽", "type": "cut",
                  "target_definition_id": "cnc-definition",
                  "parameters": {"sketch_id": "capsule-sketch", "length": 10, "reverse": False}}]
-    sketches = [{"sketch_id": "capsule-sketch", "name": "胶囊槽", "plane": "XY", "origin": [0, 0, -5],
-                 "entities": [dict(item) for item in entities], "constraints": []}]
+    sketches = [{"sketch_id": "capsule-sketch", "name": "带约束胶囊槽", "plane": "XY", "origin": [0, 0, -5],
+                 "entities": [dict(item) for item in entities], "constraints": [
+                     {"constraint_id": "top-length", "kind": "length", "entity_ids": ["top"], "value": 12},
+                     {"constraint_id": "right-radius", "kind": "radius", "entity_ids": ["right"], "value": 3},
+                     {"constraint_id": "left-radius", "kind": "radius", "entity_ids": ["left"], "value": 3},
+                     {"constraint_id": "join-right", "kind": "coincident", "entity_ids": ["top", "right"]},
+                     {"constraint_id": "join-bottom", "kind": "coincident", "entity_ids": ["right", "bottom"]},
+                     {"constraint_id": "join-left", "kind": "coincident", "entity_ids": ["bottom", "left"]},
+                     {"constraint_id": "join-top", "kind": "coincident", "entity_ids": ["left", "top"]},
+                 ]}]
     project = {
         "current_version": 1,
         "features": features,
