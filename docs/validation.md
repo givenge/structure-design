@@ -693,3 +693,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **18 passed / 1 Starlette/httpx 弃用提醒 / 31.41s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-d-profile-length-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 32.49s**。`git diff --check` 随本轮文档复核运行。
 - `.artifacts/pdf-qa/pytest-d-profile-length-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 经 `pdfinfo` 确认为46页 A3（1190.88×841.68 pt，348,658 bytes）；`pdftotext` 确认两个实例的映射状态、长度、公差和实际 STEP 宽度；渲染并目视检查第33/34页的轮廓、10 mm 长度标注、宽度标注、修订号及 STEP SHA。
 - P7.4 保持 `[ ]`。此功能仅覆盖受限 XY 单弧加弦切口；其他 profile、倾斜实例、方形 pocket、旋转实例上的其他特征尺寸、复杂多轮廓和完整 GD&T 几何验算仍未完成。下一步评估方形 pocket 底面尺寸的唯一 STEP 映射及重复目标失败回退。
+
+## 2026-10-22：P7.4 CNC 方形 pocket 底面长宽 STEP 映射（进行中）
+
+- 去掉 pocket 长宽相等时无条件拒绝底面映射的分支。仍要求最终 STEP 平面与参数计算的变换后包围盒、底面位置、实际圆角面积唯一匹配；长/宽尺寸端点按零件局部 X/Y 轴分别变换，因此正方形的两个等值尺寸仍保留各自来源方向。
+- 单测用非零来源原点、8×8 mm 方形 pocket 和45°父级旋转验证底面唯一映射、两个方向均为8 mm及投影页生成；重复同一 pocket 的方形目标仍返回参数索引。真实混合工艺验收使用圆角半径2 mm的8×8 pocket，在两个 CNC 实例（含45°旋转副本）上分别唯一映射 length/width，共4张局部 STEP 投影页。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py` → **18 passed / 1 Starlette/httpx 弃用提醒 / 35.70s**；真实混合装配与 PDF `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-square-pocket-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed / 1 warning / 34.17s**；`git diff --check` 通过。
+- `.artifacts/pdf-qa/pytest-square-pocket-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 经 `pdfinfo` 确认为48页 A3（1190.88×841.68 pt，354,040 bytes）；文本确认两个实例的 pocket length/width 均为“已唯一映射 2 个同版 STEP 子形状”且标注 `8 ±0.1 mm`。渲染并目视检查第13–16页，确认根实例水平/垂直标注和旋转副本两条斜向标注与圆角方形轮廓相符，修订及 STEP SHA 可读。
+- P7.4 保持 `[ ]`。此项只扩展 pocket 长宽相等的底面尺寸；`corner_radius` 特征标注、倾斜实例、未支持 profile/复杂多轮廓和完整 GD&T 几何验算尚未覆盖。下一步评估 CNC pocket `corner_radius` 与最终 STEP 圆柱角壁的唯一映射。

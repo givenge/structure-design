@@ -322,9 +322,9 @@ def test_duplicate_step_solids_refuse_to_select_an_annotation_target():
     assert statuses["stock-length"] == "仅参数索引：STEP 子形状匹配不唯一"
 
 
-def test_cnc_pocket_dimensions_map_to_the_unique_step_bottom_face(tmp_path):
+def test_cnc_square_pocket_dimensions_map_to_the_unique_step_bottom_face(tmp_path):
     stock = cq.Solid.makeBox(50, 40, 20, cq.Vector(10, 20, 30))
-    cutter = cq.Solid.makeBox(8, 10, 3, cq.Vector(11, 22, 47))
+    cutter = cq.Solid.makeBox(8, 8, 3, cq.Vector(11, 22, 47))
     step_path = tmp_path / "pocket.step"
     cq.exporters.export(stock.cut(cutter).clean(), str(step_path))
     step_shape = cq.importers.importStep(str(step_path)).val()
@@ -339,7 +339,7 @@ def test_cnc_pocket_dimensions_map_to_the_unique_step_bottom_face(tmp_path):
     pocket = {
         "feature_id": "pocket", "name": "顶面腔槽", "type": "pocket",
         "target_definition_id": "cnc-definition",
-        "parameters": {"x": 1, "y": 2, "length": 8, "width": 10,
+        "parameters": {"x": 1, "y": 2, "length": 8, "width": 8,
                        "depth": 3, "corner_radius": 0},
     }
     annotations = [{
@@ -364,7 +364,7 @@ def test_cnc_pocket_dimensions_map_to_the_unique_step_bottom_face(tmp_path):
     assert [item["axis"] for item in projections] == [0, 1]
     assert all(item["subshape_kind"] == "pocket-bottom" for item in projections)
     assert all(item["shape"].geomType() == "PLANE" for item in projections)
-    assert all(item["model_size"] == (8, 10) for item in projections)
+    assert all(item["model_size"] == (8, 8) for item in projections)
     assert statuses == {"pocket-length": "已唯一映射 1 个同版 STEP 子形状",
                         "pocket-width": "已唯一映射 1 个同版 STEP 子形状"}
     fig = _draw_step_dimension_page(projections[0], _font(), project, "a" * 64)
@@ -374,24 +374,24 @@ def test_cnc_pocket_dimensions_map_to_the_unique_step_bottom_face(tmp_path):
         assert pdf_path.read_bytes().startswith(b"%PDF-")
     finally:
         plt.close(fig)
-    project["instances"][0]["pose"]["rotation_xyzw"] = [0, 0, math.sqrt(0.5), math.sqrt(0.5)]
-    step_shape = step_shape.rotate((0, 0, 0), (0, 0, 1), 90)
+    project["instances"][0]["pose"]["rotation_xyzw"] = [0, 0, math.sin(math.pi / 8), math.cos(math.pi / 8)]
+    step_shape = step_shape.rotate((0, 0, 0), (0, 0, 1), 45)
     rotated = step_shape.Solids()[0]
     box = rotated.BoundingBox()
     part["bbox"] = {"min": [box.xmin, box.ymin, box.zmin],
                     "max": [box.xmax, box.ymax, box.zmax]}
     projections, statuses = _step_dimension_annotations(project, step_shape)
     assert len(projections) == 2
-    assert all(item["model_size"] == pytest.approx((10, 8)) for item in projections)
-    assert {round(math.dist(*item["constraint_points"])) for item in projections} == {8, 10}
+    assert all(item["model_size"] == pytest.approx((8 * math.sqrt(2),) * 2) for item in projections)
+    assert {round(math.dist(*item["constraint_points"])) for item in projections} == {8}
     assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
 
 
 def test_duplicate_pocket_features_refuse_to_claim_the_same_step_bottom_face():
     stock = cq.Solid.makeBox(50, 40, 20)
-    shape = stock.cut(cq.Solid.makeBox(8, 10, 3, cq.Vector(1, 2, 17))).clean()
+    shape = stock.cut(cq.Solid.makeBox(8, 8, 3, cq.Vector(1, 2, 17))).clean()
     solid = shape.Solids()[0]
-    parameters = {"x": 1, "y": 2, "length": 8, "width": 10,
+    parameters = {"x": 1, "y": 2, "length": 8, "width": 8,
                   "depth": 3, "corner_radius": 0}
     project = {
         "features": [{"feature_id": feature_id, "name": feature_id, "type": "pocket",

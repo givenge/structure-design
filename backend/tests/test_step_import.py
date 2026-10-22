@@ -380,7 +380,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         version = project["current_version"]
         pocket = _tool(client, project["id"], "create_feature", version, {"feature": {
             "feature_id": "four-cnc-pocket", "name": "CNC 顶面腔槽", "type": "pocket",
-            "parameters": {"x": 1, "y": 2, "length": 8, "width": 10, "depth": 3,
+            "parameters": {"x": 1, "y": 2, "length": 8, "width": 8, "depth": 3,
                            "corner_radius": 2, "tool_diameter": 4, "tool_length": 5,
                            "min_wall_thickness": 1},
             "depends_on": [], "target_definition_id": cnc["definition_id"],
@@ -512,6 +512,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "parameter": "length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-pocket-width", "feature_id": "four-cnc-pocket",
+             "parameter": "width", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
             {"annotation_id": "four-cnc-counterbore-depth", "feature_id": "four-cnc-counterbore",
              "parameter": "depth", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
@@ -606,7 +610,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             store.artifact_dir(project["id"], project["current_version"]) / "model.step")).val()
         projection_pages, projection_status = _step_dimension_annotations(project, drawing_step)
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 26, projection_status
+        assert len(projection_pages) == 28, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -617,13 +621,15 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             "four-cnc-rectangle-cut", "four-cnc-d-profile-cut",
         }
         assert projection_status["four-cnc-pocket-length"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-pocket-width"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-counterbore-depth"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-sketch-hole-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-rectangle-cut-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-d-profile-length"] == "已唯一映射 2 个同版 STEP 子形状"
         pocket_pages = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-pocket"]
-        assert len(pocket_pages) == 2
+        assert len(pocket_pages) == 4
+        assert {item["axis"] for item in pocket_pages} == {0, 1}
         assert all(math.dist(*item["constraint_points"]) == pytest.approx(8)
                    for item in pocket_pages)
         counterbore_pages = [item for item in projection_pages

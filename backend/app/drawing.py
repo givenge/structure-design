@@ -410,8 +410,6 @@ def _pocket_bottom_geometry(local_bbox, parameters, transform, parameter):
 
 
 def _pocket_bottom_face(solid, expected, parameters):
-    if math.isclose(parameters["length"], parameters["width"], rel_tol=0, abs_tol=1e-4):
-        return None
     radius = parameters["corner_radius"]
     expected_area = (parameters["length"] * parameters["width"]
                      - (4 - math.pi) * radius ** 2)
