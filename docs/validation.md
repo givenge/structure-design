@@ -839,3 +839,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-mixed-wire-orientation-final-5 backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision → **1 passed，1 Starlette/httpx 弃用提醒，63.75s**；sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py → **23 passed，1 warning，34.12s**；git diff --check通过。
 - .artifacts/pdf-qa/pytest-mixed-wire-orientation-final-5/test_four_manufacturing_proces0/four-process-arc-radius.pdf 共78页 A3（1190.88×841.68 pt，446,641 bytes）；文本确认第61/62页0° ±1°及同版STEP SHA，渲染目视检查通过，页内完整圆、D形、三角 wire 均可见，方向角、公差、修订号和摘要清楚。
 - P7.4 保持 [ ]；混合wire distance/angle、非 XY、多实例其它姿态、其他 feature 消费者、完整 GD&T 验算和完整 make test 尚未完成/运行。下一步评估 mixed-wire 的 distance/angle。
+
+## 2026-10-23：P7.4 混合多wire的直线 distance/angle STEP 投影（进行中）
+
+- 混合 sketch 中的 distance 目标按两个 line entity ID 和 positions 从 solver 最终边取点，先验证点距等于约束值，再唯一匹配对应 STEP 平面壁；angle 目标同样按两个 line ID 获取最终边，验证有向约束角与共享顶点，再要求两个 STEP 侧壁在切削深度起止端都包含同一唯一顶点。实例层级旋转按变换后的投影几何校验。
+- 集成样例在混合两个圆、三角形及 D 形弧/弦的 sketch 中增加 distance=1.67705 mm 和有向角 -116.565°（纸面内角63.4349°）。根件与45°副本均映射唯一，真实 STEP PDF 第63/64页有定位间距、第65/66页在共用角点画内角弧。
+- sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-mixed-wire-distance-angle-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision → **1 passed，1 Starlette/httpx 弃用提醒，64.92s**；sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py → **23 passed，1 warning，33.02s**；git diff --check通过。
+- .artifacts/pdf-qa/pytest-mixed-wire-distance-angle-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf 共82页 A3（1190.88×841.68 pt，456,248 bytes），文本确认根件与45°副本的1.67705 mm、63.4349°、STEP SHA和修订；第63–66页渲染目视检查通过。
+- P7.4 保持 [ ]；mixed-wire full circle radius、其它曲线、非 XY、其它特征消费者及完整GD&T仍待验收；完整make test未运行。下一步评估完整圆 wire 的 radius 公差到STEP圆柱面的唯一映射。

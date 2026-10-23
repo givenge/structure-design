@@ -1258,20 +1258,17 @@ def _sketch_polygon_angle_faces(solid, feature, sketch, instance, instances, con
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     lines = {item["entity_id"]: item for item in profile if item.get("type") == "line"}
     entity_ids = constraint.get("entity_ids", [])
-    if (sketch.get("plane") != "XY" or len(profile) < 3 or len(lines) != len(profile)
+    if (sketch.get("plane") != "XY" or len(lines) < 2
             or constraint.get("kind") != "angle" or len(entity_ids) != 2
             or any(entity_id not in lines for entity_id in entity_ids) or constraint.get("value") is None):
         return None
     from .sketch_solver import solve_sketch
     report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
-    if not wires or report["closed_wire_count"] != len(wires):
+    if not wires or report["closed_wire_count"] != len(wires) or _sketch_wire_edges(profile, entity_edges, wires) is None:
         return None
-    edges = [entity_edges.get(item["entity_id"]) for item in profile]
-    if (_sketch_wire_edges(profile, entity_edges, wires) is None
-            or any(edge is None or edge.geomType() != "LINE" for edge in edges)):
+    first, second = (entity_edges[entity_id] for entity_id in entity_ids)
+    if first.geomType() != "LINE" or second.geomType() != "LINE":
         return None
-    edge_by_id = dict(zip((item["entity_id"] for item in profile), edges))
-    first, second = (edge_by_id[entity_id] for entity_id in entity_ids)
     angle_geometry = _sketch_angle_geometry_for_segments(
         (first.startPoint().x, first.startPoint().y), (first.endPoint().x, first.endPoint().y),
         (second.startPoint().x, second.startPoint().y), (second.endPoint().x, second.endPoint().y),
@@ -1282,7 +1279,7 @@ def _sketch_polygon_angle_faces(solid, feature, sketch, instance, instances, con
     if transform is None:
         return None
     profile_edges = [((edge.startPoint().x, edge.startPoint().y),
-                      (edge.endPoint().x, edge.endPoint().y)) for edge in edges]
+                      (edge.endPoint().x, edge.endPoint().y)) for edge in (first, second)]
     faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
     if faces is None:
         return None
@@ -1291,7 +1288,7 @@ def _sketch_polygon_angle_faces(solid, feature, sketch, instance, instances, con
                         for point in angle_geometry[:3])
     z_start = _instance_point(tuple(origin), transform)[2]
     z_end = z_start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
-    face_by_id = dict(zip((item["entity_id"] for item in profile), faces))
+    face_by_id = dict(zip(entity_ids, faces))
     if not _step_faces_share_sketch_vertex(face_by_id[entity_ids[0]], face_by_id[entity_ids[1]],
                                            world_angle[0][:2], z_start, z_end):
         return None
