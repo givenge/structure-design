@@ -16,7 +16,8 @@ from fastapi.testclient import TestClient
 
 from app.cad import GeometryFailure, _step_nodes, build_geometry
 from app.drawing import (_draw_step_dimension_page, _drawing_annotation_rows, _drawing_schedules,
-                         _feature_detail_pages, _font, _same_version_analysis,
+                         _feature_detail_pages, _font, _instance_point, _instance_transform,
+                         _same_version_analysis,
                          _step_dimension_annotations)
 from app.domain import MAX_STEP_IMPORT_BYTES
 from app.main import create_app
@@ -544,6 +545,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             ], "constraints": [
                 {"constraint_id": "multiwire-arc-radius", "kind": "radius",
                  "entity_ids": ["arc"], "value": 2},
+                {"constraint_id": "multiwire-left-circle-radius", "kind": "radius",
+                 "entity_ids": ["left-circle"], "value": 1.5},
+                {"constraint_id": "multiwire-right-circle-radius", "kind": "radius",
+                 "entity_ids": ["right-circle"], "value": 1.5},
                 {"constraint_id": "multiwire-arc-angle", "kind": "arc_angle",
                  "entity_ids": ["arc"], "value": 180},
                 {"constraint_id": "multiwire-arc-join-a", "kind": "coincident",
@@ -743,6 +748,14 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "constraint_id": "multiwire-arc-radius", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-multiwire-circle-radius", "sketch_id": "four-cnc-multiwire-sketch",
+             "constraint_id": "multiwire-left-circle-radius", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-multiwire-right-circle-radius", "sketch_id": "four-cnc-multiwire-sketch",
+             "constraint_id": "multiwire-right-circle-radius", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
             {"annotation_id": "four-cnc-multiwire-arc-angle", "sketch_id": "four-cnc-multiwire-sketch",
              "constraint_id": "multiwire-arc-angle", "kind": "angular", "value": 1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
@@ -824,7 +837,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                                if not value.startswith("已唯一映射")}
         assert not missing_projections, missing_projections
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 60, projection_status
+        assert len(projection_pages) == 64, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -851,6 +864,8 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert projection_status["four-cnc-polygon-cut-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-multiwire-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-multiwire-radius"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-multiwire-circle-radius"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-multiwire-right-circle-radius"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-multiwire-arc-angle"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-multiwire-triangle-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-multiwire-triangle-orientation"] == "已唯一映射 2 个同版 STEP 子形状"
@@ -1111,6 +1126,30 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert all(item["subshape_kind"] == "sketch-arc-radius"
                    and item["radius_geometry"][2] == pytest.approx(2)
                    for item in multiwire_radius_pages)
+        multiwire_circle_radius_pages = [item for item in projection_pages
+                                         if item["annotation"]["annotation_id"]
+                                         == "four-cnc-multiwire-circle-radius"]
+        assert len(multiwire_circle_radius_pages) == 2
+        multiwire_right_circle_radius_pages = [item for item in projection_pages
+                                               if item["annotation"]["annotation_id"]
+                                               == "four-cnc-multiwire-right-circle-radius"]
+        assert len(multiwire_right_circle_radius_pages) == 2
+        all_instances = {item["instance_id"]: item for item in project["instances"]}
+        cnc_instances = {key: item for key, item in all_instances.items()
+                         if item["definition_id"] == cnc["definition_id"]}
+        for pages, entity_id, local_center in (
+                (multiwire_circle_radius_pages, "left-circle", (-12, -3, 0)),
+                (multiwire_right_circle_radius_pages, "right-circle", (12, 3, 0))):
+            assert all(item["subshape_kind"] == "sketch-hole-radius"
+                       and item["radius_geometry"][2] == pytest.approx(1.5) for item in pages)
+            for item in pages:
+                transform = _instance_transform(cnc_instances[item["part"]["part_id"]], all_instances)
+                expected_center = _instance_point(local_center, transform)
+                assert item["radius_geometry"][:2] == pytest.approx(expected_center[:2])
+                cylinder = item["shape"]._geomAdaptor().Cylinder()
+                center = cylinder.Axis().Location()
+                assert (center.X(), center.Y(), cylinder.Radius()) == pytest.approx(
+                    (*expected_center[:2], 1.5))
         multiwire_angle_pages = [item for item in projection_pages
                                  if item["annotation"]["annotation_id"] == "four-cnc-multiwire-arc-angle"]
         assert len(multiwire_angle_pages) == 2

@@ -1155,6 +1155,17 @@ class Project(StrictModel):
                                          and math.isclose(item.value, constraint.value or 0,
                                                           rel_tol=1e-7, abs_tol=1e-4)
                                          for item in sketch.constraints))
+                multiwire_circle_target = (constraint is not None and constraint.kind == "radius"
+                                           and entity is not None and entity.type == "circle"
+                                           and len(profile) > 1 and single_cut
+                                           and all(item.kind == "radius" and item.entity_ids == [entity.entity_id]
+                                                   and item.value is not None
+                                                   and math.isclose(item.value, constraint.value or 0,
+                                                                    rel_tol=1e-7, abs_tol=1e-4)
+                                                   for item in sketch.constraints
+                                                   if entity.entity_id in item.entity_ids)
+                                           and any(item.kind == "radius" and item.entity_ids == [entity.entity_id]
+                                                   for item in sketch.constraints))
                 arc_target = (constraint is not None and entity is not None and entity.type == "arc"
                               and len(consumers) == 1 and consumers[0].type == "cut"
                               and constraint.kind == "radius" and _arc_dimension_profile(sketch, constraint))
@@ -1165,7 +1176,8 @@ class Project(StrictModel):
                 if (consumer_definition is None or consumer_definition.manufacturing is None
                         or consumer_definition.manufacturing.process != "cnc" or sketch.plane != "XY"
                         or not sketch.constraints or not (line_target or distance_target or angle_target
-                                                          or circle_target or arc_target or arc_angle_target
+                                                          or circle_target or multiwire_circle_target
+                                                          or arc_target or arc_angle_target
                                                           or orientation_target)):
                     raise ValueError("Sketch annotations require a supported CNC profile dimension or circle/arc target")
                 is_angle = constraint.kind in ("angle", "arc_angle", "orientation")

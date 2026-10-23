@@ -847,3 +847,19 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-mixed-wire-distance-angle-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision → **1 passed，1 Starlette/httpx 弃用提醒，64.92s**；sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py → **23 passed，1 warning，33.02s**；git diff --check通过。
 - .artifacts/pdf-qa/pytest-mixed-wire-distance-angle-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf 共82页 A3（1190.88×841.68 pt，456,248 bytes），文本确认根件与45°副本的1.67705 mm、63.4349°、STEP SHA和修订；第63–66页渲染目视检查通过。
 - P7.4 保持 [ ]；mixed-wire full circle radius、其它曲线、非 XY、其它特征消费者及完整GD&T仍待验收；完整make test未运行。下一步评估完整圆 wire 的 radius 公差到STEP圆柱面的唯一映射。
+
+## 2026-10-23：P7.4 混合多wire full-circle radius STEP 引线（进行中）
+
+- CNC cut 混合多wire中的完整圆 radius 标注现在按 circle entity ID 取 solver edge，验证半径约束与完整圆周一致，再以 STEP 圆柱圆心、半径、轴向范围和面面积唯一匹配；圆柱面引用回到准确圆心，径向引线落在该圆轮廓上。其它圆/弧 wire 的约束不会被误当成当前目标。
+- 真实 mixed-wire sketch 包含两个完整圆、直线三角、D形弧/弦；只注释其中一个圆的半径。根件与45°副本在最终 STEP/PDF 均显示各自 R1.5 ±0.1 mm；旧的单圆 CNC 孔半径 annotation 也在同一回归继续唯一通过。重复圆 profile 会先由 canonical profile signature 检出并回退索引。
+- sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py → **15 passed，1 warning，50.83s**；sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py → **23 passed，1 warning，33.13s**；真实集成 sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-multiwire-circle-radius-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision → **1 passed，1 Starlette/httpx 弃用提醒，66.35s**。git diff --check通过。
+- .artifacts/pdf-qa/pytest-multiwire-circle-radius-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf 共85页 A3（1190.88×841.68 pt，465,157 bytes），文本确认两个实例均有R1.5 ±0.1 mm；渲染目视检查第57/58页，引线目标与圆边重合且 STEP SHA/修订清楚。
+- P7.4 保持 [ ]；同半径多圆的目标 ID 消歧、非 XY 姿态、其他 feature 消费者及完整 GD&T 仍未完成，完整make test未运行。下一步验证相同半径多个圆的 annotation entity ID 不会认领错误圆柱壁。
+
+## 2026-10-23：P7.4 同半径多圆的 entity-ID 半径映射（进行中）
+
+- 同一混合 CNC cut 内的 left-circle/right-circle 均为半径1.5 mm，分别添加 radius annotation。集成断言按完整装配实例树变换两圆心，并逐实例核对 `radius_geometry` 和真实 STEP 圆柱面的轴线中心；根件及45°副本的两条标注均只落在各自 circle entity ID 对应的圆柱壁。
+- 首次回归暴露测试辅助代码只保留 CNC 实例、漏掉导入装配父节点，导致预期世界坐标无法计算；改用完整实例树后重跑通过。生产映射此前未失败。
+- `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-multiwire-circle-id-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed，1 Starlette/httpx 弃用提醒，67.21s**；`git diff --check` 通过。
+- `.artifacts/pdf-qa/pytest-multiwire-circle-id-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 共87页 A3（1190.88×841.68 pt，471,089 bytes）；文本确认第57–60页的左/右圆与根件/45°副本分别标注 R1.5 ±0.1 mm，四页渲染目检通过，箭头均指向圆边，修订号及 STEP SHA 清楚。
+- P7.4 保持 `[ ]`；倾斜实例、其它曲线类型、其它 feature 消费者和完整 GD&T 几何验算仍未完成，完整 `make test` 未运行。下一步评估倾斜实例中 CNC 圆/线目标的实际 STEP 投影视向与唯一匹配；不支持的姿态继续只列来源索引。

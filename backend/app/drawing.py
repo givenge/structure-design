@@ -706,6 +706,38 @@ def _sketch_arc_cylinder_face(solid, feature, sketch, instance, instances, const
     return _sketch_arc_step_face(solid, feature, sketch, transform, geometry)
 
 
+def _sketch_multiwire_circle_radius_face(solid, feature, sketch, instance, instances, constraint):
+    # shortcut: only XY full circles in CNC cuts; extend when tilted planes or other consumers need projection.
+    profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
+    entity_id = constraint.get("entity_ids", [None])[0]
+    circle = next((item for item in profile
+                   if item.get("entity_id") == entity_id and item.get("type") == "circle"), None)
+    if sketch.get("plane") != "XY" or len(profile) <= 1 or circle is None:
+        return None
+    dimensions = [item for item in sketch.get("constraints", []) if entity_id in item.get("entity_ids", [])]
+    if (constraint not in dimensions or not dimensions
+            or any(item.get("kind") != "radius" or item.get("entity_ids") != [entity_id]
+                   or item.get("value") is None for item in dimensions)):
+        return None
+    from .sketch_solver import solve_sketch
+    report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
+    if not wires or report["closed_wire_count"] != len(wires) or _sketch_wire_edges(profile, entity_edges, wires) is None:
+        return None
+    edge = entity_edges.get(entity_id)
+    geometry = _sketch_arc_edge_geometry(edge) if edge is not None else None
+    if (geometry is None or not math.isclose(abs(geometry[4]), 2 * math.pi, rel_tol=0, abs_tol=1e-5)
+            or any(not math.isclose(geometry[2], item["value"], rel_tol=1e-7, abs_tol=1e-4)
+                   for item in dimensions)):
+        return None
+    transform = _instance_transform(instance, instances)
+    mapped = (_sketch_arc_step_face(solid, feature, sketch, transform, geometry)
+              if transform is not None else None)
+    if mapped is None:
+        return None
+    face, world_geometry, _ = mapped
+    return face, (2 * geometry[2], 2 * geometry[2]), (*world_geometry[:3], world_geometry[3])
+
+
 def _sketch_arc_chord_side_faces(solid, feature, sketch, instance, instances):
     constraint = next((item for item in sketch.get("constraints", [])
                        if item.get("kind") in ("radius", "arc_angle")), None)
@@ -1491,6 +1523,7 @@ def _step_dimension_annotations(project, step_shape):
                     spans = [bbox["max"][axis] - bbox["min"][axis] for axis in range(3)]
                     subshape = solid
                     subshape_kind = None
+                    radius_geometry = None
                     local_bbox = part.get("local_bbox") if is_pocket or is_pocket_radius or is_counterbore else None
                     if (is_pocket or is_pocket_radius or is_counterbore) and local_bbox is None:
                         reason = "仅参数索引：同版 STEP 零件没有局部加工边界"
@@ -1611,8 +1644,21 @@ def _step_dimension_annotations(project, step_shape):
                                 entity = next((item for item in sketch["entities"]
                                                if item["entity_id"] == sketch_constraint["entity_ids"][0]), None)
                                 if entity is not None and entity.get("type") == "circle":
-                                    subshape = _sketch_hole_face(solid, feature, sketch,
-                                                                 instances.get(part.get("part_id"), {}), instances)
+                                    profile = [item for item in sketch["entities"] if not item.get("construction")]
+                                    if len(profile) == 1:
+                                        subshape = _sketch_hole_face(solid, feature, sketch,
+                                                                     instances.get(part.get("part_id"), {}), instances)
+                                    else:
+                                        if _duplicate_profile_feature(features.values(), sketches, feature):
+                                            reason = "仅参数索引：不同草图引用同一 STEP 多圆切削侧壁"
+                                            break
+                                        mapped = _sketch_multiwire_circle_radius_face(
+                                            solid, feature, sketch, instances.get(part.get("part_id"), {}),
+                                            instances, sketch_constraint)
+                                        if mapped is None:
+                                            reason = "仅参数索引：圆 entity ID 的半径与 STEP 圆柱不能唯一匹配"
+                                            break
+                                        subshape, model_size, radius_geometry = mapped
                                     if subshape is None:
                                         reason = "仅参数索引：圆半径、位置和轴向范围不能唯一匹配 STEP 圆柱"
                                         break
@@ -1883,7 +1929,7 @@ def _step_dimension_annotations(project, step_shape):
                            and sketch_constraint.get("kind") == "angle" else {}),
                         **({"radius_geometry": radius_geometry} if is_pocket_radius or
                            sketch_constraint is not None and sketch_constraint.get("kind") == "radius"
-                           and subshape_kind == "sketch-arc-radius" else {}),
+                           and subshape_kind in ("sketch-arc-radius", "sketch-hole-radius") else {}),
                         **({"arc_geometry": arc_geometry} if sketch_constraint is not None
                            and sketch_constraint.get("kind") == "arc_angle" else {}),
                         **({"orientation_geometry": orientation_geometry} if sketch_constraint is not None
