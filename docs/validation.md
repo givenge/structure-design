@@ -807,3 +807,27 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 增加 API 回归：solver 确认双圆 sketch 有两个闭合 wires，但 CNC cut 返回 geometry_failure 且项目修订保持不变。
 - sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py::test_multiwire_cut_rejects_curved_profiles_without_step_mapping → **1 passed，1 Starlette/httpx 弃用提醒，5.46s**。这项只验证 fail-closed 边界，没有开放曲线多 wire。
 - 下一步仅在能为每个 wire 唯一匹配 STEP 平面/圆柱侧壁并有真实多实例 PDF 回归后再开放曲线多 wire；此前接受范围保持为互不重叠、不嵌套且每个 cutter 实际切入材料的 XY 直线多边形。
+
+## 2026-10-23：P7.4 多闭合 XY 圆轮廓的 STEP 圆柱映射（进行中）
+
+- 在上文多线轮廓支持的基础上，单个 CNC cut 现接受多个互不重叠、不嵌套的完整 XY 圆 wire。CAD 按 wire 分别建面、拉伸并检查每个 cutter 与当前目标实体相交；混合圆/直线和弧/弦 wire 仍拒绝。工程图通过 solver entity ID 找到每个整圆 edge，再以圆心、半径、完整扫角、STEP 圆柱面面积和轴向包围盒唯一匹配侧壁，并将多个柱面作为同一 feature.length 投影。
+- 真实混合 STEP 集成加入双圆切削，两个 CNC 实例（原件与绕 Z 轴45°副本）均映射两条 STEP 圆柱侧壁。PDF 页面显示切深10 mm和轮廓总体跨度9 mm。原先用于验证曲线拒绝的双圆负例已改为混合圆/多边形 wire 拒绝回归，单纯多圆 wire 现在走真实 CAD/PDF 成功路径。
+- sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-multi-circle backend/tests/test_sketch_features.py backend/tests/test_step_import.py::test_declared_units_override_assumption_and_imported_parts_accept_real_cut_features backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision → **17 passed，1 Starlette/httpx 弃用提醒，101.20s**。git diff --check 通过。
+- .artifacts/pdf-qa/pytest-multi-circle/test_four_manufacturing_proces0/four-process-arc-radius.pdf 共69页 A3（1190.88×841.68 pt，415,474 bytes）；PDF文本确认第53/54页显示根件/45°副本的10 ±0.1 mm与STEP切削宽度9 mm；已渲染目视检查，双圆投影、尺寸、公差、修订与STEP摘要清楚。
+- P7.4 保持 **[ ]**。混合圆/直线、多 wire 圆弧/弦线、非 XY 多 wire 和其他特征消费者仍未支持；完整 make test 未运行。下一步评估同一 cut 中完整圆 wire 与直线多边形 wire 的混合投影。
+
+## 2026-10-23：P7.4 同一 CNC cut 混合多wire STEP 映射（进行中）
+
+- 单个 XY CNC cut 可将多个闭合 wire 混合组合；当前实体类型为 line、three-point arc 和 full circle。CAD 对每个 wire 独立生成 cutter compound，并在目标 B-rep 上检查每个轮廓均实际移除材料；wire 间面积重叠/嵌套仍拒绝整项修订。
+- 工程图通过 solver 返回的 source entity ID 找到所属 wire edge。直线逐边匹配唯一 STEP 平面壁；完整圆及圆弧分别按 STEP 圆柱面圆心、半径、扫角、轴向包围盒及面积唯一匹配。新增真实 CNC cut 混合两个圆、一个三角直线轮廓和一个 D 形弧/弦 wire；根件与45°旋转副本都生成同版 feature.length 投影，页面显示10 mm切深、18 mm总轮廓跨度。混合轮廓含多个圆弧与直线的曲线交点、其它曲线类型及局部弧约束公差还未扩展。
+- sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-mixed-multiwire backend/tests/test_sketch_features.py backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision → **16 passed，1 Starlette/httpx 弃用提醒，101.11s**；sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py → **22 passed，1 warning，31.15s**；git diff --check通过。
+- .artifacts/pdf-qa/pytest-mixed-multiwire/test_four_manufacturing_proces0/four-process-arc-radius.pdf 共69页 A3（1190.88×841.68 pt，419,118 bytes）；第53/54页 PDF文本确认根件与45°副本均显示切深10 mm、STEP宽18 mm；已渲染目视检查，两页多wire侧壁轮廓、公差、修订和STEP摘要可读。
+- P7.4 保持 **[ ]**。完整make test未运行；PDF/STEP/PNG只在忽略目录.artifacts/pdf-qa/，隔离测试未修改.local-data/。下一步验证多wire中的半径/arc_angle来源目标与最终圆柱面的entity-ID唯一绑定。
+
+## 2026-10-23：P7.4 混合多wire的弧与直线公差投影（进行中）
+
+- 草图契约现在允许一个混合多wire cut 中的圆弧按自身 entity ID 绑定唯一 chord；仅该弧的 radius/arc_angle、两项尺寸至多各一项、恰好两个弧-弦端点 coincident 约束可作为目标，其它wire自己的约束不参与该弧目标校验。solver 最终弧的半径/扫角需符合目标，最终STEP圆柱面仍按圆心、半径、扫角/面积和轴向范围唯一匹配。
+- 同一混合 sketch 的直线长度也可按目标 entity ID 唯一匹配一段 STEP 平面壁。集成样例的多wire包含两个完整圆、约束后的3 mm三角底边和约束后的 R2/180°弧/弦；CAD真切削、根件/45°副本 STEP 投影和 PDF schedule 均绑定同一修订。其它直线 target 不会因为草图里含有弧 wire 就被拒绝。
+- sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py → **15 passed，1 Starlette/httpx 弃用提醒，50.83s**；sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py → **23 passed，1 warning，36.87s**；混合 STEP/PDF 集成 sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-mixed-wire-line-length backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision → **1 passed，1 warning，66.87s**。warning为Starlette/httpx测试客户端弃用提醒；git diff --check通过。
+- .artifacts/pdf-qa/pytest-mixed-wire-line-length/test_four_manufacturing_proces0/four-process-arc-radius.pdf 共76页 A3（1190.88×841.68 pt，437,889 bytes）；文本核对根件/45°副本的 R2 ±0.1 mm、180° ±1°、直壁3 ±0.1 mm与多wire总切深10 mm，渲染目检第55–60页，标注和摘要清楚。
+- P7.4 保持 [ ]；mixed-wire 直线 distance/angle/orientation、多wire共享顶点唯一性、非 XY 姿态、其他 feature 消费者、完整 GD&T 验算和完整 make test 未完成/未运行。下一步扩展 mixed-wire 的直线实体约束定位/角度/方向引线。

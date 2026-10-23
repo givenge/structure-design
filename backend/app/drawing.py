@@ -595,35 +595,51 @@ def _sketch_arc_constraint_geometry(sketch, constraint):
     if sketch.get("plane") != "XY" or constraint.get("kind") not in ("radius", "arc_angle"):
         return None
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
-    if len(profile) != 2:
+    entity_id = constraint.get("entity_ids", [None])[0]
+    arc = next((item for item in profile
+                if item.get("entity_id") == entity_id and item.get("type") == "arc"), None)
+    if arc is None:
         return None
-    arc = next((item for item in profile if item.get("type") == "arc"), None)
-    chord = next((item for item in profile if item.get("type") == "line"), None)
+    chords = [item for item in profile if item.get("type") == "line" and (
+        math.dist(arc["start"], item["start"]) <= 1e-7
+        and math.dist(arc["end"], item["end"]) <= 1e-7
+        or math.dist(arc["start"], item["end"]) <= 1e-7
+        and math.dist(arc["end"], item["start"]) <= 1e-7)]
+    if len(chords) != 1:
+        return None
+    chord = chords[0]
     constraints = sketch.get("constraints", [])
-    dimensions = [item for item in constraints if item.get("kind") in ("radius", "arc_angle")]
-    joins = [item for item in constraints if item.get("kind") == "coincident"]
-    if (arc is None or chord is None or constraint not in dimensions or not 1 <= len(dimensions) <= 2
+    related = [item for item in constraints
+               if arc["entity_id"] in item.get("entity_ids", [])
+               or chord["entity_id"] in item.get("entity_ids", [])]
+    dimensions = [item for item in related if item.get("kind") in ("radius", "arc_angle")]
+    joins = [item for item in related if item.get("kind") == "coincident"]
+    if (constraint not in dimensions or not 1 <= len(dimensions) <= 2
             or len({item["kind"] for item in dimensions}) != len(dimensions)
-            or len(joins) != 2 or len(constraints) != 2 + len(dimensions)
+            or len(joins) != 2 or len(related) != 2 + len(dimensions)
             or constraint.get("entity_ids") != [arc["entity_id"]]
             or any(item.get("entity_ids") != [arc["entity_id"]] or item.get("value") is None
                    for item in dimensions)
             or any(set(item.get("entity_ids", [])) != {arc["entity_id"], chord["entity_id"]}
                    for item in joins)):
         return None
-    if not (math.dist(arc["start"], chord["start"]) <= 1e-7
-            and math.dist(arc["end"], chord["end"]) <= 1e-7
-            or math.dist(arc["start"], chord["end"]) <= 1e-7
-            and math.dist(arc["end"], chord["start"]) <= 1e-7):
-        return None
     from .sketch_solver import solve_sketch
-    report, wires = solve_sketch(sketch, return_wires=True)
-    if report["closed_wire_count"] != 1 or len(wires) != 1:
+    report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
+    if not wires or report["closed_wire_count"] != len(wires) or _sketch_wire_edges(profile, entity_edges, wires) is None:
         return None
-    arcs = [edge for edge in wires[0].Edges() if edge.geomType() == "CIRCLE"]
-    if len(arcs) != 1:
+    arc_edge, chord_edge = entity_edges.get(arc["entity_id"]), entity_edges.get(chord["entity_id"])
+    if arc_edge is None or chord_edge is None or arc_edge.geomType() != "CIRCLE" or chord_edge.geomType() != "LINE":
         return None
-    geometry = _sketch_arc_edge_geometry(arcs[0])
+    if not (math.dist((arc_edge.startPoint().x, arc_edge.startPoint().y),
+                      (chord_edge.startPoint().x, chord_edge.startPoint().y)) <= 1e-6
+            and math.dist((arc_edge.endPoint().x, arc_edge.endPoint().y),
+                          (chord_edge.endPoint().x, chord_edge.endPoint().y)) <= 1e-6
+            or math.dist((arc_edge.startPoint().x, arc_edge.startPoint().y),
+                         (chord_edge.endPoint().x, chord_edge.endPoint().y)) <= 1e-6
+            and math.dist((arc_edge.endPoint().x, arc_edge.endPoint().y),
+                          (chord_edge.startPoint().x, chord_edge.startPoint().y)) <= 1e-6):
+        return None
+    geometry = _sketch_arc_edge_geometry(arc_edge)
     if geometry is None:
         return None
     cx, cy, radius, start, sweep = geometry
@@ -736,6 +752,41 @@ def _sketch_arc_chord_side_faces(solid, feature, sketch, instance, instances):
         return None
     _, ymin, _, ymax = _arc_bounds(cx, cy, radius, start, sweep)
     return cq.Compound.makeCompound([arc_face, faces[0]]), (feature["parameters"]["length"], ymax - ymin)
+
+
+def _sketch_multiwire_cut_faces(solid, feature, sketch, instance, instances, solved):
+    profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
+    report, wires, entity_edges = solved
+    if (sketch.get("plane") != "XY" or len(wires) <= 1 or report["closed_wire_count"] != len(wires)
+            or not profile or any(item.get("type") not in ("line", "arc", "circle") for item in profile)):
+        return (len(wires), None) if len(wires) > 1 else None
+    edges = _sketch_wire_edges(profile, entity_edges, wires)
+    transform = _instance_transform(instance, instances)
+    if edges is None or transform is None:
+        return len(wires), None
+    faces, y_values = [], []
+    for edge in edges:
+        if edge.geomType() == "LINE":
+            start, end = edge.startPoint(), edge.endPoint()
+            mapped = _sketch_profile_faces(
+                solid, feature, sketch, transform, [((start.x, start.y), (end.x, end.y))])
+            if mapped is None:
+                return len(wires), None
+            faces.extend(mapped)
+            y_values.extend((start.y, end.y))
+        elif edge.geomType() == "CIRCLE":
+            geometry = _sketch_arc_edge_geometry(edge)
+            mapped = (_sketch_arc_step_face(solid, feature, sketch, transform, geometry)
+                      if geometry is not None else None)
+            if mapped is None:
+                return len(wires), None
+            faces.append(mapped[0])
+            _, ymin, _, ymax = _arc_bounds(*geometry)
+            y_values.extend((ymin, ymax))
+        else:
+            return len(wires), None
+    return len(wires), (cq.Compound.makeCompound(faces),
+                        (feature["parameters"]["length"], max(y_values) - min(y_values)))
 
 
 # shortcut: arc profiles other than a two-semicircle capsule use their own STEP face matcher.
@@ -993,7 +1044,7 @@ def _sketch_rectangle_faces(solid, feature, sketch, instance, instances):
 # shortcut: arc profiles keep their own face matcher until constrained curved edges are supported.
 def _sketch_polygon_faces(solid, feature, sketch, instance, instances):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
-    if (sketch.get("plane") != "XY" or len(profile) < 3
+    if (sketch.get("plane") != "XY" or not profile
             or any(item.get("type") != "line" for item in profile)):
         return None
     from .sketch_solver import solve_sketch
@@ -1042,19 +1093,17 @@ def _sketch_polygon_distance_faces(solid, feature, sketch, instance, instances, 
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     lines = {item["entity_id"]: item for item in profile if item.get("type") == "line"}
     entity_ids = constraint.get("entity_ids", [])
-    if (sketch.get("plane") != "XY" or len(profile) < 3 or len(lines) != len(profile)
+    if (sketch.get("plane") != "XY" or not lines
             or constraint.get("kind") != "distance" or len(entity_ids) != 2
             or any(entity_id not in lines for entity_id in entity_ids)):
         return None
     from .sketch_solver import solve_sketch
     report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
-    if not wires or report["closed_wire_count"] != len(wires):
-        return None
-    edges = [entity_edges.get(item["entity_id"]) for item in profile]
-    if (_sketch_wire_edges(profile, entity_edges, wires) is None
-            or any(edge is None or edge.geomType() != "LINE" for edge in edges)):
+    if not wires or report["closed_wire_count"] != len(wires) or _sketch_wire_edges(profile, entity_edges, wires) is None:
         return None
     first, second = (entity_edges[entity_id] for entity_id in entity_ids)
+    if first.geomType() != "LINE" or second.geomType() != "LINE":
+        return None
     points = _sketch_distance_geometry(
         (first.startPoint().x, first.startPoint().y), (first.endPoint().x, first.endPoint().y),
         (second.startPoint().x, second.startPoint().y), (second.endPoint().x, second.endPoint().y),
@@ -1065,7 +1114,7 @@ def _sketch_polygon_distance_faces(solid, feature, sketch, instance, instances, 
     if transform is None:
         return None
     profile_edges = [((edge.startPoint().x, edge.startPoint().y),
-                      (edge.endPoint().x, edge.endPoint().y)) for edge in edges]
+                      (edge.endPoint().x, edge.endPoint().y)) for edge in (first, second)]
     faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
     if faces is None:
         return None
@@ -1082,7 +1131,7 @@ def _sketch_polygon_orientation_faces(solid, feature, sketch, instance, instance
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     lines = {item["entity_id"]: item for item in profile if item.get("type") == "line"}
     entity_ids = constraint.get("entity_ids", [])
-    if (sketch.get("plane") != "XY" or len(profile) < 3 or len(lines) != len(profile)
+    if (sketch.get("plane") != "XY" or not lines
             or constraint.get("kind") != "orientation" or len(entity_ids) != 1
             or entity_ids[0] not in lines or constraint.get("value") is None):
         return None
@@ -1090,11 +1139,11 @@ def _sketch_polygon_orientation_faces(solid, feature, sketch, instance, instance
     report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
     if not wires or report["closed_wire_count"] != len(wires):
         return None
-    edges = [entity_edges.get(item["entity_id"]) for item in profile]
-    if (_sketch_wire_edges(profile, entity_edges, wires) is None
-            or any(edge is None or edge.geomType() != "LINE" for edge in edges)):
+    if _sketch_wire_edges(profile, entity_edges, wires) is None:
         return None
     edge = entity_edges[entity_ids[0]]
+    if edge.geomType() != "LINE":
+        return None
     start = (edge.startPoint().x, edge.startPoint().y)
     end = (edge.endPoint().x, edge.endPoint().y)
     degrees = math.degrees(math.atan2(end[1] - start[1], end[0] - start[0]))
@@ -1103,8 +1152,8 @@ def _sketch_polygon_orientation_faces(solid, feature, sketch, instance, instance
     transform = _instance_transform(instance, instances)
     if transform is None:
         return None
-    profile_edges = [((item.startPoint().x, item.startPoint().y),
-                      (item.endPoint().x, item.endPoint().y)) for item in edges]
+    profile_edges = [((edge.startPoint().x, edge.startPoint().y),
+                      (edge.endPoint().x, edge.endPoint().y))]
     faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
     if faces is None:
         return None
@@ -1120,32 +1169,28 @@ def _sketch_polygon_line_face(solid, feature, sketch, instance, instances, const
     entity_id = constraint.get("entity_ids", [None])[0]
     target_length = constraint.get("value")
     if (sketch.get("plane") != "XY" or constraint.get("kind") != "length"
-            or target_length is None
-            or len(profile) < 3 or any(item.get("type") != "line" for item in profile)
-            or not any(item["entity_id"] == entity_id for item in profile)):
+            or target_length is None or not any(item.get("entity_id") == entity_id
+                                                 and item.get("type") == "line" for item in profile)):
         return None
     from .sketch_solver import solve_sketch
     report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
-    if not wires or report["closed_wire_count"] != len(wires):
+    if not wires or report["closed_wire_count"] != len(wires) or _sketch_wire_edges(profile, entity_edges, wires) is None:
         return None
-    edges = [entity_edges.get(item["entity_id"]) for item in profile]
-    wire_edges = _sketch_wire_edges(profile, entity_edges, wires)
-    if (wire_edges is None or any(edge is None or edge.geomType() != "LINE" for edge in edges)):
+    edge = entity_edges[entity_id]
+    if edge.geomType() != "LINE":
         return None
     transform = _instance_transform(instance, instances)
     if transform is None:
         return None
     profile_edges = [((edge.startPoint().x, edge.startPoint().y),
-                      (edge.endPoint().x, edge.endPoint().y)) for edge in edges]
+                      (edge.endPoint().x, edge.endPoint().y))]
     faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
     if faces is None:
         return None
-    edge_index = next(index for index, item in enumerate(profile) if item["entity_id"] == entity_id)
-    edge = edges[edge_index]
     if not math.isclose(edge.Length(), target_length, rel_tol=1e-7, abs_tol=1e-4):
         return None
-    face = faces[edge_index]
-    projection_edge = wire_edges[edge_index]
+    face = faces[0]
+    projection_edge = edge
     dx = projection_edge.endPoint().x - projection_edge.startPoint().x
     dy = projection_edge.endPoint().y - projection_edge.startPoint().y
     length = math.hypot(dx, dy)
@@ -1221,8 +1266,8 @@ def _sketch_polygon_angle_faces(solid, feature, sketch, instance, instances, con
 
 def _sketch_profile_signature(sketch):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
-    if (sketch.get("plane") != "XY" or len(profile) < 3
-            or any(item.get("type") not in ("line", "arc") for item in profile)):
+    if (sketch.get("plane") != "XY" or not profile
+            or any(item.get("type") not in ("line", "arc", "circle") for item in profile)):
         return None
     from .sketch_solver import solve_sketch
     report, wires = solve_sketch(sketch, return_wires=True)
@@ -1660,9 +1705,36 @@ def _step_dimension_annotations(project, step_shape):
                                 reason = "仅参数索引：草图约束不能映射到当前支持的 STEP 子形状"
                                 break
                         else:
-                            subshape = _sketch_hole_face(solid, feature, sketch,
-                                                         instances.get(part.get("part_id"), {}), instances)
-                        if sketch_constraint is None and subshape is not None:
+                            profile_entities = [item for item in sketch["entities"] if not item.get("construction")]
+                            profile_types = {item.get("type") for item in profile_entities}
+                            multiwire_candidate = (feature.get("type") == "cut" and (
+                                len(profile_entities) > 4 or "arc" in profile_types
+                                or "circle" in profile_types and (len(profile_types) > 1
+                                                                  or sum(item.get("type") == "circle"
+                                                                         for item in profile_entities) > 1)))
+                            mapped_multiwire = None
+                            if multiwire_candidate:
+                                from .sketch_solver import solve_sketch
+                                solved = solve_sketch(sketch, return_entity_edges=True)
+                                mapped_multiwire = _sketch_multiwire_cut_faces(
+                                    solid, feature, sketch, instances.get(part.get("part_id"), {}), instances, solved)
+                            if mapped_multiwire is not None:
+                                if mapped_multiwire[1] is None:
+                                    reason = "仅参数索引：多 wire 轮廓不能逐边唯一映射到 STEP 侧壁"
+                                    break
+                                if _duplicate_profile_feature(features.values(), sketches, feature):
+                                    reason = "仅参数索引：不同草图引用同一 STEP 多轮廓切削侧壁"
+                                    break
+                                subshape, model_size = mapped_multiwire[1]
+                                subshape_kind = ("sketch-polygon-cut" if profile_types == {"line"}
+                                                 else "sketch-multiwire-cut")
+                                view_name = "侧视 / YZ 多轮廓切削壁"
+                            else:
+                                subshape = _sketch_hole_face(solid, feature, sketch,
+                                                             instances.get(part.get("part_id"), {}), instances)
+                        if sketch_constraint is None and subshape_kind is not None:
+                            pass
+                        elif sketch_constraint is None and subshape is not None:
                             circle = next(item for item in sketch["entities"]
                                           if item.get("type") == "circle" and not item.get("construction"))
                             radius = next((item["value"] for item in sketch.get("constraints", [])
@@ -2149,7 +2221,7 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         vertical = target if detail["axis"] == 1 else f"STEP 外形 Y {detail['model_size'][1]:g} mm"
     elif detail.get("subshape_kind") in (
             "sketch-hole-wall", "sketch-rect-cut", "sketch-arc-cut", "sketch-polygon-cut",
-            "sketch-capsule-cut"):
+            "sketch-capsule-cut", "sketch-multiwire-cut"):
         vertical = (f"STEP 圆孔直径 Ø{detail['model_size'][1]:g} mm"
                     if detail["subshape_kind"] == "sketch-hole-wall"
                     else f"STEP 切削宽度 {detail['model_size'][1]:g} mm")

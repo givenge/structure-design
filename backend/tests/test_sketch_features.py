@@ -129,23 +129,23 @@ def test_multi_polygon_cut_rejects_overlapping_nested_or_outside_wires(tmp_path,
         assert client.get(url).json()["current_version"] == 2
 
 
-def test_multiwire_cut_rejects_curved_profiles_without_step_mapping(tmp_path):
+def test_multiwire_cut_rejects_non_xy_profiles(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
         project = client.post("/api/v1/projects", json={}).json()
         url = f"/api/v1/projects/{project['id']}"
         sketch = {
-            "sketch_id": "multi-circle-profile", "name": "双圆轮廓", "plane": "XY",
-            "origin": [30, 30, 40], "entities": [
-                {"entity_id": "left-circle", "type": "circle", "center": [0, 0], "radius": 2},
-                {"entity_id": "right-circle", "type": "circle", "center": [8, 0], "radius": 2},
+            "sketch_id": "non-xy-profile", "name": "XZ 双轮廓", "plane": "XZ",
+            "origin": [30, 40, 0], "entities": [
+                {"entity_id": "first", "type": "circle", "center": [0, 0], "radius": 2},
+                {"entity_id": "second", "type": "circle", "center": [8, 0], "radius": 2},
             ], "constraints": [],
         }
         response = add_sketch(client, url, 1, sketch)
         assert response.status_code == 200, response.text
         assert response.json()["project"]["geometry"]["sketch_reports"][-1]["closed_wire_count"] == 2
-        response = add_feature(client, url, 2, "unsupported-multi-circle-cut", "cut",
-                               "multi-circle-profile", 42, reverse=True)
+        response = add_feature(client, url, 2, "unsupported-non-xy-cut", "cut",
+                               "non-xy-profile", 42, reverse=True)
         assert response.status_code == 422
         assert response.json()["detail"]["code"] == "geometry_failure"
         assert client.get(url).json()["current_version"] == 2

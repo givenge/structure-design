@@ -787,11 +787,12 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
         if kind == "hole" and (len(profile_entities) != 1 or profile_entities[0].get("type") != "circle"):
             raise GeometryFailure("invalid_hole: a hole requires one complete circle", fid)
         if kind == "cut" and len(item[1]) > 1:
-            # shortcut: multiple wires require closed XY line polygons that each cut material; expand with real CAD coverage.
+            # shortcut: multiwire cuts support XY lines and circular edges only; add complete CAD/STEP coverage before other curves.
+            profile_types = {entity.get("type") for entity in profile_entities}
             if (item[0]["plane"] != "XY" or not profile_entities
-                    or any(entity.get("type") != "line" for entity in profile_entities)
+                    or not profile_types <= {"line", "arc", "circle"}
                     or item[0]["closed_wire_count"] != len(item[1])):
-                raise GeometryFailure("invalid_profile: multiple cut wires require closed XY line polygons", fid)
+                raise GeometryFailure("invalid_profile: multiple cut wires require closed XY lines, arcs or circles", fid)
             plane = _plane_for_sketch(item[0], item[2])
             wires = [wire.moved(plane.location) for wire in item[1]]
             try:

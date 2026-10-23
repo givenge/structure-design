@@ -901,21 +901,28 @@ def _arc_dimension_profile(sketch, constraint):
     if sketch.plane != "XY" or constraint.kind not in ("radius", "arc_angle"):
         return False
     profile = [item for item in sketch.entities if not item.construction]
-    arcs = [item for item in profile if item.type == "arc"]
-    lines = [item for item in profile if item.type == "line"]
-    dimensions = [item for item in sketch.constraints if item.kind in ("radius", "arc_angle")]
-    joins = [item for item in sketch.constraints if item.kind == "coincident"]
-    if (len(profile) != 2 or len(arcs) != 1 or len(lines) != 1
-            or not 1 <= len(dimensions) <= 2
+    arc = next((item for item in profile
+                if item.entity_id == constraint.entity_ids[0] and item.type == "arc"), None)
+    if arc is None:
+        return False
+    chords = [item for item in profile if item.type == "line" and (
+        math.dist(arc.start, item.start) <= 1e-7 and math.dist(arc.end, item.end) <= 1e-7
+        or math.dist(arc.start, item.end) <= 1e-7 and math.dist(arc.end, item.start) <= 1e-7)]
+    if len(chords) != 1:
+        return False
+    chord = chords[0]
+    related = [item for item in sketch.constraints
+               if arc.entity_id in item.entity_ids or chord.entity_id in item.entity_ids]
+    dimensions = [item for item in related if item.kind in ("radius", "arc_angle")]
+    joins = [item for item in related if item.kind == "coincident"]
+    if (not 1 <= len(dimensions) <= 2
             or len({item.kind for item in dimensions}) != len(dimensions)
             or constraint.constraint_id not in {item.constraint_id for item in dimensions}
-            or len(joins) != 2 or len(sketch.constraints) != 2 + len(dimensions)
-            or any(set(item.entity_ids) != {arcs[0].entity_id, lines[0].entity_id} for item in joins)):
+            or len(joins) != 2 or len(related) != 2 + len(dimensions)
+            or any(set(item.entity_ids) != {arc.entity_id, chord.entity_id} for item in joins)
+            or any(item.entity_ids != [arc.entity_id] or item.value is None for item in dimensions)):
         return False
-    return (math.dist(arcs[0].start, lines[0].start) <= 1e-7
-            and math.dist(arcs[0].end, lines[0].end) <= 1e-7
-            or math.dist(arcs[0].start, lines[0].end) <= 1e-7
-            and math.dist(arcs[0].end, lines[0].start) <= 1e-7)
+    return True
 
 
 def _rectangle_orientation_matches(sketch, constraint):
@@ -1105,43 +1112,41 @@ class Project(StrictModel):
                 dimension_constraints = (bool(sketch and sketch.constraints)
                                          and all(item.kind in ("length", "distance", "angle", "orientation") and item.value is not None
                                               for item in sketch.constraints))
+                single_cut = len(consumers) == 1 and consumers[0].type == "cut"
                 line_target = (constraint is not None and constraint.kind == "length" and entity is not None
-                               and entity.type == "line" and consumers and consumers[0].type == "cut"
+                               and entity.type == "line" and single_cut
                                and dimension_constraints)
                 polygon_line_target = (constraint is not None and constraint.kind == "length"
                                        and entity is not None and entity.type == "line"
                                        and entity.entity_id in line_ids
-                                       and len(profile) >= 3 and len(line_ids) == len(profile)
-                                       and consumers and consumers[0].type == "cut")
+                                       and single_cut)
                 line_target = line_target or polygon_line_target
                 distance_target = (constraint is not None and constraint.kind == "distance"
                                    and len(profile) == 4 and len(line_ids) == 4
-                                   and set(constraint.entity_ids) <= line_ids and consumers
-                                   and consumers[0].type == "cut" and dimension_constraints)
+                                   and set(constraint.entity_ids) <= line_ids and single_cut
+                                   and dimension_constraints)
                 polygon_distance_target = (constraint is not None and constraint.kind == "distance"
-                                          and len(profile) >= 3 and len(line_ids) == len(profile)
+                                          and len(line_ids) >= 2
                                           and set(constraint.entity_ids) <= line_ids
-                                          and consumers and consumers[0].type == "cut")
+                                          and single_cut)
                 distance_target = distance_target or polygon_distance_target
                 angle_target = (constraint is not None and constraint.kind == "angle"
                                 and len(profile) == 4 and len(line_ids) == 4
-                                and set(constraint.entity_ids) <= line_ids and consumers
-                                and consumers[0].type == "cut" and dimension_constraints)
+                                and set(constraint.entity_ids) <= line_ids and single_cut
+                                and dimension_constraints)
                 polygon_angle_target = (constraint is not None and constraint.kind == "angle"
-                                        and len(profile) >= 3 and len(line_ids) == len(profile)
+                                        and len(line_ids) >= 2
                                         and set(constraint.entity_ids) <= line_ids
-                                        and consumers and consumers[0].type == "cut")
+                                        and single_cut)
                 angle_target = angle_target or polygon_angle_target
                 orientation_target = (constraint is not None and constraint.kind == "orientation"
                                       and entity is not None and entity.type == "line"
-                                      and len(profile) == 4 and len(line_ids) == 4 and consumers
-                                      and consumers[0].type == "cut" and dimension_constraints
+                                      and len(profile) == 4 and len(line_ids) == 4 and single_cut
+                                      and dimension_constraints
                                       and _rectangle_orientation_matches(sketch, constraint))
                 polygon_orientation_target = (constraint is not None and constraint.kind == "orientation"
                                               and entity is not None and entity.type == "line"
-                                              and entity.entity_id in line_ids and len(profile) >= 3
-                                              and len(line_ids) == len(profile) and consumers
-                                              and consumers[0].type == "cut")
+                                              and entity.entity_id in line_ids and single_cut)
                 orientation_target = orientation_target or polygon_orientation_target
                 circle_target = (constraint is not None and constraint.kind == "radius" and entity is not None
                                  and entity.type == "circle" and len(profile) == 1 and profile[0] == entity

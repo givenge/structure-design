@@ -511,6 +511,25 @@ def test_duplicate_polygon_sketch_features_refuse_to_claim_the_same_step_faces()
     assert statuses["triangle-position"] == "仅参数索引：不同草图引用同一 STEP 多边形定位轮廓"
 
 
+def test_duplicate_multi_circle_profiles_refuse_to_claim_the_same_step_faces():
+    from app.drawing import _duplicate_profile_feature
+
+    first = {"sketch_id": "circles-a", "name": "双圆轮廓", "plane": "XY", "origin": [0, 0, 0], "entities": [
+        {"entity_id": "left-a", "type": "circle", "center": [-3, 0], "radius": 1},
+        {"entity_id": "right-a", "type": "circle", "center": [3, 0], "radius": 1},
+    ], "constraints": []}
+    second = {**first, "sketch_id": "circles-b", "entities": [
+        {**first["entities"][0], "entity_id": "left-b"},
+        {**first["entities"][1], "entity_id": "right-b"},
+    ]}
+    features = [{"feature_id": "cut-a", "type": "cut", "target_definition_id": "cnc",
+                 "parameters": {"sketch_id": "circles-a", "length": 10, "reverse": False}}]
+    feature = {"feature_id": "cut-b", "type": "cut", "target_definition_id": "cnc",
+               "parameters": {"sketch_id": "circles-b", "length": 10, "reverse": False}}
+
+    assert _duplicate_profile_feature(features, {"circles-a": first, "circles-b": second}, feature)
+
+
 def test_polygon_edge_length_annotation_uses_entity_id_when_sides_share_a_length():
     height = 7 * math.sqrt(3) / 2
     points = [(-3.5, 0), (3.5, 0), (0, height)]

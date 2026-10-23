@@ -530,6 +530,46 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         }})
         assert angle_cut.status_code == 200, angle_cut.text
         project = angle_cut.json()["project"]
+        circle_sketch = _tool(client, project["id"], "create_sketch", project["current_version"], {"sketch": {
+            "sketch_id": "four-cnc-multiwire-sketch", "name": "CNC 混合多轮廓切削",
+            "plane": "XY", "origin": [0, 0, -5], "entities": [
+                {"entity_id": "left-circle", "type": "circle", "center": [-12, -3], "radius": 1.5},
+                {"entity_id": "right-circle", "type": "circle", "center": [12, 3], "radius": 1.5},
+                {"entity_id": "triangle-bottom", "type": "line", "start": [-5, -13], "end": [-2, -13]},
+                {"entity_id": "triangle-right", "type": "line", "start": [-2, -13], "end": [-3.5, -10]},
+                {"entity_id": "triangle-left", "type": "line", "start": [-3.5, -10], "end": [-5, -13]},
+                {"entity_id": "arc", "type": "arc", "start": [-12, 1],
+                 "through": [-10, 3], "end": [-12, 5]},
+                {"entity_id": "chord", "type": "line", "start": [-12, 5], "end": [-12, 1]},
+            ], "constraints": [
+                {"constraint_id": "multiwire-arc-radius", "kind": "radius",
+                 "entity_ids": ["arc"], "value": 2},
+                {"constraint_id": "multiwire-arc-angle", "kind": "arc_angle",
+                 "entity_ids": ["arc"], "value": 180},
+                {"constraint_id": "multiwire-arc-join-a", "kind": "coincident",
+                 "entity_ids": ["arc", "chord"]},
+                {"constraint_id": "multiwire-arc-join-b", "kind": "coincident",
+                 "entity_ids": ["chord", "arc"]},
+                {"constraint_id": "multiwire-triangle-length", "kind": "length",
+                 "entity_ids": ["triangle-bottom"], "value": 3},
+                {"constraint_id": "multiwire-triangle-join-a", "kind": "coincident",
+                 "entity_ids": ["triangle-bottom", "triangle-right"]},
+                {"constraint_id": "multiwire-triangle-join-b", "kind": "coincident",
+                 "entity_ids": ["triangle-right", "triangle-left"]},
+                {"constraint_id": "multiwire-triangle-join-c", "kind": "coincident",
+                 "entity_ids": ["triangle-left", "triangle-bottom"]},
+            ],
+        }})
+        assert circle_sketch.status_code == 200, circle_sketch.text
+        project = circle_sketch.json()["project"]
+        circle_cut = _tool(client, project["id"], "create_feature", project["current_version"], {"feature": {
+            "feature_id": "four-cnc-multiwire-cut", "name": "CNC 混合多轮廓切削", "type": "cut",
+            "parameters": {"sketch_id": "four-cnc-multiwire-sketch", "length": 10,
+                           "reverse": False},
+            "depends_on": [], "target_definition_id": cnc["definition_id"],
+        }})
+        assert circle_cut.status_code == 200, circle_cut.text
+        project = circle_cut.json()["project"]
         capsule_sketch = _tool(client, project["id"], "create_sketch", project["current_version"], {"sketch": {
             "sketch_id": "four-cnc-capsule-sketch", "name": "CNC 胶囊槽",
             "plane": "XY", "origin": [0, 0, -5], "entities": [
@@ -687,6 +727,22 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "parameter": "length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-multiwire-length", "feature_id": "four-cnc-multiwire-cut",
+             "parameter": "length", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-multiwire-radius", "sketch_id": "four-cnc-multiwire-sketch",
+             "constraint_id": "multiwire-arc-radius", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-multiwire-arc-angle", "sketch_id": "four-cnc-multiwire-sketch",
+             "constraint_id": "multiwire-arc-angle", "kind": "angular", "value": 1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±1°"},
+            {"annotation_id": "four-cnc-multiwire-triangle-length", "sketch_id": "four-cnc-multiwire-sketch",
+             "constraint_id": "multiwire-triangle-length", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
             {"annotation_id": "four-cnc-capsule-length", "feature_id": "four-cnc-capsule-cut",
              "parameter": "length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
@@ -748,7 +804,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                                if not value.startswith("已唯一映射")}
         assert not missing_projections, missing_projections
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 46, projection_status
+        assert len(projection_pages) == 54, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -757,7 +813,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert {item["feature"]["feature_id"] for item in projection_pages} == {
             "four-cnc-pocket", "four-cnc-counterbore", "four-cnc-sketch-hole",
             "four-cnc-rectangle-cut", "four-cnc-d-profile-cut", "four-cnc-triangle-cut",
-            "four-cnc-capsule-cut", "four-cnc-polygon-angle-cut",
+            "four-cnc-capsule-cut", "four-cnc-polygon-angle-cut", "four-cnc-multiwire-cut",
         }
         assert projection_status["four-cnc-pocket-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-pocket-width"] == "已唯一映射 2 个同版 STEP 子形状"
@@ -773,6 +829,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert projection_status["four-cnc-polygon-position"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-polygon-bottom-orientation"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-polygon-cut-length"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-multiwire-length"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-multiwire-radius"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-multiwire-arc-angle"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-multiwire-triangle-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-capsule-length"] == "已唯一映射 2 个同版 STEP 子形状"
         pocket_pages = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-pocket"
@@ -1016,6 +1076,30 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert len(capsule_lengths) == 2
         assert all(item["subshape_kind"] == "sketch-capsule-cut"
                    and item["model_size"] == pytest.approx((10, 4)) for item in capsule_lengths)
+        circle_lengths = [item for item in projection_pages
+                          if item["feature"]["feature_id"] == "four-cnc-multiwire-cut"
+                          and item.get("sketch_constraint") is None]
+        assert len(circle_lengths) == 2
+        assert all(item["subshape_kind"] == "sketch-multiwire-cut"
+                   and item["model_size"] == pytest.approx((10, 18)) for item in circle_lengths)
+        multiwire_radius_pages = [item for item in projection_pages
+                                  if item["annotation"]["annotation_id"] == "four-cnc-multiwire-radius"]
+        assert len(multiwire_radius_pages) == 2
+        assert all(item["subshape_kind"] == "sketch-arc-radius"
+                   and item["radius_geometry"][2] == pytest.approx(2)
+                   for item in multiwire_radius_pages)
+        multiwire_angle_pages = [item for item in projection_pages
+                                 if item["annotation"]["annotation_id"] == "four-cnc-multiwire-arc-angle"]
+        assert len(multiwire_angle_pages) == 2
+        assert all(item["subshape_kind"] == "sketch-arc-angle"
+                   and abs(math.degrees(item["arc_geometry"][4])) == pytest.approx(180)
+                   for item in multiwire_angle_pages)
+        multiwire_line_pages = [item for item in projection_pages
+                                if item["annotation"]["annotation_id"] == "four-cnc-multiwire-triangle-length"]
+        assert len(multiwire_line_pages) == 2
+        assert all(item["subshape_kind"] == "sketch-polygon-line-length"
+                   and item["model_size"] == pytest.approx((10, 3))
+                   for item in multiwire_line_pages)
         capsule_fig = _draw_step_dimension_page(capsule_lengths[1], _font(), project, "a" * 64)
         try:
             capsule_fig.canvas.draw()
@@ -1037,8 +1121,9 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                    for item in diagonal_lengths)
         assert {round(math.dist(*item["constraint_points"]), 6) for item in diagonal_lengths} == {4, 5}
         annotation_rows = _drawing_annotation_rows(project, projection_status)
-        arc_angle_row = next(row for row in annotation_rows if "arc-angle" in row[0])
-        assert "圆弧角 120 °" in " ".join(arc_angle_row[0].split())
+        assert any("multiwire-arc-angle" in row[0] and "圆弧角 180 °" in " ".join(row[0].split())
+                   for row in annotation_rows)
+        assert any("圆弧角 120 °" in " ".join(row[0].split()) for row in annotation_rows)
         orientation_row = next(row for row in annotation_rows
                                if "方向角 180 °" in " ".join(row[0].split()))
 
