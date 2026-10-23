@@ -552,6 +552,8 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                  "entity_ids": ["chord", "arc"]},
                 {"constraint_id": "multiwire-triangle-length", "kind": "length",
                  "entity_ids": ["triangle-bottom"], "value": 3},
+                {"constraint_id": "multiwire-triangle-orientation", "kind": "orientation",
+                 "entity_ids": ["triangle-bottom"], "value": 0},
                 {"constraint_id": "multiwire-triangle-join-a", "kind": "coincident",
                  "entity_ids": ["triangle-bottom", "triangle-right"]},
                 {"constraint_id": "multiwire-triangle-join-b", "kind": "coincident",
@@ -743,6 +745,10 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
              "constraint_id": "multiwire-triangle-length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
              "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-cnc-multiwire-triangle-orientation", "sketch_id": "four-cnc-multiwire-sketch",
+             "constraint_id": "multiwire-triangle-orientation", "kind": "angular", "value": 1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±1°"},
             {"annotation_id": "four-cnc-capsule-length", "feature_id": "four-cnc-capsule-cut",
              "parameter": "length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
@@ -804,7 +810,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                                if not value.startswith("已唯一映射")}
         assert not missing_projections, missing_projections
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 54, projection_status
+        assert len(projection_pages) == 56, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
@@ -833,6 +839,7 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert projection_status["four-cnc-multiwire-radius"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-multiwire-arc-angle"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-multiwire-triangle-length"] == "已唯一映射 2 个同版 STEP 子形状"
+        assert projection_status["four-cnc-multiwire-triangle-orientation"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-capsule-length"] == "已唯一映射 2 个同版 STEP 子形状"
         pocket_pages = [item for item in projection_pages
                         if item["feature"]["feature_id"] == "four-cnc-pocket"
@@ -1100,6 +1107,13 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert all(item["subshape_kind"] == "sketch-polygon-line-length"
                    and item["model_size"] == pytest.approx((10, 3))
                    for item in multiwire_line_pages)
+        multiwire_orientation_pages = [item for item in projection_pages
+                                       if item["annotation"]["annotation_id"]
+                                       == "four-cnc-multiwire-triangle-orientation"]
+        assert len(multiwire_orientation_pages) == 2
+        assert all(item["subshape_kind"] == "sketch-polygon-orientation"
+                   and item["orientation_geometry"][4] == pytest.approx(0)
+                   for item in multiwire_orientation_pages)
         capsule_fig = _draw_step_dimension_page(capsule_lengths[1], _font(), project, "a" * 64)
         try:
             capsule_fig.canvas.draw()

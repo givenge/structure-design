@@ -1152,16 +1152,54 @@ def _sketch_polygon_orientation_faces(solid, feature, sketch, instance, instance
     transform = _instance_transform(instance, instances)
     if transform is None:
         return None
-    profile_edges = [((edge.startPoint().x, edge.startPoint().y),
-                      (edge.endPoint().x, edge.endPoint().y))]
-    faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
-    if faces is None:
-        return None
+    line_profiles = [item for item in profile if item.get("type") == "line"]
+    if len(wires) > 1:
+        mapped = _sketch_multiwire_cut_faces(
+            solid, feature, sketch, instance, instances, (report, wires, entity_edges))
+        if mapped is None or mapped[1] is None:
+            return None
+        subshape = mapped[1][0]
+        origin = sketch.get("origin", [0, 0, 0])
+        xs, ys = [], []
+        for item in profile:
+            edge = entity_edges[item["entity_id"]]
+            if edge.geomType() == "LINE":
+                points = [_instance_point((origin[0] + point.x, origin[1] + point.y, origin[2]), transform)
+                          for point in (edge.startPoint(), edge.endPoint())]
+                xs.extend(point[0] for point in points)
+                ys.extend(point[1] for point in points)
+            elif edge.geomType() == "CIRCLE":
+                geometry = _sketch_arc_edge_geometry(edge)
+                if geometry is None:
+                    return None
+                cx, cy, radius, arc_start, sweep = geometry
+                cx, cy, _ = _instance_point((origin[0] + cx, origin[1] + cy, origin[2]), transform)
+                bounds = _arc_bounds(cx, cy, radius, arc_start + transform[0], sweep)
+                xs.extend((bounds[0], bounds[2]))
+                ys.extend((bounds[1], bounds[3]))
+        if not xs or not ys:
+            return None
+        model_size = (max(xs) - min(xs), max(ys) - min(ys))
+    else:
+        line_edges = [entity_edges[item["entity_id"]] for item in line_profiles]
+        profile_edges = [((item.startPoint().x, item.startPoint().y),
+                          (item.endPoint().x, item.endPoint().y)) for item in line_edges]
+        faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
+        if faces is None:
+            return None
+        if (max(point[0] for edge in profile_edges for point in edge)
+                - min(point[0] for edge in profile_edges for point in edge) <= 1e-7
+                or max(point[1] for edge in profile_edges for point in edge)
+                - min(point[1] for edge in profile_edges for point in edge) <= 1e-7):
+            return None
+        subshape = cq.Compound.makeCompound(faces)
+        origin = sketch.get("origin", [0, 0, 0])
+        world_points = [_instance_point((origin[0] + value, origin[1] + other, origin[2]), transform)
+                        for first, last in profile_edges for value, other in (first, last)]
+        xs, ys = [point[0] for point in world_points], [point[1] for point in world_points]
+        model_size = (max(xs) - min(xs), max(ys) - min(ys))
     origin = sketch.get("origin", [0, 0, 0])
-    world_points = [_instance_point((origin[0] + value, origin[1] + other, origin[2]), transform)
-                    for first, last in profile_edges for value, other in (first, last)]
-    xs, ys = [point[0] for point in world_points], [point[1] for point in world_points]
-    return cq.Compound.makeCompound(faces), (start, end, constraint["value"]), (max(xs) - min(xs), max(ys) - min(ys))
+    return subshape, (start, end, constraint["value"]), model_size
 
 
 def _sketch_polygon_line_face(solid, feature, sketch, instance, instances, constraint):

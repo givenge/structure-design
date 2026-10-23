@@ -831,3 +831,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py → **15 passed，1 Starlette/httpx 弃用提醒，50.83s**；sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py → **23 passed，1 warning，36.87s**；混合 STEP/PDF 集成 sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-mixed-wire-line-length backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision → **1 passed，1 warning，66.87s**。warning为Starlette/httpx测试客户端弃用提醒；git diff --check通过。
 - .artifacts/pdf-qa/pytest-mixed-wire-line-length/test_four_manufacturing_proces0/four-process-arc-radius.pdf 共76页 A3（1190.88×841.68 pt，437,889 bytes）；文本核对根件/45°副本的 R2 ±0.1 mm、180° ±1°、直壁3 ±0.1 mm与多wire总切深10 mm，渲染目检第55–60页，标注和摘要清楚。
 - P7.4 保持 [ ]；mixed-wire 直线 distance/angle/orientation、多wire共享顶点唯一性、非 XY 姿态、其他 feature 消费者、完整 GD&T 验算和完整 make test 未完成/未运行。下一步扩展 mixed-wire 的直线实体约束定位/角度/方向引线。
+
+## 2026-10-23：P7.4 混合多wire的直线 orientation STEP 投影（进行中）
+
+- 混合 wire 草图的直线 orientation 目标可按 line entity ID 取得 solver 最终边，并验证其有向角与约束一致；所有 profile wires 的最终 STEP 侧壁唯一后才画方向角弧。方向角页显示同一草图的完整 wire 轮廓，按实例世界坐标选用正确投影比例；若轮廓投影退化、共享壁不唯一或混合几何不能匹配则回退来源索引。
+- 真实 STEP/PDF 样例在含两个圆、一个三角形、一个受约束 D 形弧/弦的 mixed-wire 中增加 triangle-bottom 的0° orientation。根 CNC 件与45°副本都唯一映射，PDF第61/62页列出0° ±1°，同时保留 R2半径、180°扫角、3 mm直边和整个混合切口投影。
+- sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-mixed-wire-orientation-final-5 backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision → **1 passed，1 Starlette/httpx 弃用提醒，63.75s**；sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing.py → **23 passed，1 warning，34.12s**；git diff --check通过。
+- .artifacts/pdf-qa/pytest-mixed-wire-orientation-final-5/test_four_manufacturing_proces0/four-process-arc-radius.pdf 共78页 A3（1190.88×841.68 pt，446,641 bytes）；文本确认第61/62页0° ±1°及同版STEP SHA，渲染目视检查通过，页内完整圆、D形、三角 wire 均可见，方向角、公差、修订号和摘要清楚。
+- P7.4 保持 [ ]；混合wire distance/angle、非 XY、多实例其它姿态、其他 feature 消费者、完整 GD&T 验算和完整 make test 尚未完成/运行。下一步评估 mixed-wire 的 distance/angle。
