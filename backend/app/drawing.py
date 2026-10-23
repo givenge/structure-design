@@ -10,6 +10,7 @@ from pathlib import Path
 
 import cadquery as cq
 import matplotlib
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Vec
 
 matplotlib.use("Agg")
 
@@ -707,7 +708,7 @@ def _sketch_arc_cylinder_face(solid, feature, sketch, instance, instances, const
 
 
 def _sketch_multiwire_circle_radius_face(solid, feature, sketch, instance, instances, constraint):
-    # shortcut: only XY full circles in CNC cuts; extend when tilted planes or other consumers need projection.
+    # shortcut: only full-circle radius targets in XY CNC multiwire cuts; extend when other profiles need oblique views.
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     entity_id = constraint.get("entity_ids", [None])[0]
     circle = next((item for item in profile
@@ -729,13 +730,64 @@ def _sketch_multiwire_circle_radius_face(solid, feature, sketch, instance, insta
             or any(not math.isclose(geometry[2], item["value"], rel_tol=1e-7, abs_tol=1e-4)
                    for item in dimensions)):
         return None
-    transform = _instance_transform(instance, instances)
-    mapped = (_sketch_arc_step_face(solid, feature, sketch, transform, geometry)
-              if transform is not None else None)
-    if mapped is None:
+    transform = _instance_location(instance, instances)
+    if transform is None:
         return None
-    face, world_geometry, _ = mapped
-    return face, (2 * geometry[2], 2 * geometry[2]), (*world_geometry[:3], world_geometry[3])
+    origin = sketch.get("origin", [0, 0, 0])
+    center = gp_Pnt(origin[0] + geometry[0], origin[1] + geometry[1], origin[2])
+    axis = gp_Vec(0, 0, 1)
+    transformation = transform.wrapped.Transformation()
+    center.Transform(transformation)
+    axis.Transform(transformation)
+    axis_tuple = (axis.X(), axis.Y(), axis.Z())
+    signed_length = (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
+    matches = []
+    for face in solid.Faces():
+        if face.geomType() != "CYLINDER":
+            continue
+        try:
+            cylinder = face._geomAdaptor().Cylinder()
+            cylinder_axis = cylinder.Axis()
+            axis_direction = cylinder_axis.Direction().Coord()
+            axis_location = cylinder_axis.Location()
+            if (not math.isclose(cylinder.Radius(), geometry[2], rel_tol=1e-7, abs_tol=1e-4)
+                    or abs(sum(a * b for a, b in zip(axis_tuple, axis_direction))) < 1 - 1e-7
+                    or not math.isclose(face.Area(), 2 * math.pi * geometry[2] * abs(signed_length),
+                                        rel_tol=1e-7, abs_tol=1e-4)):
+                continue
+            offset = (axis_location.X() - center.X(), axis_location.Y() - center.Y(),
+                      axis_location.Z() - center.Z())
+            axial_offset = sum(a * b for a, b in zip(offset, axis_tuple))
+            radial_offset = math.sqrt(max(0, sum(value * value for value in offset) - axial_offset ** 2))
+            if radial_offset > 1e-4:
+                continue
+            circle_centers = [edge._geomAdaptor().Circle().Location() for edge in face.Edges()
+                              if edge.geomType() == "CIRCLE"]
+            if len(circle_centers) != 2:
+                continue
+            end_offsets = []
+            for point in circle_centers:
+                delta = (point.X() - center.X(), point.Y() - center.Y(), point.Z() - center.Z())
+                axial = sum(a * b for a, b in zip(delta, axis_tuple))
+                radial = math.sqrt(max(0, sum(value * value for value in delta) - axial ** 2))
+                if radial > 1e-4:
+                    break
+                end_offsets.append(axial)
+            if (len(end_offsets) == 2
+                    and all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+                            for a, b in zip(sorted(end_offsets), sorted((0, signed_length))))):
+                matches.append(face)
+        except Exception:
+            continue
+    if len(matches) != 1:
+        return None
+    view = gp_Ax2(gp_Pnt(), gp_Dir(*axis_tuple))
+    x_axis, y_axis = view.XDirection().Coord(), view.YDirection().Coord()
+    center_tuple = (center.X(), center.Y(), center.Z())
+    projected_center = (sum(a * b for a, b in zip(center_tuple, x_axis)),
+                        sum(a * b for a, b in zip(center_tuple, y_axis)))
+    return (matches[0], (2 * geometry[2], 2 * geometry[2]),
+            (*projected_center, geometry[2], 0), axis_tuple)
 
 
 def _sketch_arc_chord_side_faces(solid, feature, sketch, instance, instances):
@@ -1426,6 +1478,31 @@ def _instance_transform(instance, instances):
     return angle, *translation
 
 
+def _instance_location(instance, instances):
+    chain, seen = [], set()
+    while instance is not None:
+        instance_id = instance.get("instance_id")
+        if instance_id is not None:
+            if instance_id in seen:
+                return None
+            seen.add(instance_id)
+        pose = instance.get("pose") or {}
+        quaternion = pose.get("rotation_xyzw", [0, 0, 0, 1])
+        if len(quaternion) != 4 or not math.isclose(math.hypot(*quaternion), 1, rel_tol=0, abs_tol=1e-8):
+            return None
+        chain.append(pose)
+        parent_id = instance.get("parent_instance_id")
+        if parent_id is not None and parent_id not in instances:
+            return None
+        instance = instances.get(parent_id)
+
+    from .cad import _pose_location
+    transform = cq.Location()
+    for pose in reversed(chain):
+        transform = transform * _pose_location(pose)
+    return transform
+
+
 def _instance_point(point, transform):
     angle, tx, ty, tz = transform
     cosine, sine = math.cos(angle), math.sin(angle)
@@ -1504,9 +1581,19 @@ def _step_dimension_annotations(project, step_shape):
                     instance = instances.get(part.get("part_id"), {})
                     transform = _instance_transform(instance, instances)
                     if transform is None:
-                        reason = "仅参数索引：实例姿态不是可映射的纯 Z 轴旋转"
-                        break
-                    if (abs(math.remainder(transform[0], 2 * math.pi)) > 1e-8
+                        sketch = sketches.get(feature.get("parameters", {}).get("sketch_id"))
+                        profile = [item for item in sketch.get("entities", []) if not item.get("construction")] if sketch else []
+                        target = next((item for item in profile
+                                       if sketch_constraint is not None
+                                       and item.get("entity_id") in sketch_constraint.get("entity_ids", [])), None)
+                        if not (is_sketch_cut and feature.get("type") == "cut" and sketch is not None
+                                and sketch_constraint is not None and sketch_constraint.get("kind") == "radius"
+                                and sketch.get("plane") == "XY" and len(profile) > 1
+                                and target is not None and target.get("type") == "circle"):
+                            reason = "仅参数索引：实例姿态不是可映射的纯 Z 轴旋转"
+                            break
+                    if (transform is not None
+                            and abs(math.remainder(transform[0], 2 * math.pi)) > 1e-8
                             and not (is_pocket or is_pocket_radius or is_counterbore or is_sketch_cut)):
                         reason = "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
                         break
@@ -1524,6 +1611,7 @@ def _step_dimension_annotations(project, step_shape):
                     subshape = solid
                     subshape_kind = None
                     radius_geometry = None
+                    circle_projection_direction = None
                     local_bbox = part.get("local_bbox") if is_pocket or is_pocket_radius or is_counterbore else None
                     if (is_pocket or is_pocket_radius or is_counterbore) and local_bbox is None:
                         reason = "仅参数索引：同版 STEP 零件没有局部加工边界"
@@ -1658,7 +1746,8 @@ def _step_dimension_annotations(project, step_shape):
                                         if mapped is None:
                                             reason = "仅参数索引：圆 entity ID 的半径与 STEP 圆柱不能唯一匹配"
                                             break
-                                        subshape, model_size, radius_geometry = mapped
+                                        (subshape, model_size, radius_geometry,
+                                         circle_projection_direction) = mapped
                                     if subshape is None:
                                         reason = "仅参数索引：圆半径、位置和轴向范围不能唯一匹配 STEP 圆柱"
                                         break
@@ -1677,7 +1766,9 @@ def _step_dimension_annotations(project, step_shape):
                                 else:
                                     reason = "仅参数索引：半径约束不是当前支持的圆或圆弧"
                                     break
-                                axis, direction = 0, (0, 0, 1)
+                                axis, direction = 0, circle_projection_direction or (0, 0, 1)
+                                if abs(direction[2]) < 1 - 1e-7:
+                                    view_name = "沿切削轴 / XY 草图圆半径"
                             elif sketch_constraint.get("kind") == "arc_angle":
                                 mapped = _sketch_arc_cylinder_face(
                                     solid, feature, sketch, instances.get(part.get("part_id"), {}),

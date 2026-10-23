@@ -92,6 +92,67 @@ def test_instance_transform_composes_planar_yaw_ancestors_and_rejects_tilts():
     assert _instance_transform(instances["child"], instances) is None
 
 
+def test_tilted_multiwire_circle_radius_projects_the_actual_step_wall(tmp_path):
+    root = cq.Solid.makeBox(10, 10, 5).cut(
+        cq.Solid.makeCylinder(1.5, 5, cq.Vector(2, 3, 0))
+        .fuse(cq.Solid.makeCylinder(1.5, 5, cq.Vector(7, 7, 0))))
+    q = math.sin(math.pi / 12) / math.sqrt(2)
+    w = math.cos(math.pi / 12)
+    tilted = root.rotate((0, 0, 0), (1, 1, 0), 30).translate((50, 0, 0))
+    instances = (("cnc-root", root, [0, 0, 0], [0, 0, 0, 1]),
+                 ("cnc-tilted", tilted, [50, 0, 0], [q, q, 0, w]))
+    project = {
+        "current_version": 1,
+        "features": [{"feature_id": "multiwire-cut", "name": "多圆切削", "type": "cut",
+            "target_definition_id": "cnc", "parameters": {"sketch_id": "multiwire", "length": 5}}],
+        "sketches": [{"sketch_id": "multiwire", "name": "多圆", "plane": "XY", "origin": [0, 0, 0],
+            "entities": [{"entity_id": "left", "type": "circle", "center": [2, 3], "radius": 1.5},
+                         {"entity_id": "right", "type": "circle", "center": [7, 7], "radius": 1.5}],
+            "constraints": [{"constraint_id": "left-radius", "kind": "radius",
+                             "entity_ids": ["left"], "value": 1.5}]}],
+        "instances": [{"instance_id": instance_id, "definition_id": "cnc", "pose": {
+            "translation_mm": translation, "rotation_xyzw": rotation}
+            } for instance_id, _, translation, rotation in instances],
+        "part_definitions": [{"definition_id": "cnc", "manufacturing": {"process": "cnc"}}],
+        "geometry": {"parts": [{
+            "part_id": instance_id, "feature_ids": ["multiwire-cut"], "name": instance_id,
+            "kind": "manufactured", "bbox": {
+                "min": [box.xmin, box.ymin, box.zmin], "max": [box.xmax, box.ymax, box.zmax]},
+            "volume_mm3": solid.Volume(), "solid_count": 1,
+        } for instance_id, solid, _, _ in instances
+            for box in (solid.BoundingBox(),)]},
+        "drawing_annotations": [{"annotation_id": "left-radius", "sketch_id": "multiwire",
+            "constraint_id": "left-radius", "kind": "linear", "value": 0.1,
+            "source_kind": "user_instruction", "source_reference": "测试尺寸"}],
+    }
+
+    projections, statuses = _step_dimension_annotations(project, cq.Compound.makeCompound([root, tilted]))
+
+    assert len(projections) == 2, statuses
+    assert statuses == {"left-radius": "已唯一映射 2 个同版 STEP 子形状"}
+    for projection in projections:
+        tilted_instance = projection["part"]["part_id"] == "cnc-tilted"
+        assert projection["view_name"] == ("沿切削轴 / XY 草图圆半径" if tilted_instance
+                                            else "俯视 / XY 草图圆半径")
+        assert projection["radius_geometry"][2] == pytest.approx(1.5)
+        axis = projection["shape"]._geomAdaptor().Cylinder().Axis()
+        center = axis.Location()
+        direction = axis.Direction().Coord()
+        expected_center = (52 + 2 * q ** 2, 3 - 2 * q ** 2, 2 * q * w) if tilted_instance else (2, 3, 0)
+        delta = tuple(a - b for a, b in zip(expected_center, (center.X(), center.Y(), center.Z())))
+        axial = sum(a * b for a, b in zip(delta, direction))
+        radial = math.sqrt(max(0, sum(value * value for value in delta) - axial ** 2))
+        assert radial == pytest.approx(0, abs=1e-4)
+        fig = _draw_step_dimension_page(projection, _font(), project, "a" * 64)
+        try:
+            fig.canvas.draw()
+            fig.savefig(tmp_path / f"{projection['part']['part_id']}.png")
+            assert any(item.get_text() == "R1.5 ±0.1 mm" and item.arrow_patch is not None
+                       for item in fig.axes[0].texts)
+        finally:
+            plt.close(fig)
+
+
 def test_sketch_arc_dimensions_require_one_arc_chord_and_two_endpoint_joins():
     sketch = {"sketch_id": "arc-profile", "name": "圆弧轮廓", "plane": "XY", "entities": [
         {"entity_id": "arc", "type": "arc", "start": [2, 0], "through": [0, 2], "end": [-2, 0]},

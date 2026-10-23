@@ -863,3 +863,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-multiwire-circle-id-final backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **1 passed，1 Starlette/httpx 弃用提醒，67.21s**；`git diff --check` 通过。
 - `.artifacts/pdf-qa/pytest-multiwire-circle-id-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 共87页 A3（1190.88×841.68 pt，471,089 bytes）；文本确认第57–60页的左/右圆与根件/45°副本分别标注 R1.5 ±0.1 mm，四页渲染目检通过，箭头均指向圆边，修订号及 STEP SHA 清楚。
 - P7.4 保持 `[ ]`；倾斜实例、其它曲线类型、其它 feature 消费者和完整 GD&T 几何验算仍未完成，完整 `make test` 未运行。下一步评估倾斜实例中 CNC 圆/线目标的实际 STEP 投影视向与唯一匹配；不支持的姿态继续只列来源索引。
+
+## 2026-10-23：P7.4 倾斜实例的混合圆半径正投影（进行中）
+
+- 混合 XY CNC cut 的完整圆 radius 目标现在可在任意实例四元数下映射：按层级组合实例位姿，将 solver 圆心和局部切削轴变换到世界坐标；最终 STEP 圆柱须同时满足目标半径、平行轴线、圆心轴线距离、侧壁面积和两个端圆的轴向范围，只有唯一面才生成标注。工程图沿变换后的圆柱轴投影，并将圆心/径向引线变换到同一正投影视图；其它倾斜草图标注仍回退来源索引。
+- 绘图测试以两个同半径圆的 STEP CNC 实体建立根件与绕(1,1,0)轴倾斜30°副本，核对同一 circle entity ID 分别落在两个实例的正确圆柱面，并绘制根件俯视及倾斜副本沿轴视图；两张 PNG 目视检查通过，R1.5 ±0.1 mm 引线均接触目标圆边。
+- `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-tilted-circle-axis-final backend/tests/test_drawing.py backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **25 passed，1 Starlette/httpx 弃用提醒，98.49s**；最新绘图套件 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-drawing-tilted-axis-final2 backend/tests/test_drawing.py` → **24 passed，1 warning，34.21s**；`git diff --check` 通过。
+- 混合 STEP/PDF 回归文件 `.artifacts/pdf-qa/pytest-tilted-circle-axis-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 共87页 A3（1190.88×841.68 pt，470,776 bytes）；第57–60页的同半径左右圆在根件与45° Z 轴副本均正确显示，中心与 STEP 圆柱已由测试逐项核对。倾斜实例的单件正投影视图保存在 `.artifacts/pdf-qa/pytest-drawing-tilted-axis-final2/test_tilted_multiwire_circle_r0/`。
+- P7.4 保持 `[ ]`；倾斜实例的线/弧尺寸、其它曲线类型、其它 feature 消费者和完整 GD&T 几何验算仍未完成，完整 `make test` 未运行。下一步验证倾斜实例的 mixed-wire line entity-ID length 是否能唯一映射 STEP 平面侧壁并沿草图法向生成尺寸视图。
