@@ -871,3 +871,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-tilted-circle-axis-final backend/tests/test_drawing.py backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **25 passed，1 Starlette/httpx 弃用提醒，98.49s**；最新绘图套件 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-drawing-tilted-axis-final2 backend/tests/test_drawing.py` → **24 passed，1 warning，34.21s**；`git diff --check` 通过。
 - 混合 STEP/PDF 回归文件 `.artifacts/pdf-qa/pytest-tilted-circle-axis-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 共87页 A3（1190.88×841.68 pt，470,776 bytes）；第57–60页的同半径左右圆在根件与45° Z 轴副本均正确显示，中心与 STEP 圆柱已由测试逐项核对。倾斜实例的单件正投影视图保存在 `.artifacts/pdf-qa/pytest-drawing-tilted-axis-final2/test_tilted_multiwire_circle_r0/`。
 - P7.4 保持 `[ ]`；倾斜实例的线/弧尺寸、其它曲线类型、其它 feature 消费者和完整 GD&T 几何验算仍未完成，完整 `make test` 未运行。下一步验证倾斜实例的 mixed-wire line entity-ID length 是否能唯一映射 STEP 平面侧壁并沿草图法向生成尺寸视图。
+
+## 2026-10-23：P7.4 倾斜实例的 mixed-wire line length 投影（进行中）
+
+- 倾斜 XY 多wire的直线 `length` 约束按 solver entity ID 取得最终边，变换边端点和切深端点后查找 STEP 平面侧壁；目标面须同时通过法向、面积和四个 B-rep 顶点唯一性检查。绘图轮廓直接从此 STEP 面的四个顶点投影到切深/边长基底，避免把世界轴包围盒尺寸误标为目标尺寸；不唯一或轮廓合并时仅列索引。
+- 真实 CadQuery/OCC B-rep 测试以两个完整圆和三角多边形组成混合 CNC cut，给左右同半径圆及三角底边长度添加标注，包含根件和绕 `(1,1,0)` 轴倾斜30°的副本。两实例的 circle radius 和 line length 均唯一映射；底边 STEP 平面面积为50 mm²，两个投影都显示 10 ±0.1 mm 及5 mm切深。根件与倾斜副本 PNG 已目检，尺寸线和标签方向与矩形视图一致。
+- `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-tilted-line-final backend/tests/test_drawing.py backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **25 passed，1 Starlette/httpx 弃用提醒，99.90s**；`git diff --check` 通过。
+- 联合回归 PDF `.artifacts/pdf-qa/pytest-tilted-line-final/test_four_manufacturing_proces0/four-process-arc-radius.pdf` 共87页 A3（1190.88×841.68 pt，471,009 bytes）；第57–60页两同半径圆在根件和45°副本均按 entity ID 映射。倾斜圆/线绘图 PNG 保存在 `.artifacts/pdf-qa/pytest-tilted-line-final/test_tilted_multiwire_circle_a0/`。
+- P7.4 保持 `[ ]`；倾斜实例的 line `orientation`/`distance`/`angle`、弧半径/角度、其它曲线类型、其它 feature 消费者和完整 GD&T 几何验算尚未完成，完整 `make test` 未运行。下一步评估倾斜实例的 line `orientation`，只在有向 STEP 侧壁与局部视图都唯一时画标注。

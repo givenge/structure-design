@@ -1148,6 +1148,66 @@ def _sketch_polygon_faces(solid, feature, sketch, instance, instances):
     return (faces, max(y_values) - min(y_values)) if faces is not None else None
 
 
+def _sketch_tilted_multiwire_line_face(solid, feature, sketch, instance, instances, edge):
+    # shortcut: tilted targets need one exact four-vertex STEP wall; extend if Boolean cuts merge coplanar walls.
+    transform = _instance_location(instance, instances)
+    if transform is None or edge.geomType() != "LINE":
+        return None
+    origin = sketch.get("origin", [0, 0, 0])
+    start, end = edge.startPoint(), edge.endPoint()
+    signed_length = (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
+    transformation = transform.wrapped.Transformation()
+
+    def world_point(point):
+        transformed = gp_Pnt(*point)
+        transformed.Transform(transformation)
+        return transformed.X(), transformed.Y(), transformed.Z()
+
+    local_points = ((origin[0] + start.x, origin[1] + start.y, origin[2]),
+                    (origin[0] + end.x, origin[1] + end.y, origin[2]))
+    transformed_points = [world_point(point) for point in local_points]
+    end_points = [world_point((point[0], point[1], point[2] + signed_length))
+                  for point in local_points]
+    expected_vertices = (*transformed_points, *end_points)
+    normal = gp_Vec(end.y - start.y, start.x - end.x, 0)
+    normal.Transform(transformation)
+    normal_length = math.hypot(normal.X(), normal.Y(), normal.Z())
+    direction = (normal.X() / normal_length, normal.Y() / normal_length, normal.Z() / normal_length)
+    expected_area = edge.Length() * abs(signed_length)
+    matches = []
+    for face in solid.Faces():
+        if face.geomType() != "PLANE" or not math.isclose(face.Area(), expected_area,
+                                                            rel_tol=1e-7, abs_tol=1e-4):
+            continue
+        try:
+            normal_actual = face.normalAt().toTuple()
+            if abs(abs(sum(a * b for a, b in zip(direction, normal_actual))) - 1) > 1e-7:
+                continue
+        except Exception:
+            continue
+        vertices = [vertex.Center().toTuple() for vertex in face.Vertices()]
+        if (len(vertices) == 4
+                and all(sum(math.dist(point, vertex) <= 1e-4 for vertex in vertices) == 1
+                        for point in expected_vertices)):
+            matches.append(face)
+    if len(matches) != 1:
+        return None
+    depth_axis = gp_Vec(0, 0, 1)
+    edge_axis = gp_Vec(end.x - start.x, end.y - start.y, 0)
+    depth_axis.Transform(transformation)
+    edge_axis.Transform(transformation)
+    depth_vector = tuple(value / depth_axis.Magnitude() for value in depth_axis.Coord())
+    edge_vector = tuple(value / edge_axis.Magnitude() for value in edge_axis.Coord())
+    points = [(sum(a * b for a, b in zip(vertex, depth_vector)),
+               sum(a * b for a, b in zip(vertex, edge_vector)))
+              for vertex in (vertex.Center().toTuple() for vertex in matches[0].Vertices())]
+    center = (sum(point[0] for point in points) / len(points),
+              sum(point[1] for point in points) / len(points))
+    points.sort(key=lambda point: math.atan2(point[1] - center[1], point[0] - center[0]))
+    return (matches[0], (abs(signed_length), edge.Length()), direction,
+            [[*points, points[0]]])
+
+
 def _sketch_wire_edges(profile, entity_edges, wires):
     if not wires or any(not wire.IsClosed() for wire in wires):
         return None
@@ -1303,7 +1363,8 @@ def _sketch_polygon_line_face(solid, feature, sketch, instance, instances, const
         return None
     transform = _instance_transform(instance, instances)
     if transform is None:
-        return None
+        return (_sketch_tilted_multiwire_line_face(solid, feature, sketch, instance, instances, edge)
+                if len(wires) > 1 else None)
     profile_edges = [((edge.startPoint().x, edge.startPoint().y),
                       (edge.endPoint().x, edge.endPoint().y))]
     faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
@@ -1317,7 +1378,7 @@ def _sketch_polygon_line_face(solid, feature, sketch, instance, instances, const
     dy = projection_edge.endPoint().y - projection_edge.startPoint().y
     length = math.hypot(dx, dy)
     direction = (dy / length, -dx / length, 0)
-    return face, (feature["parameters"]["length"], edge.Length()), direction
+    return face, (feature["parameters"]["length"], edge.Length()), direction, None
 
 
 def _step_faces_share_sketch_vertex(first, second, point, z_start, z_end):
@@ -1586,10 +1647,16 @@ def _step_dimension_annotations(project, step_shape):
                         target = next((item for item in profile
                                        if sketch_constraint is not None
                                        and item.get("entity_id") in sketch_constraint.get("entity_ids", [])), None)
+                        tilted_circle = (sketch_constraint is not None
+                                         and sketch_constraint.get("kind") == "radius"
+                                         and target is not None and target.get("type") == "circle")
+                        tilted_line = (sketch_constraint is not None
+                                       and sketch_constraint.get("kind") == "length"
+                                       and parameter == "length"
+                                       and target is not None and target.get("type") == "line")
                         if not (is_sketch_cut and feature.get("type") == "cut" and sketch is not None
-                                and sketch_constraint is not None and sketch_constraint.get("kind") == "radius"
                                 and sketch.get("plane") == "XY" and len(profile) > 1
-                                and target is not None and target.get("type") == "circle"):
+                                and (tilted_circle or tilted_line)):
                             reason = "仅参数索引：实例姿态不是可映射的纯 Z 轴旋转"
                             break
                     if (transform is not None
@@ -1612,6 +1679,7 @@ def _step_dimension_annotations(project, step_shape):
                     subshape_kind = None
                     radius_geometry = None
                     circle_projection_direction = None
+                    projected_paths = None
                     local_bbox = part.get("local_bbox") if is_pocket or is_pocket_radius or is_counterbore else None
                     if (is_pocket or is_pocket_radius or is_counterbore) and local_bbox is None:
                         reason = "仅参数索引：同版 STEP 零件没有局部加工边界"
@@ -1724,10 +1792,11 @@ def _step_dimension_annotations(project, step_shape):
                                     if mapped is None:
                                         reason = "仅参数索引：多边形边长不能唯一映射到 STEP 直壁"
                                         break
-                                    subshape, model_size, direction = mapped
+                                    subshape, model_size, direction, projected_paths = mapped
                                     axis = 0
                                     subshape_kind = "sketch-polygon-line-length"
-                                    view_name = "侧视 / STEP 多边形直壁长度"
+                                    view_name = ("倾斜侧视 / STEP 多边形直壁长度" if transform is None
+                                                 else "侧视 / STEP 多边形直壁长度")
                             elif sketch_constraint.get("kind") == "radius":
                                 entity = next((item for item in sketch["entities"]
                                                if item["entity_id"] == sketch_constraint["entity_ids"][0]), None)
@@ -1977,7 +2046,7 @@ def _step_dimension_annotations(project, step_shape):
                             direction, view_name, model_size = (0, -1, 0), "正视 / XZ", (spans[0], spans[2])
                         else:
                             direction, view_name, model_size = (0, 0, 1), "俯视 / XY", (spans[0], spans[1])
-                    if (is_sketch_cut and (sketch_constraint is None
+                    if (is_sketch_cut and transform is not None and (sketch_constraint is None
                                            or subshape_kind == "sketch-polygon-line-length")
                             and abs(math.remainder(transform[0], 2 * math.pi)) > 1e-8):
                         subshape = (subshape.translate((-transform[1], -transform[2], -transform[3]))
@@ -1985,7 +2054,7 @@ def _step_dimension_annotations(project, step_shape):
                         if sketch_constraint is None:
                             direction = (1, 0, 0)
                     try:
-                        paths = _projected_paths(subshape, direction)
+                        paths = projected_paths or _projected_paths(subshape, direction)
                     except ValueError:
                         reason = "仅参数索引：无法从 STEP 子形状生成投影"
                         break

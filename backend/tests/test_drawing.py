@@ -92,10 +92,12 @@ def test_instance_transform_composes_planar_yaw_ancestors_and_rejects_tilts():
     assert _instance_transform(instances["child"], instances) is None
 
 
-def test_tilted_multiwire_circle_radius_projects_the_actual_step_wall(tmp_path):
-    root = cq.Solid.makeBox(10, 10, 5).cut(
+def test_tilted_multiwire_circle_and_line_dimensions_project_step_walls(tmp_path):
+    triangle_points = ((10, 8), (20, 8), (15, 18))
+    triangle = cq.Workplane("XY").polyline(triangle_points).close().extrude(5).val()
+    root = cq.Solid.makeBox(30, 30, 5).cut(
         cq.Solid.makeCylinder(1.5, 5, cq.Vector(2, 3, 0))
-        .fuse(cq.Solid.makeCylinder(1.5, 5, cq.Vector(7, 7, 0))))
+        .fuse(cq.Solid.makeCylinder(1.5, 5, cq.Vector(24, 24, 0))).fuse(triangle))
     q = math.sin(math.pi / 12) / math.sqrt(2)
     w = math.cos(math.pi / 12)
     tilted = root.rotate((0, 0, 0), (1, 1, 0), 30).translate((50, 0, 0))
@@ -107,9 +109,17 @@ def test_tilted_multiwire_circle_radius_projects_the_actual_step_wall(tmp_path):
             "target_definition_id": "cnc", "parameters": {"sketch_id": "multiwire", "length": 5}}],
         "sketches": [{"sketch_id": "multiwire", "name": "多圆", "plane": "XY", "origin": [0, 0, 0],
             "entities": [{"entity_id": "left", "type": "circle", "center": [2, 3], "radius": 1.5},
-                         {"entity_id": "right", "type": "circle", "center": [7, 7], "radius": 1.5}],
+                         {"entity_id": "right", "type": "circle", "center": [24, 24], "radius": 1.5},
+                         {"entity_id": "triangle-bottom", "type": "line", "start": list(triangle_points[0]),
+                          "end": list(triangle_points[1])},
+                         {"entity_id": "triangle-right", "type": "line", "start": list(triangle_points[1]),
+                          "end": list(triangle_points[2])},
+                         {"entity_id": "triangle-left", "type": "line", "start": list(triangle_points[2]),
+                          "end": list(triangle_points[0])}],
             "constraints": [{"constraint_id": "left-radius", "kind": "radius",
-                             "entity_ids": ["left"], "value": 1.5}]}],
+                             "entity_ids": ["left"], "value": 1.5},
+                            {"constraint_id": "triangle-bottom-length", "kind": "length",
+                             "entity_ids": ["triangle-bottom"], "value": 10}]}],
         "instances": [{"instance_id": instance_id, "definition_id": "cnc", "pose": {
             "translation_mm": translation, "rotation_xyzw": rotation}
             } for instance_id, _, translation, rotation in instances],
@@ -121,34 +131,54 @@ def test_tilted_multiwire_circle_radius_projects_the_actual_step_wall(tmp_path):
             "volume_mm3": solid.Volume(), "solid_count": 1,
         } for instance_id, solid, _, _ in instances
             for box in (solid.BoundingBox(),)]},
-        "drawing_annotations": [{"annotation_id": "left-radius", "sketch_id": "multiwire",
-            "constraint_id": "left-radius", "kind": "linear", "value": 0.1,
-            "source_kind": "user_instruction", "source_reference": "测试尺寸"}],
+        "drawing_annotations": [
+            {"annotation_id": "left-radius", "sketch_id": "multiwire",
+             "constraint_id": "left-radius", "kind": "linear", "value": 0.1,
+             "source_kind": "user_instruction", "source_reference": "测试尺寸"},
+            {"annotation_id": "triangle-length", "sketch_id": "multiwire",
+             "constraint_id": "triangle-bottom-length", "kind": "linear", "value": 0.1,
+             "source_kind": "user_instruction", "source_reference": "测试尺寸"},
+        ],
     }
 
     projections, statuses = _step_dimension_annotations(project, cq.Compound.makeCompound([root, tilted]))
 
-    assert len(projections) == 2, statuses
-    assert statuses == {"left-radius": "已唯一映射 2 个同版 STEP 子形状"}
+    assert len(projections) == 4, statuses
+    assert statuses == {"left-radius": "已唯一映射 2 个同版 STEP 子形状",
+                        "triangle-length": "已唯一映射 2 个同版 STEP 子形状"}
     for projection in projections:
         tilted_instance = projection["part"]["part_id"] == "cnc-tilted"
-        assert projection["view_name"] == ("沿切削轴 / XY 草图圆半径" if tilted_instance
-                                            else "俯视 / XY 草图圆半径")
-        assert projection["radius_geometry"][2] == pytest.approx(1.5)
-        axis = projection["shape"]._geomAdaptor().Cylinder().Axis()
-        center = axis.Location()
-        direction = axis.Direction().Coord()
-        expected_center = (52 + 2 * q ** 2, 3 - 2 * q ** 2, 2 * q * w) if tilted_instance else (2, 3, 0)
-        delta = tuple(a - b for a, b in zip(expected_center, (center.X(), center.Y(), center.Z())))
-        axial = sum(a * b for a, b in zip(delta, direction))
-        radial = math.sqrt(max(0, sum(value * value for value in delta) - axial ** 2))
-        assert radial == pytest.approx(0, abs=1e-4)
+        if projection["annotation"]["annotation_id"] == "left-radius":
+            assert projection["view_name"] == ("沿切削轴 / XY 草图圆半径" if tilted_instance
+                                                else "俯视 / XY 草图圆半径")
+            assert projection["radius_geometry"][2] == pytest.approx(1.5)
+            axis = projection["shape"]._geomAdaptor().Cylinder().Axis()
+            center = axis.Location()
+            direction = axis.Direction().Coord()
+            expected_center = ((52 + 2 * q ** 2, 3 - 2 * q ** 2, 2 * q * w)
+                               if tilted_instance else (2, 3, 0))
+            delta = tuple(a - b for a, b in zip(expected_center, (center.X(), center.Y(), center.Z())))
+            axial = sum(a * b for a, b in zip(delta, direction))
+            radial = math.sqrt(max(0, sum(value * value for value in delta) - axial ** 2))
+            assert radial == pytest.approx(0, abs=1e-4)
+        else:
+            assert projection["subshape_kind"] == "sketch-polygon-line-length"
+            assert projection["view_name"] == ("倾斜侧视 / STEP 多边形直壁长度" if tilted_instance
+                                                else "侧视 / STEP 多边形直壁长度")
+            assert projection["model_size"] == pytest.approx((5, 10))
+            assert projection["shape"].geomType() == "PLANE"
+            assert projection["shape"].Area() == pytest.approx(50)
         fig = _draw_step_dimension_page(projection, _font(), project, "a" * 64)
         try:
             fig.canvas.draw()
             fig.savefig(tmp_path / f"{projection['part']['part_id']}.png")
-            assert any(item.get_text() == "R1.5 ±0.1 mm" and item.arrow_patch is not None
-                       for item in fig.axes[0].texts)
+            label = "R1.5 ±0.1 mm" if projection["annotation"]["annotation_id"] == "left-radius" else "10 ±0.1 mm"
+            assert any(label in item.get_text() for item in fig.axes[0].texts)
+            if projection["annotation"]["annotation_id"] == "left-radius":
+                assert any(getattr(item, "arrow_patch", None) is not None for item in fig.axes[0].texts)
+            else:
+                assert any(item.get_text() == "" and getattr(item, "arrow_patch", None) is not None
+                           for item in fig.axes[0].texts)
         finally:
             plt.close(fig)
 
