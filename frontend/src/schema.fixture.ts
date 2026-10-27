@@ -21,6 +21,10 @@ export function projectFixture(): Project {
       unknowns: [],
       confirmed_assumptions: [],
     },
+    rule_set: {
+      rule_set_id: "test-rules", version: "1.0", source: "test fixture",
+      process: "injection_molding", material: "ABS", wall_range: { min: 1.2, max: 3.5 },
+    },
     features: [
       {
         feature_id: "shell",

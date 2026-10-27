@@ -4,6 +4,7 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { Box, Layers3, MousePointer2, Plus, RotateCcw } from "lucide-react";
 import { useDesign } from "./store";
 import type { Feature, Geometry, Pose, StaticField } from "./schema";
+import { createSectionCap } from "./section-cap";
 const emptyIds: string[] = [];
 export type ViewOptions = {
   projection: "orthographic" | "perspective";
@@ -163,6 +164,21 @@ export default function Viewport({
       && staticRun.design_version === geometry.design_version && staticField.design_version === geometry.design_version
       ? staticField : null;
     const plane = new THREE.Plane(new THREE.Vector3(0, -1, 0), center.y);
+    const addSectionCap = (source: THREE.BufferGeometry, position: THREE.Vector3, color: number, opacity: number) => {
+      if (!view.clip) return;
+      const capGeometry = createSectionCap(source, plane);
+      if (!capGeometry) return;
+      const cap = new THREE.Mesh(capGeometry, new THREE.MeshStandardMaterial({
+        color: new THREE.Color(color).multiplyScalar(0.76), roughness: 0.78, metalness: 0.02,
+        transparent: opacity < 1, opacity, side: THREE.DoubleSide,
+        polygonOffset: true, polygonOffsetFactor: -1,
+      }));
+      cap.position.copy(position);
+      scene.add(cap);
+      cap.add(new THREE.LineSegments(new THREE.EdgesGeometry(capGeometry, 1), new THREE.LineBasicMaterial({
+        color: 0x526b7c, transparent: true, opacity: 0.85,
+      })));
+    };
     for (const part of geometry.parts) {
       if (part.feature_ids.some((id) => hiddenParts.has(id))) continue;
       if (visibleStaticField?.instance_id === part.part_id) continue;
@@ -206,6 +222,7 @@ export default function Viewport({
       mesh.position.z = isLid && view.explode ? 28 : 0;
       scene.add(mesh);
       meshes.push(mesh);
+      addSectionCap(meshGeometry, mesh.position, color, opacity);
       const edges = new THREE.LineSegments(
         new THREE.EdgesGeometry(meshGeometry, 26),
         new THREE.LineBasicMaterial({
@@ -244,11 +261,13 @@ export default function Viewport({
       heatGeometry.computeVertexNormals();
       const heatMesh = new THREE.Mesh(heatGeometry, new THREE.MeshStandardMaterial({
         vertexColors: true, roughness: 0.52, metalness: 0.02, side: THREE.DoubleSide,
+        clippingPlanes: view.clip ? [plane] : [],
         polygonOffset: true, polygonOffsetFactor: -1,
       }));
       heatMesh.userData.partId = visibleStaticField.instance_id;
       scene.add(heatMesh);
       meshes.push(heatMesh);
+      addSectionCap(heatGeometry, heatMesh.position, 0x8ca3b5, 1);
     }
     const raycaster = new THREE.Raycaster(),
       pointer = new THREE.Vector2();
@@ -395,7 +414,7 @@ export default function Viewport({
         <span>
           {view.projection === "orthographic" ? "正交投影" : "透视投影"} ·{" "}
           {view.clip
-            ? "剖切 · 无截面封口"
+            ? "剖切 · 显示网格封口"
             : view.explode
               ? "爆炸展示 · 盖板 +28 mm"
               : "装配位置"}

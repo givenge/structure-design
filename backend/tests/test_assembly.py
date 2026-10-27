@@ -50,13 +50,13 @@ def test_instances_use_local_pose_and_rebuild_versioned_assembly(tmp_path):
         half_turn = math.sqrt(0.5)
         response = tool(client, url, "update_part_instance_pose", 2, {
             "instance_id": "pcb-copy",
-            "pose": {"translation_mm": [160, 0, 0], "rotation_xyzw": [0, 0, half_turn, half_turn]},
+            "pose": {"translation_mm": [160.125, 0, 0], "rotation_xyzw": [0, 0, half_turn, half_turn]},
         })
         assert response.status_code == 200, response.text
         project = response.json()["project"]
         rotated = next(part for part in project["geometry"]["parts"] if part["part_id"] == "pcb-copy")
-        assert rotated["bbox"]["min"] == pytest.approx([128, 18, 7])
-        assert rotated["bbox"]["max"] == pytest.approx([178, 100, 17])
+        assert rotated["bbox"]["min"] == pytest.approx([128.125, 18, 7])
+        assert rotated["bbox"]["max"] == pytest.approx([178.125, 100, 17])
 
         response = tool(client, url, "delete_part_instance", 3, {"instance_id": "pcb-copy", "confirm": True})
         assert response.status_code == 200, response.text

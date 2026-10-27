@@ -1,3 +1,5 @@
+import math
+
 import cadquery as cq
 import pytest
 from fastapi.testclient import TestClient
@@ -129,7 +131,56 @@ def test_multi_polygon_cut_rejects_overlapping_nested_or_outside_wires(tmp_path,
         assert client.get(url).json()["current_version"] == 2
 
 
-def test_multiwire_cut_rejects_non_xy_profiles(tmp_path):
+def test_point_touching_d_profiles_reject_empty_cut_without_advancing_revision(tmp_path):
+    from app.sketch_solver import solve_sketch
+
+    def point(degrees):
+        angle = math.radians(degrees)
+        return [3 * math.cos(angle), 3 * math.sin(angle)]
+
+    entities = []
+    for index, (start, end) in enumerate(((30, 90), (90, 150))):
+        entities.extend([
+            {"entity_id": f"arc-{index}", "type": "arc", "start": point(start),
+             "through": point((start + end) / 2), "end": point(end)},
+            {"entity_id": f"chord-{index}", "type": "line", "start": point(end), "end": point(start)},
+        ])
+    sketch = {"sketch_id": "point-touching-d-profiles", "name": "端点相接的双 D 轮廓",
+              "plane": "XY", "origin": [30, 30, 40], "entities": entities,
+              "constraints": [{"constraint_id": f"fixed-{item['entity_id']}", "kind": "fixed",
+                               "entity_ids": [item["entity_id"]]} for item in entities]}
+    report, wires = solve_sketch(sketch, return_wires=True)
+    assert report["closed_wire_count"] == len(wires) == 1, report
+    cutter = cq.Solid.extrudeLinear(wires[0], [], cq.Vector(0, 0, -5))
+    assert cutter.Volume() <= 1e-6
+
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={}).json()
+        url = f"/api/v1/projects/{project['id']}"
+        created_sketch = add_sketch(client, url, project["current_version"], sketch)
+        assert created_sketch.status_code == 200, created_sketch.text
+        project = created_sketch.json()["project"]
+        assert project["current_version"] == 2
+        assert project["geometry"]["sketch_reports"][-1]["closed_wire_count"] == 1
+
+        step_path = client.app.state.service.store.artifact_dir(project["id"], 2) / "model.step"
+        step_before = step_path.read_bytes()
+        volume_before = project["geometry"]["exact"]["volume_mm3"]
+        response = add_feature(client, url, project["current_version"], "empty-touching-cut", "cut",
+                               sketch["sketch_id"], 5, reverse=True)
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"]["code"] == "geometry_failure"
+
+        current = client.get(url).json()
+        assert current["current_version"] == project["current_version"]
+        assert any(item["sketch_id"] == sketch["sketch_id"] for item in current["sketches"])
+        assert all(item["feature_id"] != "empty-touching-cut" for item in current["features"])
+        assert current["geometry"]["exact"]["volume_mm3"] == volume_before
+        assert step_path.read_bytes() == step_before
+
+
+def test_multiwire_cut_accepts_non_xy_profiles(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
         project = client.post("/api/v1/projects", json={}).json()
@@ -144,11 +195,18 @@ def test_multiwire_cut_rejects_non_xy_profiles(tmp_path):
         response = add_sketch(client, url, 1, sketch)
         assert response.status_code == 200, response.text
         assert response.json()["project"]["geometry"]["sketch_reports"][-1]["closed_wire_count"] == 2
+        volume_before = response.json()["project"]["geometry"]["exact"]["volume_mm3"]
         response = add_feature(client, url, 2, "unsupported-non-xy-cut", "cut",
                                "non-xy-profile", 42, reverse=True)
-        assert response.status_code == 422
-        assert response.json()["detail"]["code"] == "geometry_failure"
-        assert client.get(url).json()["current_version"] == 2
+        assert response.status_code == 200, response.text
+        updated = response.json()["project"]
+        assert updated["current_version"] == updated["geometry"]["design_version"] == 3
+        assert updated["geometry"]["exact"]["volume_mm3"] < volume_before
+        step_path = client.app.state.service.store.artifact_dir(project["id"], 3) / "model.step"
+        step_shape = cq.importers.importStep(str(step_path)).val()
+        assert step_shape.isValid()
+        assert len(step_shape.Solids()) == updated["geometry"]["exact"]["solid_count"]
+        assert step_shape.Volume() == pytest.approx(updated["geometry"]["exact"]["volume_mm3"], rel=1e-7)
 
 
 def test_sketch_feature_rejects_missing_sketch_and_unknown_parameters(tmp_path):
@@ -222,6 +280,15 @@ def test_revolve_feature_builds_a_real_solid_from_a_closed_profile(tmp_path):
         result = cq.importers.importStep(str(path)).val()
         assert result.isValid() and len(result.Solids()) == 2
         assert result.Volume() == pytest.approx(project["geometry"]["exact"]["volume_mm3"], rel=1e-7)
+        from app.drawing import _feature_detail_pages
+        detail = next(item for item in _feature_detail_pages(project, result)
+                      if item["feature_id"] == "revolve")
+        assert detail["part_name"] == "下壳"
+        assert [view["kind"] for view in detail["views"]] == ["step", "step"]
+        assert detail["location"] == "所属零件的最终 STEP 局部视图与外形尺寸；不是特征中间状态，也不推断曲面尺寸。"
+        drawing = client.get(f"{url}/export/pdf?version=3&tolerance_mm=0.2")
+        assert drawing.status_code == 200, drawing.text
+        (tmp_path / "revolve-ambiguous-detail.pdf").write_bytes(drawing.content)
 
         outside = rectangle("outside-revolve", plane="XZ", origin=[500, 0, 5], width=10, height=8)
         response = add_sketch(client, url, 3, outside)
@@ -238,9 +305,40 @@ def test_revolve_feature_builds_a_real_solid_from_a_closed_profile(tmp_path):
         assert response.json()["detail"]["code"] == "geometry_failure"
         assert client.get(url).json()["current_version"] == 4
 
+        q = math.sin(math.pi / 12) / math.sqrt(2)
+        tilted = client.post(f"{url}/tools", json={
+            "tool": "update_part_instance_pose", "expected_version": 4,
+            "arguments": {"instance_id": "shell", "pose": {
+                "translation_mm": [200, -50, 80], "rotation_xyzw": [q, q, 0, math.cos(math.pi / 12)],
+            }},
+        })
+        assert tilted.status_code == 200, tilted.text
+        tilted_project = tilted.json()["project"]
+        tilted_path = store.artifact_dir(project["id"], tilted_project["current_version"]) / "model.step"
+        tilted_shape = cq.importers.importStep(str(tilted_path)).val()
+        assert tilted_shape.isValid() and len(tilted_shape.Solids()) == 2
+        tilted_detail = next(item for item in _feature_detail_pages(tilted_project, tilted_shape)
+                             if item["feature_id"] == "revolve")
+        assert tilted_detail["location"] == detail["location"]
+        for original_view, tilted_view in zip(detail["views"], tilted_detail["views"]):
+            assert (tilted_view["width"], tilted_view["height"]) == pytest.approx(
+                (original_view["width"], original_view["height"]), abs=1e-4)
+            for axis in (0, 1):
+                original_points = [point[axis] for path in original_view["data"]["paths"] for point in path]
+                tilted_points = [point[axis] for path in tilted_view["data"]["paths"] for point in path]
+                assert (min(tilted_points), max(tilted_points)) == pytest.approx(
+                    (min(original_points), max(original_points)), abs=1e-4)
+        tilted_drawing = client.get(
+            f"{url}/export/pdf?version={tilted_project['current_version']}&tolerance_mm=0.2")
+        assert tilted_drawing.status_code == 200, tilted_drawing.text
+        (tmp_path / "revolve-tilted-detail.pdf").write_bytes(tilted_drawing.content)
+
 
 @pytest.mark.parametrize(("kind", "size"), [("fillet", 0.25), ("chamfer", 0.25)])
 def test_shell_edge_treatments_produce_real_geometry_and_reject_bad_sizes(tmp_path, kind, size):
+    import shutil
+    import subprocess
+
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
         project = client.post("/api/v1/projects", json={}).json()
@@ -262,8 +360,40 @@ def test_shell_edge_treatments_produce_real_geometry_and_reject_bad_sizes(tmp_pa
         shape = cq.importers.importStep(str(path)).val()
         assert shape.isValid() and len(shape.Solids()) == 2
 
+        annotation = {
+            "annotation_id": "edge-treatment-size", "feature_id": "edge-treatment",
+            "parameter": "size", "kind": "linear", "value": 0.1,
+            "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+            "source_reference": "全边处理尺寸",
+        }
+        response = client.post(f"{url}/drawing-annotations", json={
+            "expected_version": 2, "annotation": annotation,
+        })
+        assert response.status_code == 200, response.text
+        project = response.json()
+        assert project["current_version"] == project["geometry"]["design_version"] == 3
+        path = store.artifact_dir(project["id"], 3) / "model.step"
+        step_bytes = path.read_bytes()
+        shape = cq.importers.importStep(str(path)).val()
+        assert shape.isValid() and len(shape.Solids()) == 2
+        from app.drawing import _step_dimension_annotations
+        projections, statuses = _step_dimension_annotations(project, shape)
+        assert projections == []
+        assert statuses == {"edge-treatment-size": "仅参数索引：当前没有该参数的 STEP 尺寸映射"}
+        drawing = client.get(f"{url}/export/pdf?version=3&tolerance_mm=0.2")
+        assert drawing.status_code == 200, drawing.text
+        drawing_path = tmp_path / f"{kind}-edge-treatment-source-index.pdf"
+        drawing_path.write_bytes(drawing.content)
+        pdftotext = shutil.which("pdftotext")
+        if pdftotext:
+            extracted = subprocess.run([pdftotext, "-raw", str(drawing_path), "-"],
+                                       check=True, capture_output=True, text=True).stdout
+            compact = "".join(extracted.split())
+            assert "edge-treatment.size" in compact
+            assert "仅参数索引：当前没有该参数的STEP尺寸映射" in compact
+
         response = client.post(f"{url}/tools", json={
-            "tool": "create_feature", "expected_version": 2, "arguments": {"feature": {
+            "tool": "create_feature", "expected_version": 3, "arguments": {"feature": {
                 "feature_id": "invalid-edge-treatment", "name": "超限边缘处理", "type": kind,
                 "parameters": {"target_feature_id": "shell", "size": 1000, "edge_set": "all"},
                 "depends_on": ["shell"],
@@ -271,7 +401,7 @@ def test_shell_edge_treatments_produce_real_geometry_and_reject_bad_sizes(tmp_pa
         })
         assert response.status_code == 422
         assert response.json()["detail"]["code"] == "geometry_failure"
-        assert client.get(url).json()["current_version"] == 2
+        assert client.get(url).json()["current_version"] == 3
         assert path.read_bytes() == step_bytes
 
 

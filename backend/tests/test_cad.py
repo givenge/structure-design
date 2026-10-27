@@ -103,6 +103,24 @@ def test_material_volume_regression(enclosure, tmp_path):
     assert result["exact"]["volume_mm3"] == pytest.approx(expected, abs=1e-5)
 
 
+@pytest.mark.parametrize("side", ["front", "back"])
+def test_opening_cuts_through_a_drafted_shell_wall(enclosure, tmp_path, side):
+    project = deepcopy(enclosure)
+    shell, opening = project["features"][0], project["features"][9]
+    shell["parameters"]["draft_angle"] = 1
+    opening["parameters"].update(x=45, z=12, width=20, height=10, side=side)
+    project["features"] = [shell, opening]
+
+    result = build_geometry(project, tmp_path)
+    assert result["status"] == "success", result["diagnostics"]
+    step = cq.importers.importStep(str(tmp_path / "model.step")).val()
+    assert step.isValid() and len(step.Solids()) == 1
+    housing = step.Solids()[0]
+    probe_y = -1 if side == "front" else 96
+    probe = cq.Solid.makeBox(1, 4, 1, cq.Vector(50, probe_y, 16.5))
+    assert housing.intersect(probe).Volume() == pytest.approx(0, abs=1e-7)
+
+
 def test_incremental_recomputation_and_wall_change(enclosure, tmp_path):
     _SHAPES.clear()
     first = build_geometry(enclosure, tmp_path / "v1")
@@ -315,6 +333,8 @@ def test_exact_component_interference_including_rounded_wall(enclosure, tmp_path
     assert result["status"] == "success", result["diagnostics"]
     # Nominal wall-aligned AABBs miss this collision with the rounded inner corner.
     assert any(set(p["part_ids"]) == {"shell", "pcb"} and p["volume_mm3"] > 0 for p in result["interferences"])
+    step = cq.importers.importStep(str(tmp_path / "corner-overlap" / "model.step")).val()
+    assert step.Volume() == pytest.approx(result["exact"]["volume_mm3"], rel=1e-7)
 
 
 def test_trajectory_refines_between_solver_samples_and_reports_initial_penetration():

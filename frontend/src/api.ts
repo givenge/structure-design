@@ -228,3 +228,11 @@ export function importStep(
     : `/projects/imports/step?${query}`;
   return request(path, { method: "POST", body: file, headers: { "Content-Type": "application/step" } });
 }
+
+export async function importJson(file: Blob) {
+  if (!file.size) throw new Error("JSON 文件不能为空");
+  if (file.size > 150 * 1024 * 1024) throw new Error("JSON 文件不能超过 150 MiB");
+  return request("/projects/imports/json", {
+    method: "POST", body: file, headers: { "Content-Type": "application/json" },
+  });
+}

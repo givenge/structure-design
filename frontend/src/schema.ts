@@ -414,6 +414,17 @@ export const projectSchema = z
     current_version: z.number().int().positive(),
     status: z.string(),
     spec: specSchema,
+    rule_set: z.object({
+      rule_set_id: z.string(),
+      version: z.string(),
+      source: z.string(),
+      process: z.string(),
+      material: z.string(),
+      wall_range: z.object({ min: number.positive(), max: number.positive() }).strict()
+        .superRefine((range, ctx) => {
+          if (range.min > range.max) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "wall_range.min must not exceed max" });
+        }),
+    }).strict(),
     features: z.array(featureSchema),
     sketches: z.array(sketchSchema).default([]),
     part_definitions: z.array(partDefinitionSchema).max(1000).default([]),

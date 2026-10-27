@@ -2,6 +2,7 @@
 
 import asyncio
 import csv
+import hashlib
 import io
 import math
 import re
@@ -15,7 +16,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.cad import GeometryFailure, _step_nodes, build_geometry
-from app.drawing import (_draw_step_dimension_page, _drawing_annotation_rows, _drawing_schedules,
+from app.drawing import (_arc_bounds, _draw_step_dimension_page, _drawing_annotation_rows,
+                         _drawing_schedule_pages, _drawing_schedules,
+                         create_drawing_pdf,
                          _feature_detail_pages, _font, _instance_point, _instance_transform,
                          _same_version_analysis,
                          _step_dimension_annotations)
@@ -111,6 +114,893 @@ def test_import_preserves_step_tree_geometry_name_and_original_file(tmp_path):
         restored_project = restored_store.load(project["id"])
         assert (restored_store.artifact_dir(project["id"], 1) / imported["file_name"]).read_bytes() == source
         assert restored_project.step_imports[0].sha256 == imported["sha256"]
+
+
+@pytest.mark.parametrize("feature_type", ["cut", "hole"])
+def test_imported_descendant_cut_detail_restores_parent_and_child_poses(tmp_path, feature_type):
+    source = _assembly_file(tmp_path / "nested.step", names=("总装", "传动组件", "齿轮", "轴"))
+    with TestClient(create_app(tmp_path / "data", build=build_geometry)) as client:
+        login(client)
+        uploaded = _upload(client, source, "nested.step")
+        assert uploaded.status_code == 200, uploaded.text
+        project = uploaded.json()
+        definitions = {item["name"]: item for item in project["part_definitions"]}
+        instances = {item["name"]: item for item in project["instances"]}
+        gear = definitions["齿轮"]
+        feature_id = f"nested-through-{feature_type}"
+        length_annotation_id = f"nested-{feature_type}-length"
+        radius_annotation_id = f"nested-{feature_type}-radius"
+        cnc_material = next(item for item in client.get("/api/v1/catalog/materials").json()
+                           if item["process"] == "cnc")
+        assigned = _tool(client, project["id"], "update_part_manufacturing", project["current_version"], {
+            "definition_id": gear["definition_id"], "material_id": cnc_material["material_id"],
+        })
+        assert assigned.status_code == 200, assigned.text
+        project = assigned.json()["project"]
+        created = _tool(client, project["id"], "apply_design_changes", project["current_version"], {
+            "idempotency_key": "add-nested-through-hole",
+            "changes": [
+                {"tool": "create_sketch", "arguments": {"sketch": {
+                    "sketch_id": "nested-through-hole", "name": "轴孔", "plane": "XY",
+                    "origin": [0, 0, -15], "entities": [
+                        {"entity_id": "hole", "type": "circle", "center": [0, 0], "radius": 2}],
+                    "constraints": [{"constraint_id": "hole-radius", "kind": "radius",
+                                     "entity_ids": ["hole"], "value": 2}],
+                }}},
+                {"tool": "create_feature", "arguments": {"feature": {
+                    "feature_id": feature_id, "name": "齿轮轴孔", "type": feature_type,
+                    "parameters": {"sketch_id": "nested-through-hole", "length": 30, "reverse": False},
+                    "depends_on": [], "target_definition_id": gear["definition_id"],
+                }}},
+            ],
+        })
+        assert created.status_code == 200, created.text
+        project = created.json()["project"]
+        annotation = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
+            "expected_version": project["current_version"],
+            "annotation": {"annotation_id": length_annotation_id, "feature_id": feature_id,
+                           "parameter": "length", "kind": "linear", "value": 0.1,
+                           "source_kind": "user_instruction", "source_reference": "导入件孔深"},
+        })
+        assert annotation.status_code == 200, annotation.text
+        project = annotation.json()
+        radius_annotation = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
+            "expected_version": project["current_version"],
+            "annotation": {"annotation_id": radius_annotation_id, "sketch_id": "nested-through-hole",
+                           "constraint_id": "hole-radius", "kind": "linear", "value": 0.1,
+                           "source_kind": "user_instruction", "source_reference": "导入件孔半径"},
+        })
+        assert radius_annotation.status_code == 200, radius_annotation.text
+        project = radius_annotation.json()
+        store = client.app.state.service.store
+        step_path = store.artifact_dir(project["id"], project["current_version"]) / "model.step"
+        shape = cq.importers.importStep(str(step_path)).val()
+        assert shape.isValid() and len(shape.Solids()) == 2
+        original = next(item for item in _feature_detail_pages(project, shape)
+                        if item["feature_id"] == feature_id)
+        assert [(view["width"], view["height"]) for view in original["views"]] == pytest.approx(
+            [(10, 20), (10, 30)], abs=1e-4)
+
+        parent = _tool(client, project["id"], "update_part_instance_pose", project["current_version"], {
+            "instance_id": instances["传动组件"]["instance_id"],
+            "pose": {"translation_mm": [100, 0, 0],
+                     "rotation_xyzw": [0, 0, math.sin(math.pi / 24), math.cos(math.pi / 24)]},
+        })
+        assert parent.status_code == 200, parent.text
+        parent_project = parent.json()["project"]
+        q = math.sin(math.pi / 12) / math.sqrt(2)
+        child = _tool(client, project["id"], "update_part_instance_pose", parent_project["current_version"], {
+            "instance_id": instances["齿轮"]["instance_id"],
+            "pose": {"translation_mm": [8, 3, 4], "rotation_xyzw": [q, q, 0, math.cos(math.pi / 12)]},
+        })
+        assert child.status_code == 200, child.text
+        project = child.json()["project"]
+        tilted_path = store.artifact_dir(project["id"], project["current_version"]) / "model.step"
+        tilted_shape = cq.importers.importStep(str(tilted_path)).val()
+        assert tilted_shape.isValid() and len(tilted_shape.Solids()) == 2
+        tilted = next(item for item in _feature_detail_pages(project, tilted_shape)
+                      if item["feature_id"] == feature_id)
+        assert tilted["location"] == original["location"]
+        for original_view, tilted_view in zip(original["views"], tilted["views"]):
+            assert (tilted_view["width"], tilted_view["height"]) == pytest.approx(
+                (original_view["width"], original_view["height"]), abs=1e-4)
+            for axis in (0, 1):
+                points = [point[axis] for path in tilted_view["data"]["paths"] for point in path]
+                source_points = [point[axis] for path in original_view["data"]["paths"] for point in path]
+                assert (min(points), max(points)) == pytest.approx(
+                    (min(source_points), max(source_points)), abs=1e-4)
+        projections, statuses = _step_dimension_annotations(project, tilted_shape)
+        assert statuses == {length_annotation_id: "已唯一映射 1 个同版 STEP 子形状",
+                            radius_annotation_id: "已唯一映射 1 个同版 STEP 子形状"}
+        assert len(projections) == 2
+        by_annotation = {item["annotation"]["annotation_id"]: item for item in projections}
+        length_projection = by_annotation[length_annotation_id]
+        assert length_projection["subshape_kind"] == "sketch-hole-wall"
+        assert length_projection["view_name"].startswith("零件局部坐标 / ")
+        assert length_projection["model_size"] == pytest.approx((30, 4), abs=1e-4)
+        radius_projection = by_annotation[radius_annotation_id]
+        assert radius_projection["subshape_kind"] == "sketch-hole-radius"
+        assert radius_projection["view_name"].startswith("零件局部坐标 / ")
+        cylinder_faces = [face for face in radius_projection["shape"].Faces()
+                          if face.geomType() == "CYLINDER"]
+        assert len(cylinder_faces) == 1
+        assert cylinder_faces[0]._geomAdaptor().Cylinder().Radius() == pytest.approx(2, abs=1e-4)
+        radius_page = _draw_step_dimension_page(
+            radius_projection, _font(), project, "a" * 64)
+        assert "R2 ±0.1 mm" in [item.get_text() for item in radius_page.axes[0].texts]
+        assert any(item.arrow_patch is not None for item in radius_page.axes[0].texts)
+        plt.close(radius_page)
+        valid_drawing = client.get(
+            f"/api/v1/projects/{project['id']}/export/pdf?version={project['current_version']}&tolerance_mm=0.2")
+        assert valid_drawing.status_code == 200, valid_drawing.text
+        assert valid_drawing.content.startswith(b"%PDF-")
+        (tmp_path / f"nested-tilted-{feature_type}-valid-hole.pdf").write_bytes(valid_drawing.content)
+
+        from app.cad import _pose_location
+        local_gear = cq.Solid.makeBox(10, 20, 30, cq.Vector(-5, -10, -15)).cut(
+            cq.Solid.makeCylinder(2, 30, cq.Vector(0, 0, -15))).clean()
+        local_gear = local_gear.cut(cq.Solid.makeCylinder(0.5, 30, cq.Vector(1.8, 0, -15))).clean()
+        assert local_gear.isValid() and len(local_gear.Solids()) == 1
+        parent_instance = next(item for item in project["instances"]
+                               if item["instance_id"] == instances["传动组件"]["instance_id"])
+        gear_instance = next(item for item in project["instances"]
+                             if item["instance_id"] == instances["齿轮"]["instance_id"])
+        gear_location = _pose_location(parent_instance["pose"]) * _pose_location(gear_instance["pose"])
+        other_solid = next(solid for solid in tilted_shape.Solids()
+                           if solid.Volume() < local_gear.Volume())
+        damaged_shape = cq.Compound.makeCompound([local_gear.moved(gear_location), other_solid])
+        damaged_step_path = tmp_path / f"nested-tilted-{feature_type}-damaged-hole-wall.step"
+        cq.exporters.export(damaged_shape, str(damaged_step_path))
+        damaged_step = cq.importers.importStep(str(damaged_step_path)).val()
+        assert damaged_step.isValid() and len(damaged_step.Solids()) == 2
+        damaged_bbox = local_gear.BoundingBox()
+        damaged_step_bbox = damaged_step.BoundingBox()
+        damaged_project = {**project, "geometry": {
+            **project["geometry"],
+            "bounding_box": {"min": [damaged_step_bbox.xmin, damaged_step_bbox.ymin,
+                                      damaged_step_bbox.zmin],
+                             "max": [damaged_step_bbox.xmax, damaged_step_bbox.ymax,
+                                     damaged_step_bbox.zmax]},
+            "exact": {**project["geometry"]["exact"], "valid": True,
+                      "solid_count": len(damaged_step.Solids()),
+                      "volume_mm3": damaged_step.Volume()},
+            "parts": [
+            ({**part, "volume_mm3": local_gear.Volume(),
+             "local_bbox": {"min": [damaged_bbox.xmin, damaged_bbox.ymin, damaged_bbox.zmin],
+                            "max": [damaged_bbox.xmax, damaged_bbox.ymax, damaged_bbox.zmax]}}
+             if part["part_id"] == instances["齿轮"]["instance_id"] else part)
+            for part in project["geometry"]["parts"]
+        ]}}
+        damaged_projections, damaged_statuses = _step_dimension_annotations(damaged_project, damaged_step)
+        assert damaged_projections == []
+        assert damaged_statuses == {
+            length_annotation_id: "仅参数索引：草图切削不能唯一映射到 STEP 圆柱或多边形直壁",
+            radius_annotation_id: "仅参数索引：圆半径、位置和轴向范围不能唯一匹配 STEP 圆柱",
+        }
+        damaged_pdf = create_drawing_pdf(
+            damaged_project, damaged_step_path,
+            hashlib.sha256(damaged_step_path.read_bytes()).hexdigest(), 0.2, None, None)
+        assert damaged_pdf.startswith(b"%PDF-")
+        (tmp_path / f"nested-tilted-{feature_type}-damaged-hole-wall.pdf").write_bytes(damaged_pdf)
+
+        copied = _tool(client, project["id"], "create_part_instance", project["current_version"], {
+            "instance_id": "gear-copy", "definition_id": gear["definition_id"], "name": "齿轮副本",
+            "parent_instance_id": instances["传动组件"]["instance_id"],
+            "pose": {"translation_mm": [35, 3, 4], "rotation_xyzw": [q, q, 0, math.cos(math.pi / 12)]},
+        })
+        assert copied.status_code == 200, copied.text
+        project = copied.json()["project"]
+        copied_path = store.artifact_dir(project["id"], project["current_version"]) / "model.step"
+        copied_shape = cq.importers.importStep(str(copied_path)).val()
+        assert copied_shape.isValid() and len(copied_shape.Solids()) == 3
+        copied_projections, copied_statuses = _step_dimension_annotations(project, copied_shape)
+        assert copied_statuses == {length_annotation_id: "已唯一映射 2 个同版 STEP 子形状",
+                                   radius_annotation_id: "已唯一映射 2 个同版 STEP 子形状"}
+        assert len(copied_projections) == 4
+        for annotation_id in (length_annotation_id, radius_annotation_id):
+            assert {item["part"]["part_id"] for item in copied_projections
+                    if item["annotation"]["annotation_id"] == annotation_id} == {
+                instances["齿轮"]["instance_id"], "gear-copy",
+            }
+        assert all(item["view_name"].startswith("零件局部坐标 / ") for item in copied_projections)
+
+        overlap = _tool(client, project["id"], "create_part_instance", project["current_version"], {
+            "instance_id": "gear-overlap", "definition_id": gear["definition_id"], "name": "重合齿轮",
+            "parent_instance_id": instances["传动组件"]["instance_id"],
+            "pose": {"translation_mm": [8, 3, 4], "rotation_xyzw": [q, q, 0, math.cos(math.pi / 12)]},
+        })
+        assert overlap.status_code == 200, overlap.text
+        project = overlap.json()["project"]
+        overlap_path = store.artifact_dir(project["id"], project["current_version"]) / "model.step"
+        overlap_shape = cq.importers.importStep(str(overlap_path)).val()
+        assert overlap_shape.isValid() and len(overlap_shape.Solids()) == 4
+        overlap_projections, overlap_statuses = _step_dimension_annotations(project, overlap_shape)
+        assert overlap_projections == []
+        assert overlap_statuses == {length_annotation_id: "仅参数索引：STEP 子形状匹配不唯一",
+                                    radius_annotation_id: "仅参数索引：STEP 子形状匹配不唯一"}
+        drawing = client.get(
+            f"/api/v1/projects/{project['id']}/export/pdf?version={project['current_version']}&tolerance_mm=0.2")
+        assert drawing.status_code == 200, drawing.text
+        assert drawing.content.startswith(b"%PDF-")
+        (tmp_path / "nested-tilted-local-detail.pdf").write_bytes(drawing.content)
+
+
+@pytest.mark.parametrize(("feature_type", "profile_kind"), [
+    ("cut", "circle"), ("hole", "circle"), ("cut", "arc_chord"), ("cut", "polygon"),
+    ("cut", "capsule"), ("cut", "multi_circle"), ("cut", "mixed_multiwire"),
+    ("cut", "multiwire_arc"), ("cut", "multiwire_double_arc"),
+    ("cut", "multiwire_coaxial_arc"), ("cut", "multiwire_near_coaxial_arc"),
+    ("cut", "multiwire_near_planar_walls"),
+    ("cut", "multiwire_ambiguous_trim"),
+    ("cut", "multiwire_segmented_arc"),
+    ("cut", "shared_arc_connected_wire"),
+])
+@pytest.mark.parametrize("plane", ["XZ", "YZ"])
+def test_non_xy_sketch_dimensions_map_to_step_faces(
+        tmp_path, feature_type, profile_kind, plane):
+    source = _assembly_file(tmp_path / "xz-sketch.step", names=("总装", "传动组件", "齿轮", "轴"))
+    with TestClient(create_app(tmp_path / "data", build=build_geometry)) as client:
+        user = login(client)
+        uploaded = _upload(client, source, "xz-sketch.step")
+        assert uploaded.status_code == 200, uploaded.text
+        project = uploaded.json()
+        gear = next(item for item in project["part_definitions"] if item["name"] == "齿轮")
+        cnc_material = next(item for item in client.get("/api/v1/catalog/materials").json()
+                            if item["process"] == "cnc")
+        assigned = _tool(client, project["id"], "update_part_manufacturing", project["current_version"], {
+            "definition_id": gear["definition_id"], "material_id": cnc_material["material_id"],
+        })
+        assert assigned.status_code == 200, assigned.text
+        project = assigned.json()["project"]
+        volume_before_feature = project["geometry"]["exact"]["volume_mm3"]
+        feature_id = f"{plane.lower()}-{profile_kind}-{feature_type}"
+        sketch_id = f"{feature_id}-profile"
+        origin, cut_length = ([0, 10, 0], 20) if plane == "XZ" else ([-5, 0, 0], 10)
+        if profile_kind == "circle":
+            entities = [{"entity_id": "circle", "type": "circle", "center": [0, 0], "radius": 2}]
+            constraints = [{"constraint_id": "xz-circle-radius", "kind": "radius",
+                            "entity_ids": ["circle"], "value": 2}]
+            dimension_annotations = [{"annotation_id": "xz-circle-radius", "sketch_id": sketch_id,
+                                      "constraint_id": "xz-circle-radius", "kind": "linear", "value": 0.1,
+                                      "source_kind": "user_instruction", "source_reference": f"{plane} 孔半径"}]
+        elif profile_kind == "arc_chord":
+            half_chord = 3 * math.cos(math.pi / 6)
+            entities = [
+                {"entity_id": "arc", "type": "arc", "start": [half_chord, 1.5],
+                 "through": [0, 3], "end": [-half_chord, 1.5]},
+                {"entity_id": "chord", "type": "line", "start": [-half_chord, 1.5],
+                 "end": [half_chord, 1.5]},
+            ]
+            constraints = [
+                {"constraint_id": "xz-arc-radius", "kind": "radius", "entity_ids": ["arc"], "value": 3},
+                {"constraint_id": "xz-arc-angle", "kind": "arc_angle", "entity_ids": ["arc"], "value": 120},
+                {"constraint_id": "xz-join-a", "kind": "coincident", "entity_ids": ["arc", "chord"]},
+                {"constraint_id": "xz-join-b", "kind": "coincident", "entity_ids": ["chord", "arc"]},
+            ]
+            dimension_annotations = [
+                {"annotation_id": "xz-arc-radius", "sketch_id": sketch_id,
+                 "constraint_id": "xz-arc-radius", "kind": "linear", "value": 0.1,
+                 "source_kind": "user_instruction", "source_reference": f"{plane} 圆弧半径"},
+                {"annotation_id": "xz-arc-angle", "sketch_id": sketch_id,
+                 "constraint_id": "xz-arc-angle", "kind": "angular", "value": 1,
+                 "source_kind": "user_instruction", "source_reference": f"{plane} 圆弧角"},
+            ]
+        elif profile_kind == "capsule":
+            entities = [
+                {"entity_id": "capsule-top", "type": "line", "start": [-1, -5], "end": [1, -5]},
+                {"entity_id": "capsule-right", "type": "arc", "start": [1, -5],
+                 "through": [3, -7], "end": [1, -9]},
+                {"entity_id": "capsule-bottom", "type": "line", "start": [1, -9], "end": [-1, -9]},
+                {"entity_id": "capsule-left", "type": "arc", "start": [-1, -9],
+                 "through": [-3, -7], "end": [-1, -5]},
+            ]
+            constraints = [
+                {"constraint_id": "capsule-top-length", "kind": "length",
+                 "entity_ids": ["capsule-top"], "value": 2},
+                {"constraint_id": "capsule-right-radius", "kind": "radius",
+                 "entity_ids": ["capsule-right"], "value": 2},
+                {"constraint_id": "capsule-left-radius", "kind": "radius",
+                 "entity_ids": ["capsule-left"], "value": 2},
+                {"constraint_id": "capsule-join-right", "kind": "coincident",
+                 "entity_ids": ["capsule-top", "capsule-right"]},
+                {"constraint_id": "capsule-join-bottom", "kind": "coincident",
+                 "entity_ids": ["capsule-right", "capsule-bottom"]},
+                {"constraint_id": "capsule-join-left", "kind": "coincident",
+                 "entity_ids": ["capsule-bottom", "capsule-left"]},
+                {"constraint_id": "capsule-join-top", "kind": "coincident",
+                 "entity_ids": ["capsule-left", "capsule-top"]},
+            ]
+            dimension_annotations = []
+        elif profile_kind == "multi_circle":
+            entities = [{"entity_id": f"circle-{index}", "type": "circle",
+                         "center": [x, 0], "radius": 1}
+                        for index, x in enumerate((-2, 2))]
+            constraints = []
+            dimension_annotations = []
+        elif profile_kind == "multiwire_arc":
+            half_chord = 3 * math.cos(math.pi / 6)
+            entities = [
+                {"entity_id": "arc", "type": "arc", "start": [half_chord, 1.5],
+                 "through": [0, 3], "end": [-half_chord, 1.5]},
+                {"entity_id": "chord", "type": "line", "start": [-half_chord, 1.5],
+                 "end": [half_chord, 1.5]},
+                {"entity_id": "circle", "type": "circle", "center": [0, -3], "radius": 1},
+            ]
+            constraints = [
+                {"constraint_id": "arc-radius", "kind": "radius", "entity_ids": ["arc"], "value": 3},
+                {"constraint_id": "arc-angle", "kind": "arc_angle", "entity_ids": ["arc"], "value": 120},
+                {"constraint_id": "arc-chord-start", "kind": "coincident",
+                 "entity_ids": ["arc", "chord"]},
+                {"constraint_id": "arc-chord-end", "kind": "coincident",
+                 "entity_ids": ["chord", "arc"]},
+            ]
+            dimension_annotations = [
+                {"annotation_id": f"{plane.lower()}-multiwire-arc-radius", "sketch_id": sketch_id,
+                 "constraint_id": "arc-radius", "kind": "linear", "value": 0.1,
+                 "source_kind": "user_instruction", "source_reference": f"{plane} 多 wire 圆弧半径"},
+                {"annotation_id": f"{plane.lower()}-multiwire-arc-angle", "sketch_id": sketch_id,
+                 "constraint_id": "arc-angle", "kind": "angular", "value": 1,
+                 "source_kind": "user_instruction", "source_reference": f"{plane} 多 wire 圆弧角"},
+            ]
+        elif profile_kind == "multiwire_double_arc":
+            radius = 2.5
+            half_chord = radius * math.cos(math.pi / 6)
+            entities, constraints = [], []
+            for index, center_x in enumerate((-2.55, 2.55)):
+                arc_id, chord_id = f"arc-{index}", f"chord-{index}"
+                entities.extend([
+                    {"entity_id": arc_id, "type": "arc",
+                     "start": [center_x + half_chord, radius / 2],
+                     "through": [center_x, radius],
+                     "end": [center_x - half_chord, radius / 2]},
+                    {"entity_id": chord_id, "type": "line",
+                     "start": [center_x - half_chord, radius / 2],
+                     "end": [center_x + half_chord, radius / 2]},
+                ])
+                constraints.extend([
+                    {"constraint_id": f"{arc_id}-radius", "kind": "radius",
+                     "entity_ids": [arc_id], "value": radius},
+                    {"constraint_id": f"{arc_id}-angle", "kind": "arc_angle",
+                     "entity_ids": [arc_id], "value": 120},
+                    {"constraint_id": f"{arc_id}-start", "kind": "coincident",
+                     "entity_ids": [arc_id, chord_id]},
+                    {"constraint_id": f"{arc_id}-end", "kind": "coincident",
+                     "entity_ids": [chord_id, arc_id]},
+                ])
+            dimension_annotations = []
+        elif profile_kind == "multiwire_coaxial_arc":
+            def point(degrees):
+                angle = math.radians(degrees)
+                return [3 * math.cos(angle), 3 * math.sin(angle)]
+
+            entities, constraints = [], []
+            for index, start_degrees in enumerate((30, 150)):
+                arc_id, chord_id = f"arc-{index}", f"chord-{index}"
+                entities.extend([
+                    {"entity_id": arc_id, "type": "arc", "start": point(start_degrees),
+                     "through": point(start_degrees + 30), "end": point(start_degrees + 60)},
+                    {"entity_id": chord_id, "type": "line", "start": point(start_degrees + 60),
+                     "end": point(start_degrees)},
+                ])
+                constraints.extend([
+                    {"constraint_id": f"fixed-{arc_id}", "kind": "fixed", "entity_ids": [arc_id]},
+                    {"constraint_id": f"fixed-{chord_id}", "kind": "fixed", "entity_ids": [chord_id]},
+                ])
+            dimension_annotations = []
+        elif profile_kind == "multiwire_near_coaxial_arc":
+            def point(degrees, radius):
+                angle = math.radians(degrees)
+                return [radius * math.cos(angle), radius * math.sin(angle)]
+
+            entities, constraints = [], []
+            for index, (start_degrees, radius) in enumerate(((30, 3), (150, 3.000001))):
+                arc_id, chord_id = f"near-arc-{index}", f"near-chord-{index}"
+                entities.extend([
+                    {"entity_id": arc_id, "type": "arc", "start": point(start_degrees, radius),
+                     "through": point(start_degrees + 30, radius),
+                     "end": point(start_degrees + 60, radius)},
+                    {"entity_id": chord_id, "type": "line",
+                     "start": point(start_degrees + 60, radius),
+                     "end": point(start_degrees, radius)},
+                ])
+                constraints.extend([
+                    {"constraint_id": f"fixed-{arc_id}", "kind": "fixed", "entity_ids": [arc_id]},
+                    {"constraint_id": f"fixed-{chord_id}", "kind": "fixed", "entity_ids": [chord_id]},
+                ])
+            dimension_annotations = []
+        elif profile_kind == "multiwire_near_planar_walls":
+            width, height, gap = 2.0, 5e-5, 2e-5
+            entities, constraints = [], []
+            for index, bottom in enumerate((0.0, height + gap)):
+                points = ((0, bottom), (width, bottom), (width, bottom + height),
+                          (0, bottom + height))
+                for edge_index, start_point in enumerate(points):
+                    entity_id = f"wire-{index}-edge-{edge_index}"
+                    entities.append({"entity_id": entity_id, "type": "line",
+                                     "start": list(start_point),
+                                     "end": list(points[(edge_index + 1) % len(points)])})
+                    constraints.append({"constraint_id": f"fixed-{entity_id}", "kind": "fixed",
+                                       "entity_ids": [entity_id]})
+            dimension_annotations = []
+        elif profile_kind == "multiwire_ambiguous_trim":
+            start, sweep = 0.3, 0.05
+
+            def point(angle, radius):
+                return [radius * math.cos(angle), radius * math.sin(angle)]
+
+            entities, constraints = [], []
+            for index, (inner_radius, outer_radius) in enumerate(
+                    ((1.0, 1.00003), (1.000032, 1.000062))):
+                inner, outer = f"inner-{index}", f"outer-{index}"
+                end, beginning = f"end-{index}", f"beginning-{index}"
+                entities.extend([
+                    {"entity_id": inner, "type": "arc", "start": point(start, inner_radius),
+                     "through": point(start + sweep / 2, inner_radius),
+                     "end": point(start + sweep, inner_radius)},
+                    {"entity_id": outer, "type": "arc", "start": point(start + sweep, outer_radius),
+                     "through": point(start + sweep / 2, outer_radius), "end": point(start, outer_radius)},
+                    {"entity_id": end, "type": "line", "start": point(start + sweep, inner_radius),
+                     "end": point(start + sweep, outer_radius)},
+                    {"entity_id": beginning, "type": "line", "start": point(start, outer_radius),
+                     "end": point(start, inner_radius)},
+                ])
+                constraints.extend({"constraint_id": f"fixed-{entity['entity_id']}", "kind": "fixed",
+                                    "entity_ids": [entity["entity_id"]]} for entity in entities[-4:])
+            dimension_annotations = []
+        elif profile_kind == "multiwire_segmented_arc":
+            def point(degrees, radius=3):
+                angle = math.radians(degrees)
+                return [radius * math.cos(angle), radius * math.sin(angle)]
+
+            entities = [
+                {"entity_id": "arc-first", "type": "arc", "start": point(30),
+                 "through": point(60), "end": point(90)},
+                {"entity_id": "arc-second", "type": "arc", "start": point(90),
+                 "through": point(120), "end": point(150)},
+                {"entity_id": "chord", "type": "line", "start": point(150), "end": point(30)},
+                {"entity_id": "circle", "type": "circle", "center": [0, -3], "radius": 1},
+            ]
+            constraints = [{"constraint_id": f"fixed-{entity['entity_id']}", "kind": "fixed",
+                            "entity_ids": [entity["entity_id"]]} for entity in entities]
+            dimension_annotations = []
+        elif profile_kind == "shared_arc_connected_wire":
+            def point(degrees, radius):
+                angle = math.radians(degrees)
+                return [radius * math.cos(angle), radius * math.sin(angle)]
+
+            entities = [
+                {"entity_id": "inner-a", "type": "arc", "start": point(30, 3),
+                 "through": point(90, 3), "end": point(150, 3)},
+                {"entity_id": "chord-a", "type": "line", "start": point(150, 3),
+                 "end": point(30, 3)},
+                {"entity_id": "inner-b", "type": "arc", "start": point(150, 3),
+                 "through": point(90, 3), "end": point(30, 3)},
+                {"entity_id": "radial-start", "type": "line", "start": point(30, 3),
+                 "end": point(30, 5)},
+                {"entity_id": "outer-b", "type": "arc", "start": point(30, 5),
+                 "through": point(90, 5), "end": point(150, 5)},
+                {"entity_id": "radial-end", "type": "line", "start": point(150, 5),
+                 "end": point(150, 3)},
+            ]
+            constraints = [{"constraint_id": f"fixed-{entity['entity_id']}", "kind": "fixed",
+                            "entity_ids": [entity["entity_id"]]} for entity in entities]
+            dimension_annotations = []
+        elif profile_kind == "mixed_multiwire":
+            points = [(2, -1), (4, -1), (3, 1)]
+            entities = [{"entity_id": "circle", "type": "circle", "center": [-2, 0], "radius": 1}]
+            entities.extend({"entity_id": f"edge-{index}", "type": "line",
+                             "start": list(points[index]), "end": list(points[(index + 1) % len(points)])}
+                            for index in range(len(points)))
+            constraints = [{"constraint_id": f"fixed-{entity['entity_id']}", "kind": "fixed",
+                            "entity_ids": [entity["entity_id"]]} for entity in entities]
+            constraints.append({"constraint_id": "triangle-edge-length", "kind": "length",
+                                "entity_ids": ["edge-0"], "value": 2})
+            constraints.append({"constraint_id": "triangle-edge-orientation", "kind": "orientation",
+                                "entity_ids": ["edge-0"], "value": 0})
+            dimension_annotations = [{"annotation_id": f"{plane.lower()}-multiwire-line-length",
+                                      "sketch_id": sketch_id, "constraint_id": "triangle-edge-length",
+                                      "kind": "linear", "value": 0.1,
+                                      "source_kind": "user_instruction",
+                                      "source_reference": f"{plane} 多 wire 直边长度"}]
+            dimension_annotations.append({"annotation_id": f"{plane.lower()}-multiwire-line-orientation",
+                                          "sketch_id": sketch_id,
+                                          "constraint_id": "triangle-edge-orientation",
+                                          "kind": "angular", "value": 1,
+                                          "source_kind": "user_instruction",
+                                          "source_reference": f"{plane} 多 wire 直边方向角"})
+        else:
+            points = [(-3, -3), (3, -3), (0, 3)]
+            entities = [{"entity_id": f"edge-{index}", "type": "line",
+                         "start": list(points[index]), "end": list(points[(index + 1) % len(points)])}
+                        for index in range(len(points))]
+            constraints = [{"constraint_id": "non-xy-edge-length", "kind": "length",
+                            "entity_ids": ["edge-0"], "value": 6}]
+            dimension_annotations = [{"annotation_id": f"{plane.lower()}-edge-length",
+                                      "sketch_id": sketch_id, "constraint_id": "non-xy-edge-length",
+                                      "kind": "linear", "value": 0.1,
+                                      "source_kind": "user_instruction",
+                                      "source_reference": f"{plane} 三角形单边长度"}]
+        depth_annotation = {"annotation_id": f"{feature_id}-depth", "feature_id": feature_id,
+                            "parameter": "length", "kind": "linear", "value": 0.1,
+                            "source_kind": "user_instruction", "source_reference": f"{plane} 孔深"}
+        dimension_annotations.insert(0, depth_annotation)
+        created = _tool(client, project["id"], "apply_design_changes", project["current_version"], {
+            "idempotency_key": f"add-{feature_id}",
+            "changes": [
+                {"tool": "create_sketch", "arguments": {"sketch": {
+                    "sketch_id": sketch_id, "name": f"{plane} 草图", "plane": plane,
+                    "origin": origin, "entities": entities, "constraints": constraints,
+                }}},
+                {"tool": "create_feature", "arguments": {"feature": {
+                    "feature_id": feature_id, "name": f"{plane} 草图切削", "type": feature_type,
+                    "parameters": {"sketch_id": sketch_id, "length": cut_length, "reverse": False},
+                    "depends_on": [], "target_definition_id": gear["definition_id"],
+                }}},
+            ],
+        })
+        assert created.status_code == 200, created.text
+        project = created.json()["project"]
+        if profile_kind == "multiwire_near_planar_walls":
+            assert project["geometry"]["exact"]["volume_mm3"] < volume_before_feature
+        if profile_kind == "shared_arc_connected_wire":
+            from app.sketch_solver import solve_sketch
+            sketch = next(item for item in project["sketches"] if item["sketch_id"] == sketch_id)
+            report, wires = solve_sketch(sketch, return_wires=True)
+            assert report["closed_wire_count"] == len(wires) == 1, report
+        for annotation in dimension_annotations:
+            response = client.post(f"/api/v1/projects/{project['id']}/drawing-annotations", json={
+                "expected_version": project["current_version"], "annotation": annotation,
+            })
+            assert response.status_code == 200, response.text
+            project = response.json()
+        if profile_kind in ("circle", "arc_chord", "polygon", "capsule", "multi_circle",
+                            "mixed_multiwire", "multiwire_arc", "multiwire_near_planar_walls",
+                            "multiwire_segmented_arc", "rectangle"):
+            gear_instance = next(item for item in project["instances"]
+                                 if item["definition_id"] == gear["definition_id"])
+            child_angle = math.pi / 6
+            if plane == "YZ" and profile_kind == "arc_chord":
+                parent_instance = next(item for item in project["instances"]
+                                       if item["instance_id"] == gear_instance["parent_instance_id"])
+                parent_rotation = math.sin(math.pi / 24)
+                rotated_parent = _tool(client, project["id"], "update_part_instance_pose",
+                                       project["current_version"], {
+                    "instance_id": parent_instance["instance_id"],
+                    "pose": {"translation_mm": parent_instance["pose"]["translation_mm"],
+                             "rotation_xyzw": [0, 0, parent_rotation, math.cos(math.pi / 24)]},
+                })
+                assert rotated_parent.status_code == 200, rotated_parent.text
+                project = rotated_parent.json()["project"]
+                gear_instance = next(item for item in project["instances"]
+                                     if item["definition_id"] == gear["definition_id"])
+                child_angle = math.pi / 12
+            q = math.sin(child_angle / 2)
+            rotated = _tool(client, project["id"], "update_part_instance_pose", project["current_version"], {
+                "instance_id": gear_instance["instance_id"],
+                "pose": {"translation_mm": gear_instance["pose"]["translation_mm"],
+                         "rotation_xyzw": [0, 0, q, math.cos(child_angle / 2)]},
+            })
+            assert rotated.status_code == 200, rotated.text
+            project = rotated.json()["project"]
+
+        store = client.app.state.service.store
+        step_path = store.artifact_dir(project["id"], project["current_version"]) / "model.step"
+        step_shape = cq.importers.importStep(str(step_path)).val()
+        assert step_shape.isValid() and len(step_shape.Solids()) == 2
+        if profile_kind == "multiwire_near_planar_walls":
+            wall_faces = [face for face in step_shape.Faces()
+                          if face.geomType() == "PLANE"
+                          and math.isclose(face.Area(), cut_length * 2, rel_tol=1e-7, abs_tol=1e-4)
+                          and face.BoundingBox().zmax - face.BoundingBox().zmin < 1e-6]
+            levels = [face.BoundingBox().zmin for face in wall_faces]
+            assert len(levels) >= 3
+            assert max(sum(abs(level - candidate) < 1e-4 for candidate in levels)
+                       for level in levels) >= 2
+            bounds = [(box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
+                      for box in (face.BoundingBox() for face in wall_faces)]
+            normals = [face.normalAt().toTuple() for face in wall_faces]
+            assert any(all(abs(a - b) < 1e-4 for a, b in zip(bounds[first], bounds[second]))
+                       and abs(abs(sum(a * b for a, b in zip(normals[first], normals[second]))) - 1) < 1e-7
+                       for first in range(len(wall_faces)) for second in range(first + 1, len(wall_faces)))
+        if profile_kind == "multiwire_ambiguous_trim":
+            arc_faces = [face for face in step_shape.Faces()
+                         if face.geomType() == "CYLINDER"
+                         and 0.9999 <= face._geomAdaptor().Cylinder().Radius() <= 1.0001]
+            radii = [face._geomAdaptor().Cylinder().Radius() for face in arc_faces]
+            assert len(arc_faces) == 4
+            assert max(radii) - min(radii) < 1e-4
+            assert max(face.Area() for face in arc_faces) - min(face.Area() for face in arc_faces) < 1e-4
+            boxes = [face.BoundingBox() for face in arc_faces]
+            bounds = [(box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax) for box in boxes]
+            assert all(max(values) - min(values) < 1e-4 for values in zip(*bounds))
+            cylinders = [face._geomAdaptor().Cylinder() for face in arc_faces]
+            axis = cylinders[0].Axis().Direction().Coord()
+            assert all(abs(abs(sum(a * b for a, b in zip(axis, cylinder.Axis().Direction().Coord()))) - 1)
+                       < 1e-7 for cylinder in cylinders)
+            locations = [cylinder.Axis().Location().Coord() for cylinder in cylinders]
+            for location in locations[1:]:
+                delta = tuple(value - origin for value, origin in zip(location, locations[0]))
+                axial = sum(a * b for a, b in zip(delta, axis))
+                assert math.sqrt(max(0, sum(value * value for value in delta) - axial * axial)) < 1e-4
+        projections, statuses = _step_dimension_annotations(project, step_shape)
+        annotation_ids = {item["annotation_id"] for item in dimension_annotations}
+        assert set(statuses) == annotation_ids
+        if profile_kind == "circle":
+            assert len(projections) == 2, statuses
+            assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
+            by_annotation = {item["annotation"]["annotation_id"]: item for item in projections}
+            assert by_annotation[depth_annotation["annotation_id"]]["subshape_kind"] == "sketch-hole-wall"
+            assert by_annotation[depth_annotation["annotation_id"]]["model_size"] == pytest.approx(
+                (cut_length, 4))
+            radius_projection = by_annotation[dimension_annotations[1]["annotation_id"]]
+            assert radius_projection["subshape_kind"] == "sketch-hole-radius"
+            assert radius_projection["model_size"] == pytest.approx((4, 4))
+            assert radius_projection["view_name"].startswith("沿切削轴 / ")
+        elif profile_kind == "arc_chord":
+            assert len(projections) == 3, statuses
+            assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
+            by_annotation = {item["annotation"]["annotation_id"]: item for item in projections}
+            depth_projection = by_annotation[depth_annotation["annotation_id"]]
+            assert depth_projection["subshape_kind"] == "sketch-arc-cut"
+            radius_projection = by_annotation[dimension_annotations[1]["annotation_id"]]
+            assert radius_projection["subshape_kind"] == "sketch-arc-radius"
+            arc_geometry = by_annotation[dimension_annotations[2]["annotation_id"]]["arc_geometry"]
+            bounds = _arc_bounds(*arc_geometry)
+            arc_size = (bounds[2] - bounds[0], bounds[3] - bounds[1])
+            assert radius_projection["model_size"] == pytest.approx(arc_size)
+            assert depth_projection["model_size"] == pytest.approx((cut_length, arc_size[1]))
+            assert radius_projection["view_name"] == f"沿切削轴 / {plane} 草图圆弧半径"
+            angle_projection = by_annotation[dimension_annotations[2]["annotation_id"]]
+            assert angle_projection["subshape_kind"] == "sketch-arc-angle"
+            assert angle_projection["view_name"] == f"沿切削轴 / {plane} 草图圆弧角度"
+        elif profile_kind == "polygon":
+            assert len(projections) == 2, statuses
+            assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
+            by_annotation = {item["annotation"]["annotation_id"]: item for item in projections}
+            depth_projection = by_annotation[depth_annotation["annotation_id"]]
+            assert depth_projection["subshape_kind"] == "sketch-polygon-cut"
+            assert depth_projection["model_size"] == pytest.approx((cut_length, 6))
+            assert depth_projection["view_name"] == f"沿切削轴 / {plane} 多边形切削壁"
+            edge_projection = by_annotation[f"{plane.lower()}-edge-length"]
+            assert edge_projection["subshape_kind"] == "sketch-polygon-line-length"
+            assert edge_projection["model_size"] == pytest.approx((cut_length, 6))
+            assert edge_projection["view_name"] == f"沿切削轴 / {plane} 多边形单边长度"
+        elif profile_kind == "multi_circle":
+            assert len(projections) == 1, statuses
+            assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
+            assert projections[0]["subshape_kind"] == "sketch-multiwire-cut"
+            assert projections[0]["model_size"] == pytest.approx((cut_length, 6))
+            assert projections[0]["view_name"] == f"沿切削轴 / {plane} 多轮廓切削壁"
+            assert len(projections[0]["shape"].Faces()) == 2
+            assert all(face.geomType() == "CYLINDER" for face in projections[0]["shape"].Faces())
+        elif profile_kind == "multiwire_arc":
+            assert len(projections) == 3, statuses
+            assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
+            by_annotation = {item["annotation"]["annotation_id"]: item for item in projections}
+            depth_projection = by_annotation[depth_annotation["annotation_id"]]
+            assert depth_projection["subshape_kind"] == "sketch-multiwire-cut"
+            assert depth_projection["model_size"] == pytest.approx((cut_length, 7), abs=1e-3)
+            assert depth_projection["view_name"] == f"沿切削轴 / {plane} 多轮廓切削壁"
+            radius_projection = by_annotation[f"{plane.lower()}-multiwire-arc-radius"]
+            assert radius_projection["subshape_kind"] == "sketch-arc-radius"
+            assert radius_projection["radius_geometry"][2] == pytest.approx(3)
+            assert radius_projection["view_name"] == f"沿切削轴 / {plane} 草图圆弧半径"
+            angle_projection = by_annotation[f"{plane.lower()}-multiwire-arc-angle"]
+            assert angle_projection["subshape_kind"] == "sketch-arc-angle"
+            assert abs(math.degrees(angle_projection["arc_geometry"][4])) == pytest.approx(120)
+            assert angle_projection["view_name"] == f"沿切削轴 / {plane} 草图圆弧角度"
+            faces = depth_projection["shape"].Faces()
+            assert len(faces) == 3
+            assert sum(face.geomType() == "CYLINDER" for face in faces) == 2
+            assert sum(face.geomType() == "PLANE" for face in faces) == 1
+        elif profile_kind == "multiwire_double_arc":
+            assert len(projections) == 1, statuses
+            assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
+            assert projections[0]["subshape_kind"] == "sketch-multiwire-cut"
+            expected_width = 5.1 + 2 * 2.5 * math.cos(math.pi / 6)
+            assert projections[0]["model_size"] == pytest.approx((cut_length, expected_width), abs=0.05)
+            assert projections[0]["view_name"] == f"沿切削轴 / {plane} 多轮廓切削壁"
+            faces = projections[0]["shape"].Faces()
+            assert len(faces) == 4
+            assert sum(face.geomType() == "CYLINDER" for face in faces) == 2
+            assert sum(face.geomType() == "PLANE" for face in faces) == 2
+        elif profile_kind == "multiwire_coaxial_arc":
+            assert len(projections) == 1, statuses
+            assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
+            assert projections[0]["subshape_kind"] == "sketch-multiwire-cut"
+            assert projections[0]["model_size"] == pytest.approx(
+                (cut_length, 3 * (1 + math.cos(math.pi / 6))), abs=0.05)
+            assert projections[0]["view_name"] == f"沿切削轴 / {plane} 多轮廓切削壁"
+            faces = projections[0]["shape"].Faces()
+            cylinders = [face for face in faces if face.geomType() == "CYLINDER"]
+            assert len(faces) == 4 and len(cylinders) == 2
+            assert sum(face.geomType() == "PLANE" for face in faces) == 2
+            cylinder_data = [face._geomAdaptor().Cylinder() for face in cylinders]
+            assert [item.Radius() for item in cylinder_data] == pytest.approx((3, 3), abs=1e-4)
+            first_axis, second_axis = (item.Axis() for item in cylinder_data)
+            direction = first_axis.Direction().Coord()
+            assert abs(sum(a * b for a, b in zip(direction, second_axis.Direction().Coord()))) == pytest.approx(1)
+            offset = tuple(b - a for a, b in zip(first_axis.Location().Coord(), second_axis.Location().Coord()))
+            axial = sum(a * b for a, b in zip(offset, direction))
+            radial = math.sqrt(max(0, sum(value * value for value in offset) - axial * axial))
+            assert radial <= 1e-4
+            assert [face.Area() for face in cylinders] == pytest.approx((math.pi * cut_length,) * 2, abs=1e-3)
+        elif profile_kind == "multiwire_near_coaxial_arc":
+            cylinders = [face for face in step_shape.Faces()
+                         if face.geomType() == "CYLINDER"
+                         and 2.9999 <= face._geomAdaptor().Cylinder().Radius() <= 3.0001]
+            assert len(cylinders) == 2
+            assert abs(cylinders[0]._geomAdaptor().Cylinder().Radius()
+                       - cylinders[1]._geomAdaptor().Cylinder().Radius()) == pytest.approx(1e-6, abs=2e-7)
+            assert abs(cylinders[0].Area() - cylinders[1].Area()) < 1e-4
+            assert len(projections) == 1, statuses
+            assert statuses == {depth_annotation["annotation_id"]: "已唯一映射 1 个同版 STEP 子形状"}
+            assert projections[0]["subshape_kind"] == "sketch-multiwire-cut"
+            assert len(projections[0]["shape"].Faces()) == 4
+            assert sum(face.geomType() == "CYLINDER" for face in projections[0]["shape"].Faces()) == 2
+            assert sum(face.geomType() == "PLANE" for face in projections[0]["shape"].Faces()) == 2
+        elif profile_kind == "multiwire_ambiguous_trim":
+            assert projections == [], statuses
+            assert statuses == {depth_annotation["annotation_id"]:
+                                "仅参数索引：多 wire 轮廓不能逐边唯一映射到 STEP 侧壁"}
+        elif profile_kind == "multiwire_near_planar_walls":
+            assert projections == [], statuses
+            assert statuses == {depth_annotation["annotation_id"]:
+                                "仅参数索引：多 wire 轮廓不能逐边唯一映射到 STEP 侧壁"}
+        elif profile_kind == "multiwire_segmented_arc":
+            assert len(projections) == 1, statuses
+            assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
+            assert projections[0]["subshape_kind"] == "sketch-multiwire-cut"
+            assert projections[0]["model_size"] == pytest.approx((cut_length, 7), abs=1e-3)
+            assert projections[0]["view_name"] == f"沿切削轴 / {plane} 多轮廓切削壁"
+            faces = projections[0]["shape"].Faces()
+            assert len(faces) == 3
+            assert sum(face.geomType() == "CYLINDER" for face in faces) == 2
+            assert sum(face.geomType() == "PLANE" for face in faces) == 1
+        elif profile_kind == "shared_arc_connected_wire":
+            assert projections == [], statuses
+            assert statuses == {depth_annotation["annotation_id"]:
+                                "仅参数索引：圆弧和弦线不能唯一映射到 STEP 切削侧壁"}
+        elif profile_kind == "mixed_multiwire":
+            assert len(projections) == 2, statuses
+            by_annotation = {item["annotation"]["annotation_id"]: item for item in projections}
+            orientation_id = f"{plane.lower()}-multiwire-line-orientation"
+            assert statuses[orientation_id] == "仅参数索引：多边形方向线不能唯一匹配 solver 边和 STEP 侧壁"
+            assert {key: value for key, value in statuses.items() if key != orientation_id} == {
+                annotation_id: "已唯一映射 1 个同版 STEP 子形状"
+                for annotation_id in (depth_annotation["annotation_id"],
+                                      f"{plane.lower()}-multiwire-line-length")}
+            depth_projection = by_annotation[depth_annotation["annotation_id"]]
+            assert depth_projection["subshape_kind"] == "sketch-multiwire-cut"
+            assert depth_projection["model_size"] == pytest.approx((cut_length, 7))
+            assert depth_projection["view_name"] == f"沿切削轴 / {plane} 多轮廓切削壁"
+            line_projection = by_annotation[f"{plane.lower()}-multiwire-line-length"]
+            assert line_projection["subshape_kind"] == "sketch-polygon-line-length"
+            assert line_projection["model_size"] == pytest.approx((cut_length, 2))
+            faces = depth_projection["shape"].Faces()
+            assert len(faces) == 4
+            assert sum(face.geomType() == "CYLINDER" for face in faces) == 1
+            assert sum(face.geomType() == "PLANE" for face in faces) == 3
+        else:
+            assert len(projections) == 1, statuses
+            assert set(statuses.values()) == {"已唯一映射 1 个同版 STEP 子形状"}
+            assert projections[0]["subshape_kind"] == "sketch-capsule-cut"
+            assert projections[0]["model_size"] == pytest.approx((cut_length, 4))
+            assert projections[0]["view_name"] == f"沿切削轴 / {plane} 胶囊槽切削壁"
+        drawing_url = (f"/api/v1/projects/{project['id']}/export/pdf?"
+                       f"version={project['current_version']}&tolerance_mm=0.2")
+        drawing = client.get(drawing_url)
+        assert drawing.status_code == 200, drawing.text
+        pdf_path = tmp_path / f"{plane.lower()}-{profile_kind}-{feature_type}.pdf"
+        pdf_path.write_bytes(drawing.content)
+        import shutil
+        import subprocess
+        pdftotext = shutil.which("pdftotext")
+        if pdftotext:
+            extracted = subprocess.run([pdftotext, "-raw", str(pdf_path), "-"],
+                                       check=True, capture_output=True, text=True).stdout
+            compact = "".join(extracted.split())
+            assert f"{feature_id}.length" in compact
+            assert all(annotation["source_reference"].replace(" ", "") in compact
+                       for annotation in dimension_annotations)
+            if profile_kind == "circle":
+                assert compact.count("已唯一映射1个同版STEP子形状") == 2
+                assert "R2±0.1mm" in compact
+                assert f"{cut_length}±0.1mm" in compact
+            elif profile_kind == "arc_chord":
+                assert compact.count("已唯一映射1个同版STEP子形状") == 3
+                assert "R3±0.1mm" in compact
+                assert "120°±1°" in compact
+                assert f"{cut_length}±0.1mm" in compact
+            elif profile_kind == "polygon":
+                assert compact.count("已唯一映射1个同版STEP子形状") == 2
+                assert f"{cut_length}±0.1mm" in compact
+                assert "6±0.1mm" in compact
+            elif profile_kind == "multi_circle":
+                assert compact.count("已唯一映射1个同版STEP子形状") == 1
+                assert f"{cut_length}±0.1mm" in compact
+            elif profile_kind == "multiwire_arc":
+                assert compact.count("已唯一映射1个同版STEP子形状") == 3
+                assert f"{cut_length}±0.1mm" in compact
+                assert "R3±0.1mm" in compact
+                assert "120°±1°" in compact
+            elif profile_kind == "multiwire_double_arc":
+                assert compact.count("已唯一映射1个同版STEP子形状") == 1
+                assert f"{cut_length}±0.1mm" in compact
+            elif profile_kind == "multiwire_coaxial_arc":
+                assert compact.count("已唯一映射1个同版STEP子形状") == 1
+                assert f"{cut_length}±0.1mm" in compact
+            elif profile_kind == "multiwire_near_coaxial_arc":
+                assert compact.count("已唯一映射1个同版STEP子形状") == 1
+                assert f"{cut_length}±0.1mm" in compact
+            elif profile_kind == "multiwire_ambiguous_trim":
+                assert "已唯一映射" not in compact
+                assert "多wire轮廓不能逐边唯一映射到STEP侧壁" in compact
+            elif profile_kind == "multiwire_near_planar_walls":
+                assert "已唯一映射" not in compact
+                assert "多wire轮廓不能逐边唯一映射到STEP侧壁" in compact
+            elif profile_kind == "multiwire_segmented_arc":
+                assert compact.count("已唯一映射1个同版STEP子形状") == 1
+                assert f"{cut_length}±0.1mm" in compact
+            elif profile_kind == "shared_arc_connected_wire":
+                assert "圆弧和弦线不能唯一映射到STEP切削侧壁" in compact
+            elif profile_kind == "mixed_multiwire":
+                assert compact.count("已唯一映射1个同版STEP子形状") == 2
+                assert f"{cut_length}±0.1mm" in compact
+                assert "2±0.1mm" in compact
+                assert "多边形方向线不能唯一匹配solver边和STEP侧壁" in compact
+            else:
+                assert compact.count("已唯一映射1个同版STEP子形状") == 1
+                assert f"{cut_length}±0.1mm" in compact
+        if plane == "XZ" and profile_kind == "circle" and feature_type == "cut":
+            drawing_sha256 = drawing.headers["x-drawing-content-sha256"]
+            approved = client.post(
+                f"/api/v1/projects/{project['id']}/drawings/{project['current_version']}/approval",
+                json={"drawing_sha256": drawing_sha256, "tolerance_mm": 0.2, "confirmed": True},
+            )
+            assert approved.status_code == 200, approved.text
+            approval = approved.json()
+            assert approval["actor"] == user["username"]
+            assert approval["design_version"] == project["current_version"]
+            assert approval["drawing_sha256"] == drawing_sha256
+            assert approval["step_sha256"] == hashlib.sha256(step_path.read_bytes()).hexdigest()
+            signed = client.get(drawing_url)
+            assert signed.status_code == 200, signed.text
+            assert signed.headers["x-drawing-content-sha256"] == drawing_sha256
+            assert signed.content != drawing.content
+            if pdftotext:
+                signed_path = tmp_path / f"{plane.lower()}-approved-dimensions.pdf"
+                signed_path.write_bytes(signed.content)
+                signed_text = subprocess.run([pdftotext, "-raw", str(signed_path), "-"],
+                                             check=True, capture_output=True, text=True).stdout
+                signed_compact = "".join(signed_text.split())
+                assert "设计评审批准记录" in signed_compact
+                assert user["username"] in signed_compact
+                assert drawing_sha256 in signed_compact
+                assert "xz-circle-cut.length" in signed_compact
+                assert signed_compact.count("已唯一映射1个同版STEP子形状") == 2
+
+            changed = client.delete(
+                f"/api/v1/projects/{project['id']}/drawing-annotations/{feature_id}-depth"
+                f"?expected_version={project['current_version']}"
+            )
+            assert changed.status_code == 200, changed.text
+            changed_project = changed.json()
+            assert changed_project["current_version"] == project["current_version"] + 1
+            changed_drawing = client.get(
+                f"/api/v1/projects/{project['id']}/export/pdf?"
+                f"version={changed_project['current_version']}&tolerance_mm=0.2"
+            )
+            assert changed_drawing.status_code == 200, changed_drawing.text
+            assert changed_drawing.headers["x-drawing-content-sha256"] != drawing_sha256
+            if pdftotext:
+                changed_path = tmp_path / "changed-dimensions.pdf"
+                changed_path.write_bytes(changed_drawing.content)
+                changed_text = subprocess.run([pdftotext, "-raw", str(changed_path), "-"],
+                                              check=True, capture_output=True, text=True).stdout
+                changed_compact = "".join(changed_text.split())
+                assert "设计评审批准记录" not in changed_compact
+                assert drawing_sha256 not in changed_compact
 
 
 @pytest.mark.integration
@@ -660,6 +1550,18 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         assert copied.status_code == 200, copied.text
         project = copied.json()["project"]
         annotations = [
+            {"annotation_id": "four-sheet-cutout-x", "feature_id": "four-sheet-cutout",
+             "parameter": "x", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-sheet-cutout-y", "feature_id": "four-sheet-cutout",
+             "parameter": "y", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归 ±0.1 mm"},
+            {"annotation_id": "four-sheet-cutout-length", "feature_id": "four-sheet-cutout",
+             "parameter": "length", "kind": "linear", "value": 0.1,
+             "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+             "source_reference": "集成回归孔径 ±0.1 mm"},
             {"annotation_id": "four-cnc-pocket-length", "feature_id": "four-cnc-pocket",
              "parameter": "length", "kind": "linear", "value": 0.1,
              "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
@@ -837,17 +1739,22 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                                if not value.startswith("已唯一映射")}
         assert not missing_projections, missing_projections
         assert projection_status["four-cnc-rectangle-width"] == "已唯一映射 2 个同版 STEP 子形状", projection_status["four-cnc-rectangle-width"]
-        assert len(projection_pages) == 64, projection_status
+        assert len(projection_pages) == 67, projection_status
         cnc_instance_ids = {
             item["instance_id"] for item in project["instances"]
             if item["definition_id"] == cnc["definition_id"]
         }
-        assert {item["part"]["part_id"] for item in projection_pages} == cnc_instance_ids
+        assert {item["part"]["part_id"] for item in projection_pages} == (
+            cnc_instance_ids | {sheet_instance["instance_id"]})
         assert {item["feature"]["feature_id"] for item in projection_pages} == {
             "four-cnc-pocket", "four-cnc-counterbore", "four-cnc-sketch-hole",
             "four-cnc-rectangle-cut", "four-cnc-d-profile-cut", "four-cnc-triangle-cut",
             "four-cnc-capsule-cut", "four-cnc-polygon-angle-cut", "four-cnc-multiwire-cut",
+            "four-sheet-cutout",
         }
+        assert projection_status["four-sheet-cutout-x"] == "已唯一映射 1 个同版 STEP 子形状"
+        assert projection_status["four-sheet-cutout-y"] == "已唯一映射 1 个同版 STEP 子形状"
+        assert projection_status["four-sheet-cutout-length"] == "已唯一映射 1 个同版 STEP 子形状"
         assert projection_status["four-cnc-pocket-length"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-pocket-width"] == "已唯一映射 2 个同版 STEP 子形状"
         assert projection_status["four-cnc-pocket-radius"] == "已唯一映射 2 个同版 STEP 子形状"
@@ -1242,9 +2149,9 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         dimension_rows, datum_rows = _drawing_schedules(project)
         material_pages = math.ceil(max(0, len(project["geometry"]["parts"]) - 12) / 32)
         expected_pages = (1 + len(details) + len(projection_pages)
-                          + max(1, (len(dimension_rows) + 35) // 36)
-                          + max(1, (len(datum_rows) + 35) // 36) + material_pages
-                          + math.ceil(len(annotation_rows) / 6))
+                          + len(_drawing_schedule_pages(dimension_rows, [0.14, 0.18, 0.24, 0.23, 0.21]))
+                          + len(_drawing_schedule_pages(datum_rows, [0.14, 0.18, 0.17, 0.15, 0.36])) + material_pages
+                          + len(_drawing_schedule_pages(annotation_rows, [0.28, 0.12, 0.16, 0.27, 0.17])))
         assert len(re.findall(rb"/Type\s*/Page\b", drawing.content)) == expected_pages
 
 
@@ -1293,13 +2200,52 @@ def test_declared_units_override_assumption_and_imported_parts_accept_real_cut_f
         imported_part = next(item for item in updated["geometry"]["parts"] if item["kind"] == "purchased")
         assert "through-cut" in imported_part["feature_ids"]
 
+        store = client.app.state.service.store
+        step_path = store.artifact_dir(project["id"], updated["current_version"]) / "model.step"
+        step_shape = cq.importers.importStep(str(step_path)).val()
+        detail = next(item for item in _feature_detail_pages(updated, step_shape)
+                      if item["feature_id"] == "through-cut")
+        assert detail["location"] == "所属零件的最终 STEP 局部视图与外形尺寸；不是特征中间状态，也不推断曲面尺寸。"
+        original_views = detail["views"]
+        assert [(view["width"], view["height"]) for view in original_views] == pytest.approx(
+            [(25.4, 25.4), (25.4, 25.4)], abs=1e-4)
+
+        instance_id = next(item["instance_id"] for item in updated["instances"]
+                           if item["definition_id"] == part["definition_id"])
+        q = math.sin(math.pi / 12) / math.sqrt(2)
+        tilted = _tool(client, project["id"], "update_part_instance_pose", updated["current_version"], {
+            "instance_id": instance_id,
+            "pose": {"translation_mm": [20, -5, 12], "rotation_xyzw": [q, q, 0, math.cos(math.pi / 12)]},
+        })
+        assert tilted.status_code == 200, tilted.text
+        tilted_project = tilted.json()["project"]
+        tilted_path = store.artifact_dir(project["id"], tilted_project["current_version"]) / "model.step"
+        tilted_shape = cq.importers.importStep(str(tilted_path)).val()
+        assert tilted_shape.isValid() and len(tilted_shape.Solids()) == 1
+        tilted_detail = next(item for item in _feature_detail_pages(tilted_project, tilted_shape)
+                             if item["feature_id"] == "through-cut")
+        assert tilted_detail["location"] == detail["location"]
+        for original_view, tilted_view in zip(original_views, tilted_detail["views"]):
+            assert (tilted_view["width"], tilted_view["height"]) == pytest.approx(
+                (original_view["width"], original_view["height"]), abs=1e-4)
+            for axis in (0, 1):
+                points = [point[axis] for path in tilted_view["data"]["paths"] for point in path]
+                original_points = [point[axis] for path in original_view["data"]["paths"] for point in path]
+                assert (min(points), max(points)) == pytest.approx(
+                    (min(original_points), max(original_points)), abs=1e-4)
+        drawing = client.get(
+            f"/api/v1/projects/{project['id']}/export/pdf?version={tilted_project['current_version']}&tolerance_mm=0.2")
+        assert drawing.status_code == 200, drawing.text
+        assert drawing.content.startswith(b"%PDF-")
+        (tmp_path / "imported-tilted-detail.pdf").write_bytes(drawing.content)
+
         entities = []
         for prefix, left, bottom in (("inside", 4, 4), ("outside", 20, 20)):
             points = [[left, bottom], [left + 4, bottom], [left + 4, bottom + 4], [left, bottom + 4]]
             entities.extend({"entity_id": f"{prefix}-{index}", "type": "line",
                              "start": points[index], "end": points[(index + 1) % len(points)]}
                             for index in range(len(points)))
-        partial_cut = _tool(client, project["id"], "apply_design_changes", 2, {
+        partial_cut = _tool(client, project["id"], "apply_design_changes", tilted_project["current_version"], {
             "idempotency_key": "reject-imported-multiwire-cut",
             "changes": [
                 {"tool": "create_sketch", "arguments": {"sketch": {
@@ -1315,7 +2261,7 @@ def test_declared_units_override_assumption_and_imported_parts_accept_real_cut_f
         })
         assert partial_cut.status_code == 422, partial_cut.text
         assert partial_cut.json()["detail"]["code"] == "geometry_failure"
-        assert client.get(f"/api/v1/projects/{project['id']}").json()["current_version"] == 2
+        assert client.get(f"/api/v1/projects/{project['id']}").json()["current_version"] == tilted_project["current_version"]
 
 
 def test_appending_step_creates_one_revision_and_bad_input_keeps_current_version(tmp_path):

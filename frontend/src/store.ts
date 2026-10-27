@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { z } from "zod";
-import { request, download, loadStaticField as fetchStaticField, importStep as uploadStep, ServiceUnavailableError, AuthenticationError, authStatus, authenticate, currentUser, logout as apiLogout } from "./api";
+import { request, download, loadStaticField as fetchStaticField, importStep as uploadStep, importJson as uploadJson, ServiceUnavailableError, AuthenticationError, authStatus, authenticate, currentUser, logout as apiLogout } from "./api";
 import {
   operationSchema,
   type Operation,
@@ -63,6 +63,7 @@ type Store = {
   init: () => Promise<void>;
   newProject: (name?: string, templateId?: "blank" | "enclosure", requestText?: string) => Promise<void>;
   importStep: (file: Blob, filename: string, unit: string, append: boolean) => Promise<void>;
+  importJson: (file: Blob) => Promise<void>;
   load: (id: string) => Promise<void>;
   select: (id: string | null) => void;
   toggleHidden: (id: string) => void;
@@ -429,6 +430,24 @@ export const useDesign = create<Store>((set, get) => {
         await refresh(project);
         await attachTask(project.id);
         log(`已导入 ${filename} 并保存装配 · v${project.current_version}`);
+      } catch (error) {
+        fail(error);
+      } finally {
+        set({ busy: null });
+      }
+    },
+    importJson: async (file) => {
+      if (get().busy) return;
+      set({ busy: "导入 JSON 并重建模型", error: null });
+      try {
+        const project = parseProject(await uploadJson(file));
+        await refresh(project);
+        accept(project);
+        set({ optimization: null, chat: [], hidden: [], undoStack: [], redoStack: [],
+          analysisRun: null, staticAnalysisRun: null, staticField: null,
+          activeTaskId: null, activeTaskProjectId: null, taskStatus: null, taskStage: null,
+          taskCancelRequested: false, taskPauseRequested: false });
+        log(`已从 JSON 新建 ${project.name} · v${project.current_version}`);
       } catch (error) {
         fail(error);
       } finally {

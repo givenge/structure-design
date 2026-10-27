@@ -34,6 +34,30 @@ describe("session and API errors", () => {
     expect((fetcher.mock.calls[0][1].headers as Headers).get("Content-Type")).toBe("application/step");
     expect((fetcher.mock.calls[0][1].headers as Headers).get("X-Session-Token")).toBe("upload-session");
   });
+  it("uploads the JSON file unchanged through the authenticated import route", async () => {
+    const payload = { id: "imported-project", current_version: 1 };
+    const fetcher = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(payload)));
+    vi.stubGlobal("fetch", fetcher);
+    const file = new Blob(['{"schema_version":"1.0","project":{},"step_files":[]}']);
+    const { importJson, setSessionToken } = await import("./api");
+    setSessionToken("json-upload-session");
+    await expect(importJson(file)).resolves.toEqual(payload);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls[0][0]).toBe("/api/v1/projects/imports/json");
+    expect(fetcher.mock.calls[0][1].method).toBe("POST");
+    expect(fetcher.mock.calls[0][1].body).toBe(file);
+    expect((fetcher.mock.calls[0][1].headers as Headers).get("Content-Type")).toBe("application/json");
+    expect((fetcher.mock.calls[0][1].headers as Headers).get("X-Session-Token")).toBe("json-upload-session");
+  });
+  it.each([[0, "不能为空"], [150 * 1024 * 1024 + 1, "不能超过 150 MiB"]])(
+    "rejects invalid JSON file size %i before uploading", async (size, message) => {
+      const fetcher = vi.fn();
+      vi.stubGlobal("fetch", fetcher);
+      const { importJson } = await import("./api");
+      await expect(importJson({ size } as Blob)).rejects.toThrow(String(message));
+      expect(fetcher).not.toHaveBeenCalled();
+    },
+  );
   it("creates a session through the explicit login endpoint and stores the returned token", async () => {
     const user = { id: "u1", username: "admin", is_admin: true, created_at: "2026-10-19T00:00:00Z" };
     const fetcher = vi.fn()

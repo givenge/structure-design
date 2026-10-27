@@ -1080,6 +1080,16 @@ class Project(StrictModel):
         if any(sketch_id not in sketch_ids for sketch_id in sketch_references):
             raise ValueError("Solid feature references a missing sketch")
         definitions = {part.definition_id: part for part in self.part_definitions}
+        generated_kinds = {
+            feature.feature_id: "reference" if feature.type == "component" else "manufactured"
+            for feature in self.features
+            if feature.type in ("shell", "lid", "component", "stock")
+            or feature.type == "sheet_blank" and feature.target_definition_id is None
+        }
+        if any(part.source_part_id in generated_kinds
+               and part.kind != generated_kinds[part.source_part_id]
+               for part in self.part_definitions):
+            raise ValueError("Generated part kind must match its source feature")
         if len({item.annotation_id for item in self.drawing_annotations}) != len(self.drawing_annotations):
             raise ValueError("Drawing annotation IDs must be unique")
         annotation_targets = [(("feature", item.feature_id, item.parameter)
@@ -1173,11 +1183,15 @@ class Project(StrictModel):
                                     and len(consumers) == 1 and consumers[0].type == "cut"
                                     and constraint.kind == "arc_angle"
                                     and _arc_dimension_profile(sketch, constraint))
+                non_xy_arc_target = (sketch is not None and sketch.plane != "XY"
+                                     and constraint is not None and entity is not None and entity.type == "arc"
+                                     and len(consumers) == 1 and consumers[0].type == "cut"
+                                     and constraint.kind in ("radius", "arc_angle"))
                 if (consumer_definition is None or consumer_definition.manufacturing is None
-                        or consumer_definition.manufacturing.process != "cnc" or sketch.plane != "XY"
+                        or consumer_definition.manufacturing.process != "cnc"
                         or not sketch.constraints or not (line_target or distance_target or angle_target
                                                           or circle_target or multiwire_circle_target
-                                                          or arc_target or arc_angle_target
+                                                          or arc_target or arc_angle_target or non_xy_arc_target
                                                           or orientation_target)):
                     raise ValueError("Sketch annotations require a supported CNC profile dimension or circle/arc target")
                 is_angle = constraint.kind in ("angle", "arc_angle", "orientation")
@@ -1187,6 +1201,10 @@ class Project(StrictModel):
                 raise ValueError("Drawing annotation units must match the referenced target")
             if annotation.kind == "geometric" and annotation.feature_id is not None:
                 definition = definitions.get(feature.target_definition_id)
+                if feature.target_definition_id is None:
+                    owners = [item for item in self.part_definitions
+                              if feature.feature_id in item.source_feature_ids]
+                    definition = owners[0] if len(owners) == 1 else None
                 valid_datums = {datum.datum_id for datum in definition.datums if datum.status == "valid"} if definition else set()
                 if not set(annotation.datum_ids) <= valid_datums:
                     raise ValueError("Geometric annotation must reference valid datums on its target definition")

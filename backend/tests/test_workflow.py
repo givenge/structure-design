@@ -85,7 +85,7 @@ def test_real_edit_check_rollback_export_restore_and_agent(tmp_path):
         assert imported.Volume() == pytest.approx(project["geometry"]["exact"]["volume_mm3"], rel=1e-7)
         assert imported.BoundingBox().xlen == pytest.approx(150, abs=1e-5)
         assert imported.BoundingBox().zlen == pytest.approx(42.2, abs=1e-5)
-        exported = client.get(f"{url}/export/json", params={"version": version}).json()
+        exported = client.get(f"{url}/export/json", params={"version": version}).json()["project"]
         assert exported["current_version"] == version
         exported_feature_ids = {feature["feature_id"] for feature in exported["features"]}
         assert {"connector", "locator-front", "locator-back"} <= exported_feature_ids

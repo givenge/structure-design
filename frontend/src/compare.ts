@@ -1,5 +1,8 @@
 import type { Project } from "./schema";
 export type Difference = { path: string; before: string; after: string };
+const byId = <T, K extends keyof T>(items: T[], key: K): Record<string, T> =>
+  Object.fromEntries(items.map((item) => [String(item[key]), item]));
+
 export function compareProjects(a: Project, b: Project): Difference[] {
   const changes: Difference[] = [];
   function walk(path: string, left: unknown, right: unknown) {
@@ -33,19 +36,21 @@ export function compareProjects(a: Project, b: Project): Difference[] {
               : JSON.stringify(right),
       });
   }
+  walk("项目", { name: a.name, template_id: a.template_id }, { name: b.name, template_id: b.template_id });
+  walk("需求说明", a.design_brief, b.design_brief);
   walk("需求", a.spec, b.spec);
-  const features = (p: Project) =>
-    Object.fromEntries(
-      p.features.map((f) => [
-        f.feature_id,
-        {
-          name: f.name,
-          type: f.type,
-          parameters: f.parameters,
-          depends_on: f.depends_on,
-        },
-      ]),
-    );
+  walk("制造规则", a.rule_set, b.rule_set);
+  const features = (p: Project) => byId(p.features.map(({ feature_id, name, type, parameters, depends_on }) =>
+    ({ feature_id, name, type, parameters, depends_on })), "feature_id");
+  const sketches = (p: Project) => byId(p.sketches.map(({ sketch_id, name, plane, origin, entities, constraints }) =>
+    ({ sketch_id, name, plane, origin, entities, constraints })), "sketch_id");
   walk("特征", features(a), features(b));
+  walk("草图", sketches(a), sketches(b));
+  walk("零件定义", byId(a.part_definitions, "definition_id"), byId(b.part_definitions, "definition_id"));
+  walk("实例", byId(a.instances, "instance_id"), byId(b.instances, "instance_id"));
+  walk("关节", byId(a.joints, "joint_id"), byId(b.joints, "joint_id"));
+  walk("STEP来源", byId(a.step_imports, "import_id"), byId(b.step_imports, "import_id"));
+  walk("图纸标注", byId(a.drawing_annotations, "annotation_id"), byId(b.drawing_annotations, "annotation_id"));
+  walk("参数锁", [...a.locked_parameters].sort(), [...b.locked_parameters].sort());
   return changes;
 }

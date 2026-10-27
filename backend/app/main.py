@@ -23,6 +23,7 @@ from .dynamics import DynamicsRequest
 from .artifact_files import file_record
 from .bom import build_bom
 from .materials import material_catalog, process_catalog
+from .project_document import export_project_document
 from .static_analysis import StaticAnalysisRequest
 from .service import DesignService
 from .store import DesignError, Store
@@ -203,6 +204,10 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
                                unit: Literal["MM", "CM", "M", "KM", "INCH", "FT", "MI", "UM", "NM"] = Query(default="MM"),
                                user: dict = Depends(current_user)):
         return await service.create_from_step(name, filename, request.stream(), unit, owner_id=user["id"])
+
+    @app.post("/api/v1/projects/imports/json")
+    async def create_from_json(request: Request, user: dict = Depends(current_user)):
+        return await service.create_from_json(request.stream(), owner_id=user["id"])
 
     @app.get("/api/v1/projects/{project_id}")
     async def get_project(project_id: str, user: dict = Depends(project_reader)):
@@ -493,7 +498,8 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
                 raise DesignError("export_integrity", "DXF 文件与设计修订记录不一致", 409)
             return FileResponse(path, media_type="application/dxf", filename=f"design-v{version}.dxf")
         if format == "json":
-            return Response(project.model_dump_json(indent=2), media_type="application/json", headers={"Content-Disposition": f'attachment; filename="project-v{version}.json"'})
+            contents = export_project_document(project, store.artifact_dir(project_id, version))
+            return Response(contents, media_type="application/json", headers={"Content-Disposition": f'attachment; filename="project-v{version}.json"'})
         if format == "pdf":
             try:
                 context = drawing_context(project_id, version)

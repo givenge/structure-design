@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import re
 import textwrap
+import unicodedata
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from io import BytesIO
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import cadquery as cq
 import matplotlib
-from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Vec
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
 
 matplotlib.use("Agg")
 
@@ -272,12 +273,24 @@ def _drawing_schedules(project):
         part_name = owners[0] if len(owners) <= 1 else f"{owners[0]} 等{len(owners)}个实例"
         if not owners:
             part_name = "项目特征"
-        for key, value in parameters.items():
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                continue
-            unit = "°" if key in ("draft_angle", "angle_degrees") else "项" if key == "count" else "mm"
+        dimension_rows.append([part_name[:20], feature.get("name", feature["feature_id"]),
+                               feature["feature_id"], "特征类型", feature.get("type", "未记录")])
+        for index, dependency in enumerate(feature.get("depends_on", [])):
             dimension_rows.append([part_name[:20], feature.get("name", feature["feature_id"]),
-                                   feature["feature_id"], PARAMETER_LABELS.get(key, key), f"{value:g} {unit}"])
+                                   feature["feature_id"], f"depends_on[{index + 1}]", dependency])
+        for key, value in parameters.items():
+            values = value if isinstance(value, list) else [value]
+            for index, item in enumerate(values):
+                if isinstance(item, bool):
+                    displayed = "是" if item else "否"
+                elif isinstance(item, (int, float)):
+                    unit = "°" if key in ("draft_angle", "angle_degrees") else "项" if key == "count" else "mm"
+                    displayed = f"{item:g} {unit}"
+                else:
+                    displayed = str(item)
+                label = PARAMETER_LABELS.get(key, key) + (f"[{index + 1}]" if isinstance(value, list) else "")
+                dimension_rows.append([part_name[:20], feature.get("name", feature["feature_id"]),
+                                       feature["feature_id"], label, displayed])
         feature_label = feature.get("name", feature["feature_id"])
         for key in ("sketch_id", "profile_sketch_id", "path_sketch_id"):
             if parameters.get(key):
@@ -288,16 +301,19 @@ def _drawing_schedules(project):
     sketch_names = {sketch["sketch_id"]: sketch["name"] for sketch in project.get("sketches", [])}
     for sketch in project.get("sketches", []):
         owner = referenced_sketches.get(sketch["sketch_id"], ("草图", sketch["name"]))
+        origin = ", ".join(f"{value:g}" for value in sketch.get("origin", [0, 0, 0]))
+        dimension_rows.append([owner[0][:20], owner[1], sketch["sketch_id"], "草图平面 / 局部原点",
+                               f"{sketch.get('plane', '未记录')} / ({origin}) mm"])
         for constraint in sketch.get("constraints", []):
-            kind = constraint.get("kind")
-            value = constraint.get("value")
-            if kind not in ("length", "distance", "radius", "angle", "orientation", "arc_angle") or value is None:
-                continue
-            unit = "°" if kind in ("angle", "orientation", "arc_angle") else "mm"
-            label = f"{sketch_names[sketch['sketch_id']]} · {SKETCH_DIMENSION_LABELS[kind]} · {','.join(constraint['entity_ids'])}"
+            kind, value = constraint.get("kind"), constraint.get("value")
+            unit = ("°" if kind in ("angle", "orientation", "arc_angle")
+                    else "曲线参数" if kind == "fixed_point" else "mm")
+            label = f"{sketch_names[sketch['sketch_id']]} · {SKETCH_DIMENSION_LABELS.get(kind, kind)} · {','.join(constraint['entity_ids'])}"
+            displayed = f"{value:g} {unit}" if value is not None else "关系约束"
+            if constraint.get("positions") is not None:
+                displayed += "；positions=" + ",".join(f"{position:g}" for position in constraint["positions"])
             dimension_rows.append([owner[0][:20], owner[1],
-                                   f"{sketch['sketch_id']}:{constraint['constraint_id']}", label,
-                                   f"{value:g} {unit}"])
+                                   f"{sketch['sketch_id']}:{constraint['constraint_id']}", label, displayed])
 
     definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
     instances = project.get("instances", [])
@@ -310,13 +326,60 @@ def _drawing_schedules(project):
                 pose = datum.get("pose") or {}
                 position = ", ".join(f"{value:g}" for value in pose.get("translation_mm", [0, 0, 0]))
                 rotation = ", ".join(f"{value:g}" for value in pose.get("rotation_xyzw", [0, 0, 0, 1]))
+                local_pose = f"局部位置 {position} mm；局部姿态 xyzw {rotation}"
+                if datum.get("invalid_reason"):
+                    local_pose += f"；失效原因：{datum['invalid_reason']}"
                 datum_rows.append([owner[:20], datum["name"], datum["datum_id"],
-                                   f"{datum['kind']} / {datum.get('status', 'valid')}",
-                                   f"局部位置 {position} mm；局部姿态 xyzw {rotation}"])
+                                   f"{datum['kind']} / {datum.get('status', 'valid')}", local_pose])
     if len(dimension_rows) + len(datum_rows) > 5000:
         # shortcut: cap drawing schedule size at 5000 entries; revisit after production-scale PDF benchmarks.
         raise ValueError("尺寸与基准条目超过 PDF 当前上限5000项，请缩小图纸范围")
     return dimension_rows, datum_rows
+
+
+def _drawing_schedule_pages(rows, widths):
+    column_widths = [max(8, int(width * 0.89 * 16.54 * 72 / 8)) for width in widths]
+
+    def display_width(value):
+        return sum(2 if unicodedata.east_asian_width(char) in ("F", "W", "A") else 1 for char in value)
+
+    def wrap(value, limit):
+        lines, line, used = [], "", 0
+        for word in str(value).split():
+            word_width = display_width(word)
+            if word_width > limit:
+                if line:
+                    lines.append(line)
+                    line, used = "", 0
+                for char in word:
+                    char_width = display_width(char)
+                    if line and used + char_width > limit:
+                        lines.append(line)
+                        line, used = "", 0
+                    line += char
+                    used += char_width
+            elif line and used + word_width + 1 > limit:
+                lines.append(line)
+                line, used = word, word_width
+            else:
+                line = f"{line} {word}" if line else word
+                used += word_width + (1 if used else 0)
+        if line or not lines:
+            lines.append(line)
+        return "\n".join(lines)
+
+    wrapped = [[wrap(value, column_widths[index]) for index, value in enumerate(row)] for row in rows]
+    pages, page_rows, page_lines = [], [], 1
+    for row in wrapped:
+        lines = max(value.count("\n") + 1 for value in row)
+        if page_rows and (len(page_rows) >= 36 or page_lines + lines > 56):
+            pages.append(page_rows)
+            page_rows, page_lines = [], 1
+        page_rows.append(row)
+        page_lines += lines
+    if page_rows or not pages:
+        pages.append(page_rows)
+    return pages
 
 
 def _drawing_annotation_rows(project, projection_status=None):
@@ -362,9 +425,8 @@ def _drawing_annotation_rows(project, projection_status=None):
             value = f"±{item['value']:g} {unit}"
         datums = "、".join(item.get("datum_ids", [])) or "—"
         source = f"{source_labels[item['source_kind']]}：{item['source_reference']}"
-        rows.append([textwrap.fill(f"{owner} · {target}", 40), value,
-                     textwrap.fill(datums, 20), textwrap.fill(source, 30),
-                     textwrap.fill(projection_status.get(item["annotation_id"], "仅参数索引"), 22)])
+        rows.append([f"{owner} · {target}", value, datums, source,
+                     projection_status.get(item["annotation_id"], "仅参数索引")])
     return rows
 
 
@@ -528,10 +590,466 @@ def _counterbore_cylinder_face(solid, local_bbox, parameters, parameter, transfo
     return matches[0] if len(matches) == 1 else None
 
 
-# shortcut: map only exact XY circles/rectangles until the solver exposes resolved entities with stable IDs.
-def _sketch_hole_face(solid, feature, sketch, instance, instances):
-    if sketch.get("plane") != "XY":
+def _sheet_cutout_faces(solid, parameters, thickness):
+    x, y = parameters["x"], parameters["y"]
+    if parameters["shape"] == "hole":
+        radius = parameters["length"] / 2
+        matches = []
+        for face in solid.Faces():
+            if face.geomType() != "CYLINDER":
+                continue
+            try:
+                cylinder = face._geomAdaptor().Cylinder()
+                axis, location = cylinder.Axis(), cylinder.Axis().Location()
+                box = face.BoundingBox()
+                if (not math.isclose(cylinder.Radius(), radius, rel_tol=1e-7, abs_tol=1e-4)
+                        or abs(abs(axis.Direction().Z()) - 1) > 1e-7
+                        or not math.isclose(location.X(), x, rel_tol=0, abs_tol=1e-4)
+                        or not math.isclose(location.Y(), y, rel_tol=0, abs_tol=1e-4)
+                        or not math.isclose(box.zmin, 0, rel_tol=0, abs_tol=1e-4)
+                        or not math.isclose(box.zmax, thickness, rel_tol=1e-7, abs_tol=1e-4)
+                        or not math.isclose(face.Area(), 2 * math.pi * radius * thickness,
+                                            rel_tol=1e-7, abs_tol=1e-4)):
+                    continue
+            except Exception:
+                continue
+            matches.append(face)
+        return (matches[0], None) if len(matches) == 1 else None
+
+    if parameters["shape"] != "slot":
         return None
+    length, width, radius = (parameters["length"], parameters["width"],
+                             parameters["corner_radius"])
+    if radius > 0 and (2 * radius >= length or 2 * radius >= width):
+        # shortcut: only distinct corner arcs and straight walls map; add degenerate-round matching when needed.
+        return None
+    planes = (
+        ((x, y + radius, 0, x, y + width - radius, thickness), 0,
+         (width - 2 * radius) * thickness),
+        ((x + length, y + radius, 0, x + length, y + width - radius, thickness), 0,
+         (width - 2 * radius) * thickness),
+        ((x + radius, y, 0, x + length - radius, y, thickness), 1,
+         (length - 2 * radius) * thickness),
+        ((x + radius, y + width, 0, x + length - radius, y + width, thickness), 1,
+         (length - 2 * radius) * thickness),
+    )
+    faces = []
+    for expected, normal_axis, area in planes:
+        matches = []
+        for face in solid.Faces():
+            if face.geomType() != "PLANE":
+                continue
+            try:
+                normal = face.normalAt().toTuple()
+                box = face.BoundingBox()
+                actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
+                if (abs(abs(normal[normal_axis]) - 1) > 1e-7
+                        or not math.isclose(face.Area(), area, rel_tol=1e-7, abs_tol=1e-4)
+                        or not all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+                                   for a, b in zip(actual, expected))):
+                    continue
+            except Exception:
+                continue
+            matches.append(face)
+        if len(matches) != 1:
+            return None
+        faces.append(matches[0])
+
+    radius_geometry = None
+    if radius:
+        corners = ((x + radius, y + radius, (x, y, x + radius, y + radius)),
+                   (x + length - radius, y + radius,
+                    (x + length - radius, y, x + length, y + radius)),
+                   (x + length - radius, y + width - radius,
+                    (x + length - radius, y + width - radius, x + length, y + width)),
+                   (x + radius, y + width - radius,
+                    (x, y + width - radius, x + radius, y + width)))
+        for center_x, center_y, bounds in corners:
+            matches = []
+            for face in solid.Faces():
+                if face.geomType() != "CYLINDER":
+                    continue
+                try:
+                    cylinder = face._geomAdaptor().Cylinder()
+                    axis, location = cylinder.Axis(), cylinder.Axis().Location()
+                    box = face.BoundingBox()
+                    actual = (box.xmin, box.ymin, box.xmax, box.ymax)
+                    if (not math.isclose(cylinder.Radius(), radius, rel_tol=1e-7, abs_tol=1e-4)
+                            or abs(abs(axis.Direction().Z()) - 1) > 1e-7
+                            or not math.isclose(location.X(), center_x, rel_tol=0, abs_tol=1e-4)
+                            or not math.isclose(location.Y(), center_y, rel_tol=0, abs_tol=1e-4)
+                            or not math.isclose(box.zmin, 0, rel_tol=0, abs_tol=1e-4)
+                            or not math.isclose(box.zmax, thickness, rel_tol=1e-7, abs_tol=1e-4)
+                            or not math.isclose(face.Area(), math.pi * radius * thickness / 2,
+                                                rel_tol=1e-7, abs_tol=1e-4)
+                            or not all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+                                       for a, b in zip(actual, bounds))):
+                        continue
+                except Exception:
+                    continue
+                matches.append(face)
+            if len(matches) != 1:
+                return None
+            face = matches[0]
+            faces.append(face)
+            if radius_geometry is None:
+                arc = next((edge for edge in face.Edges() if edge.geomType() == "CIRCLE"), None)
+                if arc is None:
+                    return None
+                center = arc._geomAdaptor().Circle().Location()
+                middle = arc.positionAt(0.5)
+                radius_geometry = (center.X(), center.Y(), radius,
+                                   math.atan2(middle.y - center.Y(), middle.x - center.X()))
+    return cq.Compound.makeCompound(faces), radius_geometry
+
+
+def _boss_diameter_cylinder_face(solid, parameters, shell, parameter):
+    radius = parameters[parameter] / 2
+    zmin = shell["floor_thickness"]
+    zmax = zmin + parameters["height"]
+    expected = (parameters["x"] - radius, parameters["y"] - radius, zmin,
+                parameters["x"] + radius, parameters["y"] + radius, zmax)
+    matches = []
+    for face in solid.Faces():
+        if face.geomType() != "CYLINDER":
+            continue
+        try:
+            cylinder = face._geomAdaptor().Cylinder()
+            axis = cylinder.Axis()
+            location = axis.Location()
+            if (not math.isclose(cylinder.Radius(), radius, rel_tol=1e-7, abs_tol=1e-4)
+                    or abs(abs(axis.Direction().Z()) - 1) > 1e-7
+                    or not math.isclose(location.X(), parameters["x"], rel_tol=0, abs_tol=1e-4)
+                    or not math.isclose(location.Y(), parameters["y"], rel_tol=0, abs_tol=1e-4)
+                    or not math.isclose(face.Area(), 2 * math.pi * radius * parameters["height"],
+                                        rel_tol=1e-7, abs_tol=1e-4)):
+                continue
+        except Exception:
+            continue
+        box = face.BoundingBox()
+        actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
+        if all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+               for a, b in zip(actual, expected)):
+            matches.append(face)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _rib_dimension_side_faces(solid, parameters, shell, parameter):
+    x, y = parameters["x"], parameters["y"]
+    length, thickness, height = (parameters["length"], parameters["thickness"],
+                                 parameters["height"])
+    zmin, zmax = shell["floor_thickness"], shell["floor_thickness"] + height
+    if parameter == "thickness":
+        dx, dy = (length, thickness) if parameters["axis"] == "x" else (thickness, length)
+        expected = (x, y, zmax, x + dx, y + dy, zmax)
+        matches = []
+        for face in solid.Faces():
+            if face.geomType() != "PLANE":
+                continue
+            try:
+                normal = face.normalAt().toTuple()
+                if abs(abs(normal[2]) - 1) > 1e-7 or not math.isclose(
+                        face.Area(), length * thickness, rel_tol=1e-7, abs_tol=1e-4):
+                    continue
+            except Exception:
+                continue
+            box = face.BoundingBox()
+            actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
+            if all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+                   for a, b in zip(actual, expected)):
+                matches.append(face)
+        return matches[0] if len(matches) == 1 else None
+    if parameters["axis"] == "x":
+        expected = ((x, y, zmin, x + length, y, zmax),
+                    (x, y + thickness, zmin, x + length, y + thickness, zmax))
+        normal_axis = 1
+    else:
+        expected = ((x, y, zmin, x, y + length, zmax),
+                    (x + thickness, y, zmin, x + thickness, y + length, zmax))
+        normal_axis = 0
+    faces = []
+    for bounds in expected:
+        matches = []
+        for face in solid.Faces():
+            if face.geomType() != "PLANE":
+                continue
+            try:
+                normal = face.normalAt().toTuple()
+                if abs(abs(normal[normal_axis]) - 1) > 1e-7 or not math.isclose(
+                        face.Area(), length * height, rel_tol=1e-7, abs_tol=1e-4):
+                    continue
+            except Exception:
+                continue
+            box = face.BoundingBox()
+            actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
+            if all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+                   for a, b in zip(actual, bounds)):
+                matches.append(face)
+        if len(matches) != 1:
+            return None
+        faces.append(matches[0])
+    return cq.Compound.makeCompound(faces)
+
+
+def _opening_dimension_side_faces(solid, parameters, shell):
+    x, z = parameters["x"], parameters["z"]
+    width, height, wall = parameters["width"], parameters["height"], shell["wall_thickness"]
+    draft = math.tan(math.radians(shell.get("draft_angle", 0)))
+
+    def wall_depth_bounds(at_z):
+        return ((at_z * draft, wall + at_z * draft) if parameters["side"] == "front"
+                else (shell["width"] - wall - at_z * draft, shell["width"] - at_z * draft))
+
+    lower_y0, lower_y1 = wall_depth_bounds(z)
+    upper_y0, upper_y1 = wall_depth_bounds(z + height)
+    side_area = wall * height
+    expected = (
+        ((x, min(lower_y0, upper_y0), z, x, max(lower_y1, upper_y1), z + height), 0, side_area),
+        ((x + width, min(lower_y0, upper_y0), z,
+          x + width, max(lower_y1, upper_y1), z + height), 0, side_area),
+        ((x, lower_y0, z, x + width, lower_y1, z), 2, wall * width),
+        ((x, upper_y0, z + height, x + width, upper_y1, z + height),
+         2, wall * width),
+    )
+    faces = []
+    for bounds, normal_axis, area in expected:
+        matches = []
+        for face in solid.Faces():
+            if face.geomType() != "PLANE":
+                continue
+            try:
+                normal = face.normalAt().toTuple()
+                if abs(abs(normal[normal_axis]) - 1) > 1e-7 or not math.isclose(
+                        face.Area(), area, rel_tol=1e-7, abs_tol=1e-4):
+                    continue
+            except Exception:
+                continue
+            box = face.BoundingBox()
+            actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
+            if all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+                   for a, b in zip(actual, bounds)):
+                matches.append(face)
+        if len(matches) != 1:
+            return None
+        faces.append(matches[0])
+    return cq.Compound.makeCompound(faces)
+
+
+def _shell_section_dimension(solid, parameters, parameter):
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Section
+
+    length, width, height = parameters["length"], parameters["width"], parameters["height"]
+    wall, floor = parameters["wall_thickness"], parameters["floor_thickness"]
+    draft = math.tan(math.radians(parameters["draft_angle"]))
+    sample_z = floor + min(1, (height - floor) / 2)
+    margin = parameters["corner_radius"] + 0.01
+
+    def section_positions(span):
+        start, end = margin, span - margin
+        if end <= start:
+            return [span / 2]
+        return [start + (end - start) * ratio for ratio in (0.5, 0.35, 0.65, 0.2, 0.8)]
+
+    def section_at(axis, position):
+        origin, direction = [0, 0, 0], [0, 0, 0]
+        origin[axis], direction[axis] = position, 1
+        operation = BRepAlgoAPI_Section(
+            solid.wrapped, gp_Pln(gp_Pnt(*origin), gp_Dir(*direction)), False)
+        operation.Build()
+        if not operation.IsDone():
+            return None
+        section = cq.Shape.cast(operation.Shape())
+        return section if section.Edges() else None
+
+    def unique_edge_at_z(section, section_axis, section_position, coordinate_axis, coordinate):
+        matches = []
+        for edge in section.Edges():
+            if edge.geomType() != "LINE":
+                continue
+            vertices = edge.Vertices()
+            if len(vertices) != 2:
+                continue
+            first, second = (vertex.toTuple() for vertex in vertices)
+            if (not all(math.isclose(point[section_axis], section_position, rel_tol=0, abs_tol=1e-4)
+                        for point in (first, second))
+                    or math.isclose(first[2], second[2], rel_tol=0, abs_tol=1e-7)
+                    or sample_z < min(first[2], second[2]) - 1e-4
+                    or sample_z > max(first[2], second[2]) + 1e-4):
+                continue
+            ratio = (sample_z - first[2]) / (second[2] - first[2])
+            value = first[coordinate_axis] + ratio * (second[coordinate_axis] - first[coordinate_axis])
+            if math.isclose(value, coordinate, rel_tol=0, abs_tol=1e-4):
+                matches.append(edge)
+        return len(matches) == 1
+
+    def unique_edge_at_level(section, section_axis, section_position, coordinate_axis, coordinate, z):
+        matches = []
+        for edge in section.Edges():
+            if edge.geomType() != "LINE":
+                continue
+            vertices = edge.Vertices()
+            if len(vertices) != 2:
+                continue
+            first, second = (vertex.toTuple() for vertex in vertices)
+            if (all(math.isclose(point[section_axis], section_position, rel_tol=0, abs_tol=1e-4)
+                    and math.isclose(point[2], z, rel_tol=0, abs_tol=1e-4)
+                    for point in (first, second))
+                    and min(first[coordinate_axis], second[coordinate_axis]) + 1e-4 < coordinate
+                    < max(first[coordinate_axis], second[coordinate_axis]) - 1e-4):
+                matches.append(edge)
+        return len(matches) == 1
+
+    x_sections = []
+    for x in section_positions(length):
+        section = section_at(0, x)
+        if section is None:
+            continue
+        expected = (sample_z * draft, wall + sample_z * draft,
+                    width - wall - sample_z * draft, width - sample_z * draft)
+        wall_edges = expected if all(unique_edge_at_z(section, 0, x, 1, value) for value in expected) else None
+        x_sections.append((x, section, wall_edges))
+    y_sections = []
+    for y in section_positions(width):
+        section = section_at(1, y)
+        if section is None:
+            continue
+        expected = (sample_z * draft, wall + sample_z * draft,
+                    length - wall - sample_z * draft, length - sample_z * draft)
+        wall_edges = expected if all(unique_edge_at_z(section, 1, y, 0, value) for value in expected) else None
+        y_sections.append((y, section, wall_edges))
+
+    if parameter == "draft_angle":
+        if parameters["draft_angle"] <= 0:
+            return None
+        valid_sections = []
+        for x, section, _ in x_sections:
+            wall_edges = []
+            for side in ("front", "back"):
+                matches = []
+                for edge in section.Edges():
+                    if edge.geomType() != "LINE":
+                        continue
+                    vertices = edge.Vertices()
+                    if len(vertices) != 2:
+                        continue
+                    first, second = (vertex.toTuple() for vertex in vertices)
+                    if (not all(math.isclose(point[0], x, rel_tol=0, abs_tol=1e-4)
+                                for point in (first, second))
+                            or not math.isclose(min(first[2], second[2]), 0, rel_tol=0, abs_tol=1e-4)
+                            or not math.isclose(max(first[2], second[2]), height, rel_tol=0, abs_tol=1e-4)):
+                        continue
+                    boundary = (min(point[1] for point in (first, second)) if side == "front"
+                                else max(point[1] for point in (first, second)))
+                    expected_boundary = 0 if side == "front" else width
+                    if not math.isclose(boundary, expected_boundary, rel_tol=0, abs_tol=1e-4):
+                        continue
+                    lower = first if first[2] < second[2] else second
+                    upper = second if lower is first else first
+                    angle = math.degrees(math.atan2(abs(upper[1] - lower[1]), upper[2] - lower[2]))
+                    if math.isclose(angle, parameters["draft_angle"], rel_tol=1e-7, abs_tol=1e-4):
+                        matches.append((edge, lower, upper))
+                if len(matches) != 1:
+                    wall_edges = []
+                    break
+                wall_edges.append(matches[0])
+            if len(wall_edges) == 2:
+                valid_sections.append((x, section, wall_edges[0]))
+        if len(valid_sections) < 3:
+            return None
+        _, section, (_, lower, upper) = min(valid_sections,
+                                             key=lambda item: abs(item[0] - length / 2))
+        raw_paths = _projected_paths(section, (1, 0, 0))
+        paths = [[(-y_value, x_value) for x_value, y_value in path] for path in raw_paths]
+        geometry = ((-lower[1], lower[2]), (-upper[1], upper[2]),
+                    (-lower[1], upper[2]), parameters["draft_angle"])
+        return section, geometry, paths, (width, height)
+
+    for x, x_section, x_wall_edges in x_sections:
+        for y, y_section, y_wall_edges in y_sections:
+            if parameter == "wall_thickness":
+                if x_wall_edges is None or y_wall_edges is None:
+                    continue
+                points = ((x_wall_edges[0], sample_z), (x_wall_edges[1], sample_z))
+            elif parameter == "floor_thickness":
+                if not all((
+                        unique_edge_at_level(x_section, 0, x, 1, y, 0),
+                        unique_edge_at_level(x_section, 0, x, 1, y, floor),
+                        unique_edge_at_level(y_section, 1, y, 0, x, 0),
+                        unique_edge_at_level(y_section, 1, y, 0, x, floor))):
+                    continue
+                points = ((y, 0), (y, floor))
+            else:
+                return None
+            if not math.isclose(math.dist(*points), parameters[parameter], rel_tol=1e-7, abs_tol=1e-4):
+                continue
+            raw_paths = _projected_paths(x_section, (1, 0, 0))
+            paths = [[(-y_value, x_value) for x_value, y_value in path] for path in raw_paths]
+            xs = [point[0] for path in paths for point in path]
+            ys = [point[1] for path in paths for point in path]
+            if (not xs or not ys
+                    or not math.isclose(max(xs) - min(xs), width, rel_tol=1e-7, abs_tol=1e-4)
+                    or not math.isclose(max(ys) - min(ys), height, rel_tol=1e-7, abs_tol=1e-4)):
+                continue
+            return x_section, points, paths, (width, height)
+    return None
+
+
+def _shell_corner_radius_faces(solid, parameters):
+    radius, length, width, height = (parameters["corner_radius"], parameters["length"],
+                                    parameters["width"], parameters["height"])
+    if radius <= 0:
+        return None
+    expected = (
+        ((radius, radius), (0, 0, 0, radius, radius, height)),
+        ((length - radius, radius), (length - radius, 0, 0, length, radius, height)),
+        ((length - radius, width - radius),
+         (length - radius, width - radius, 0, length, width, height)),
+        ((radius, width - radius), (0, width - radius, 0, radius, width, height)),
+    )
+    faces = []
+    for (center_x, center_y), bounds in expected:
+        matches = []
+        for face in solid.Faces():
+            if face.geomType() != "CYLINDER":
+                continue
+            try:
+                cylinder = face._geomAdaptor().Cylinder()
+                axis = cylinder.Axis()
+                location = axis.Location()
+                if (not math.isclose(cylinder.Radius(), radius, rel_tol=1e-7, abs_tol=1e-4)
+                        or abs(abs(axis.Direction().Z()) - 1) > 1e-7
+                        or not math.isclose(location.X(), center_x, rel_tol=0, abs_tol=1e-4)
+                        or not math.isclose(location.Y(), center_y, rel_tol=0, abs_tol=1e-4)
+                        or not math.isclose(face.Area(), math.pi * radius * height / 2,
+                                            rel_tol=1e-7, abs_tol=1e-4)):
+                    continue
+            except Exception:
+                continue
+            box = face.BoundingBox()
+            actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
+            if all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+                   for a, b in zip(actual, bounds)):
+                matches.append(face)
+        if len(matches) != 1:
+            return None
+        faces.append(matches[0])
+    return cq.Compound.makeCompound(faces), (radius, width - radius, radius, math.radians(135))
+
+
+def _sketch_plane_axes(plane, angle=0):
+    local_axes = {
+        "XY": ((1, 0, 0), (0, 1, 0), (0, 0, 1)),
+        "XZ": ((1, 0, 0), (0, 0, 1), (0, -1, 0)),
+        "YZ": ((0, 1, 0), (0, 0, 1), (1, 0, 0)),
+    }.get(plane)
+    if local_axes is None:
+        return None
+    cosine, sine = math.cos(angle), math.sin(angle)
+    return tuple((cosine * x - sine * y, sine * x + cosine * y, z)
+                 for x, y, z in local_axes)
+
+
+def _sketch_hole_face(solid, feature, sketch, instance, instances):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     if len(profile) != 1 or profile[0].get("type") != "circle":
         return None
@@ -549,22 +1067,43 @@ def _sketch_hole_face(solid, feature, sketch, instance, instances):
     if transform is None:
         return None
     origin = sketch.get("origin", [0, 0, 0])
-    x, y, start = _instance_point((origin[0] + entity["center"][0],
-                                   origin[1] + entity["center"][1], origin[2]), transform)
-    end = start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
-    zmin, zmax = min(start, end), max(start, end)
-    expected = (x - radius, y - radius, zmin, x + radius, y + radius, zmax)
+    local_axes = _sketch_plane_axes(sketch.get("plane"))
+    world_axes = _sketch_plane_axes(sketch.get("plane"), transform[0])
+    if local_axes is None or world_axes is None:
+        return None
+    local_center = tuple(origin[index]
+                         + entity["center"][0] * local_axes[0][index]
+                         + entity["center"][1] * local_axes[1][index]
+                         for index in range(3))
+    center = _instance_point(local_center, transform)
+    axis = world_axes[2]
+    signed_length = (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
+    end = tuple(center[index] + signed_length * axis[index] for index in range(3))
+    middle = tuple((center[index] + end[index]) / 2 for index in range(3))
+    half_length = feature["parameters"]["length"] / 2
+    extents = tuple(half_length * abs(axis[index])
+                    + radius * math.sqrt(max(0, 1 - axis[index] ** 2))
+                    for index in range(3))
+    expected = tuple(value for index in range(3)
+                     for value in (middle[index] - extents[index], middle[index] + extents[index]))
+    expected = (expected[0], expected[2], expected[4], expected[1], expected[3], expected[5])
     matches = []
     for face in solid.Faces():
         if face.geomType() != "CYLINDER":
             continue
         try:
             cylinder = face._geomAdaptor().Cylinder()
-            axis = cylinder.Axis().Direction()
+            cylinder_axis = cylinder.Axis()
+            axis_direction = cylinder_axis.Direction().Coord()
             if (not math.isclose(cylinder.Radius(), radius, rel_tol=1e-7, abs_tol=1e-4)
-                    or abs(abs(axis.Z()) - 1) > 1e-7
+                    or abs(abs(sum(a * b for a, b in zip(axis, axis_direction))) - 1) > 1e-7
                     or not math.isclose(face.Area(), 2 * math.pi * radius * feature["parameters"]["length"],
                                         rel_tol=1e-7, abs_tol=1e-4)):
+                continue
+            offset = tuple(cylinder_axis.Location().Coord()[index] - center[index] for index in range(3))
+            axial_offset = sum(a * b for a, b in zip(offset, axis))
+            radial_offset = math.sqrt(max(0, sum(value * value for value in offset) - axial_offset ** 2))
+            if radial_offset > 1e-4:
                 continue
         except Exception:
             continue
@@ -573,7 +1112,20 @@ def _sketch_hole_face(solid, feature, sketch, instance, instances):
         if all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
                for a, b in zip(actual, expected)):
             matches.append(face)
-    return matches[0] if len(matches) == 1 else None
+    return (matches[0], world_axes[2], world_axes[0]) if len(matches) == 1 else None
+
+
+def _sketch_plane_view_shape(shape, plane, transform):
+    if plane == "XY" or transform is None:
+        return shape
+    angle, tx, ty, tz = transform
+    shape = shape.translate((-tx, -ty, -tz)).rotate(
+        (0, 0, 0), (0, 0, 1), -math.degrees(angle))
+    if plane == "XZ":
+        return shape.rotate((0, 0, 0), (1, 0, 0), -90)
+    if plane == "YZ":
+        return shape.rotate((0, 0, 0), (1, 1, 1), -120)
+    return shape
 
 
 def _sketch_arc_edge_geometry(edge):
@@ -593,7 +1145,7 @@ def _sketch_arc_edge_geometry(edge):
 
 
 def _sketch_arc_constraint_geometry(sketch, constraint):
-    if sketch.get("plane") != "XY" or constraint.get("kind") not in ("radius", "arc_angle"):
+    if constraint.get("kind") not in ("radius", "arc_angle"):
         return None
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     entity_id = constraint.get("entity_ids", [None])[0]
@@ -601,23 +1153,22 @@ def _sketch_arc_constraint_geometry(sketch, constraint):
                 if item.get("entity_id") == entity_id and item.get("type") == "arc"), None)
     if arc is None:
         return None
-    chords = [item for item in profile if item.get("type") == "line" and (
-        math.dist(arc["start"], item["start"]) <= 1e-7
-        and math.dist(arc["end"], item["end"]) <= 1e-7
-        or math.dist(arc["start"], item["end"]) <= 1e-7
-        and math.dist(arc["end"], item["start"]) <= 1e-7)]
+    chords = [item for item in profile if item.get("type") == "line"
+              and any({arc["entity_id"], item["entity_id"]} == set(constraint.get("entity_ids", []))
+                      for constraint in sketch.get("constraints", [])
+                      if constraint.get("kind") == "coincident")]
     if len(chords) != 1:
         return None
     chord = chords[0]
     constraints = sketch.get("constraints", [])
-    related = [item for item in constraints
-               if arc["entity_id"] in item.get("entity_ids", [])
-               or chord["entity_id"] in item.get("entity_ids", [])]
-    dimensions = [item for item in related if item.get("kind") in ("radius", "arc_angle")]
-    joins = [item for item in related if item.get("kind") == "coincident"]
+    related = [item for item in constraints if item.get("kind") in ("radius", "arc_angle")
+               and arc["entity_id"] in item.get("entity_ids", [])]
+    dimensions = related
+    joins = [item for item in constraints if item.get("kind") == "coincident"
+             and set(item.get("entity_ids", [])) == {arc["entity_id"], chord["entity_id"]}]
     if (constraint not in dimensions or not 1 <= len(dimensions) <= 2
             or len({item["kind"] for item in dimensions}) != len(dimensions)
-            or len(joins) != 2 or len(related) != 2 + len(dimensions)
+            or len(joins) != 2
             or constraint.get("entity_ids") != [arc["entity_id"]]
             or any(item.get("entity_ids") != [arc["entity_id"]] or item.get("value") is None
                    for item in dimensions)
@@ -667,12 +1218,33 @@ def _arc_bounds(cx, cy, radius, start, sweep):
 def _sketch_arc_step_face(solid, feature, sketch, transform, geometry):
     cx, cy, radius, start, sweep = geometry
     origin = sketch.get("origin", [0, 0, 0])
-    cx, cy, z_start = _instance_point((origin[0] + cx, origin[1] + cy, origin[2]), transform)
-    start += transform[0]
-    z_end = z_start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
-    zmin, zmax = min(z_start, z_end), max(z_start, z_end)
-    xmin, ymin, xmax, ymax = _arc_bounds(cx, cy, radius, start, sweep)
-    expected = (xmin, ymin, zmin, xmax, ymax, zmax)
+    plane = sketch.get("plane")
+    local_axes = _sketch_plane_axes(plane)
+    world_axes = _sketch_plane_axes(plane, transform[0]) if transform is not None else None
+    if local_axes is None or world_axes is None:
+        return None
+    local_center = tuple(origin[index] + cx * local_axes[0][index] + cy * local_axes[1][index]
+                         for index in range(3))
+    center = _instance_point(local_center, transform)
+    signed_length = (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
+    end = tuple(center[index] + signed_length * world_axes[2][index] for index in range(3))
+    bounds = []
+    for axis in range(3):
+        angles = [start, start + sweep]
+        if abs(world_axes[0][axis]) + abs(world_axes[1][axis]) > 1e-12:
+            extremum = math.atan2(world_axes[1][axis], world_axes[0][axis])
+            for angle in (extremum, extremum + math.pi):
+                distance = ((angle - start) % (2 * math.pi) if sweep > 0
+                            else (start - angle) % (2 * math.pi))
+                if distance <= abs(sweep) + 1e-9:
+                    angles.append(angle)
+        radial = [radius * (world_axes[0][axis] * math.cos(angle)
+                            + world_axes[1][axis] * math.sin(angle)) for angle in angles]
+        axial = signed_length * world_axes[2][axis]
+        bounds.append((center[axis] + min(radial) + min(0, axial),
+                       center[axis] + max(radial) + max(0, axial)))
+    expected = (bounds[0][0], bounds[1][0], bounds[2][0],
+                bounds[0][1], bounds[1][1], bounds[2][1])
     matches = []
     for face in solid.Faces():
         if face.geomType() != "CYLINDER":
@@ -680,13 +1252,17 @@ def _sketch_arc_step_face(solid, feature, sketch, transform, geometry):
         try:
             cylinder = face._geomAdaptor().Cylinder()
             axis = cylinder.Axis()
-            location = axis.Location()
+            direction = axis.Direction().Coord()
+            location = axis.Location().Coord()
             if (not math.isclose(cylinder.Radius(), radius, rel_tol=1e-7, abs_tol=1e-4)
-                    or abs(abs(axis.Direction().Z()) - 1) > 1e-7
-                    or not math.isclose(location.X(), cx, rel_tol=0, abs_tol=1e-4)
-                    or not math.isclose(location.Y(), cy, rel_tol=0, abs_tol=1e-4)
+                    or abs(abs(sum(a * b for a, b in zip(world_axes[2], direction))) - 1) > 1e-7
                     or not math.isclose(face.Area(), radius * abs(sweep) * feature["parameters"]["length"],
                                         rel_tol=1e-7, abs_tol=1e-4)):
+                continue
+            offset = tuple(location[index] - center[index] for index in range(3))
+            axial_offset = sum(a * b for a, b in zip(offset, world_axes[2]))
+            radial_offset = math.sqrt(max(0, sum(value * value for value in offset) - axial_offset ** 2))
+            if radial_offset > 1e-4:
                 continue
         except Exception:
             continue
@@ -696,7 +1272,16 @@ def _sketch_arc_step_face(solid, feature, sketch, transform, geometry):
             matches.append(face)
     if len(matches) != 1:
         return None
-    return matches[0], (cx, cy, radius, start, sweep), (xmax - xmin, ymax - ymin)
+    if plane == "XY":
+        view_geometry = (center[0], center[1], radius, start + transform[0], sweep)
+        xmin, ymin, xmax, ymax = _arc_bounds(*view_geometry)
+    else:
+        view_axes = local_axes[:2]
+        view_geometry = (sum(local_center[i] * view_axes[0][i] for i in range(3)),
+                         sum(local_center[i] * view_axes[1][i] for i in range(3)),
+                         radius, start, sweep)
+        xmin, ymin, xmax, ymax = _arc_bounds(*view_geometry)
+    return matches[0], view_geometry, (xmax - xmin, ymax - ymin)
 
 
 def _sketch_arc_cylinder_face(solid, feature, sketch, instance, instances, constraint):
@@ -805,16 +1390,28 @@ def _sketch_arc_chord_side_faces(solid, feature, sketch, instance, instances):
     local_ends = ((cx + radius * math.cos(start), cy + radius * math.sin(start)),
                   (cx + radius * math.cos(start + sweep), cy + radius * math.sin(start + sweep)))
     origin = sketch.get("origin", [0, 0, 0])
-    chord = [_instance_point((origin[0] + x, origin[1] + y, origin[2]), transform)
+    local_axes = _sketch_plane_axes(sketch.get("plane"))
+    world_axes = _sketch_plane_axes(sketch.get("plane"), transform[0])
+    chord = [_instance_point(tuple(origin[index] + x * local_axes[0][index]
+                                   + y * local_axes[1][index] for index in range(3)), transform)
              for x, y in local_ends]
-    z_start = origin[2] + transform[3]
-    z_end = z_start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
-    zmin, zmax = min(z_start, z_end), max(z_start, z_end)
-    dx, dy = chord[1][0] - chord[0][0], chord[1][1] - chord[0][1]
-    chord_length = math.hypot(dx, dy)
-    expected = (min(chord[0][0], chord[1][0]), min(chord[0][1], chord[1][1]), zmin,
-                max(chord[0][0], chord[1][0]), max(chord[0][1], chord[1][1]), zmax)
-    normal = (dy / chord_length, -dx / chord_length)
+    cut_vector = tuple(feature["parameters"]["length"]
+                       * (-1 if feature["parameters"].get("reverse") else 1) * value
+                       for value in world_axes[2])
+    chord_vector = tuple(chord[1][index] - chord[0][index] for index in range(3))
+    chord_length = math.sqrt(sum(value * value for value in chord_vector))
+    corners = [tuple(point[index] + (cut_vector[index] if end else 0)
+                     for index in range(3)) for point in chord for end in (0, 1)]
+    lower = tuple(min(point[axis] for point in corners) for axis in range(3))
+    upper = tuple(max(point[axis] for point in corners) for axis in range(3))
+    expected = (*lower, *upper)
+    wall_normal = (chord_vector[1] * cut_vector[2] - chord_vector[2] * cut_vector[1],
+                   chord_vector[2] * cut_vector[0] - chord_vector[0] * cut_vector[2],
+                   chord_vector[0] * cut_vector[1] - chord_vector[1] * cut_vector[0])
+    wall_length = math.sqrt(sum(value * value for value in wall_normal))
+    if wall_length <= 1e-12:
+        return None
+    wall_normal = tuple(value / wall_length for value in wall_normal)
     faces = []
     for face in solid.Faces():
         if face.geomType() != "PLANE":
@@ -823,7 +1420,7 @@ def _sketch_arc_chord_side_faces(solid, feature, sketch, instance, instances):
             actual_normal = face.normalAt().toTuple()
         except Exception:
             continue
-        if abs(abs(actual_normal[0] * normal[0] + actual_normal[1] * normal[1]) - 1) > 1e-7:
+        if abs(abs(sum(actual_normal[index] * wall_normal[index] for index in range(3))) - 1) > 1e-7:
             continue
         box = face.BoundingBox()
         actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
@@ -841,42 +1438,98 @@ def _sketch_arc_chord_side_faces(solid, feature, sketch, instance, instances):
 def _sketch_multiwire_cut_faces(solid, feature, sketch, instance, instances, solved):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     report, wires, entity_edges = solved
-    if (sketch.get("plane") != "XY" or len(wires) <= 1 or report["closed_wire_count"] != len(wires)
+    # shortcut: multiwire projection is limited to line/arc/circle profiles; add curves with STEP/PDF fixtures.
+    if (sketch.get("plane") not in ("XY", "XZ", "YZ") or len(wires) <= 1
+            or report["closed_wire_count"] != len(wires)
             or not profile or any(item.get("type") not in ("line", "arc", "circle") for item in profile)):
         return (len(wires), None) if len(wires) > 1 else None
-    edges = _sketch_wire_edges(profile, entity_edges, wires)
-    transform = _instance_transform(instance, instances)
-    if edges is None or transform is None:
+    if _sketch_wire_edges(profile, entity_edges, wires) is None:
         return len(wires), None
-    faces, y_values = [], []
-    for edge in edges:
-        if edge.geomType() == "LINE":
-            start, end = edge.startPoint(), edge.endPoint()
-            mapped = _sketch_profile_faces(
-                solid, feature, sketch, transform, [((start.x, start.y), (end.x, end.y))])
-            if mapped is None:
-                return len(wires), None
-            faces.extend(mapped)
-            y_values.extend((start.y, end.y))
-        elif edge.geomType() == "CIRCLE":
-            geometry = _sketch_arc_edge_geometry(edge)
-            mapped = (_sketch_arc_step_face(solid, feature, sketch, transform, geometry)
-                      if geometry is not None else None)
-            if mapped is None:
-                return len(wires), None
-            faces.append(mapped[0])
-            _, ymin, _, ymax = _arc_bounds(*geometry)
-            y_values.extend((ymin, ymax))
-        else:
+    transform = _instance_transform(instance, instances)
+    if transform is None:
+        return len(wires), None
+
+    def shared_cylinder_trim(first, second):
+        cx, cy, radius, start, sweep = first
+        other_x, other_y, other_radius, other_start, other_sweep = second
+        if (math.hypot(cx - other_x, cy - other_y) > 1e-4
+                or not math.isclose(radius, other_radius, rel_tol=0, abs_tol=1e-4)):
+            return False
+
+        def intervals(start_angle, angle_sweep):
+            length = abs(angle_sweep)
+            if length >= 2 * math.pi - 1e-7:
+                return [(0, 2 * math.pi)]
+            lower = (start_angle if angle_sweep >= 0 else start_angle + angle_sweep) % (2 * math.pi)
+            upper = lower + length
+            return ([(lower, upper)] if upper <= 2 * math.pi else
+                    [(lower, 2 * math.pi), (0, upper - 2 * math.pi)])
+
+        return any(min(end, other_end) - max(begin, other_begin) > 1e-7
+                   for begin, end in intervals(start, sweep)
+                   for other_begin, other_end in intervals(other_start, other_sweep))
+
+    def map_edges(edges):
+        faces, x_values, y_values = [], [], []
+        for edge in edges:
+            if edge.geomType() == "LINE":
+                start, end = edge.startPoint(), edge.endPoint()
+                mapped = _sketch_profile_faces(
+                    solid, feature, sketch, transform, [((start.x, start.y), (end.x, end.y))])
+                if mapped is None:
+                    return None
+                faces.extend(mapped)
+                x_values.extend((start.x, end.x))
+                y_values.extend((start.y, end.y))
+            elif edge.geomType() == "CIRCLE":
+                geometry = _sketch_arc_edge_geometry(edge)
+                mapped = (_sketch_arc_step_face(solid, feature, sketch, transform, geometry)
+                          if geometry is not None else None)
+                if mapped is None:
+                    return None
+                faces.append(mapped[0])
+                xmin, ymin, xmax, ymax = _arc_bounds(*geometry)
+                x_values.extend((xmin, xmax))
+                y_values.extend((ymin, ymax))
+            else:
+                return None
+        return faces, x_values, y_values
+
+    faces, x_values, y_values, arc_geometries = [], [], [], []
+    for wire in wires:
+        # STEP may merge adjacent co-circular sketch arcs into one cylindrical face.
+        edges = _sketch_wire_edges_with_merged_profile_curves(wire)
+        wire_arcs = [_sketch_arc_edge_geometry(edge) for edge in edges if edge.geomType() == "CIRCLE"]
+        if any(geometry is None for geometry in wire_arcs):
             return len(wires), None
-    return len(wires), (cq.Compound.makeCompound(faces),
-                        (feature["parameters"]["length"], max(y_values) - min(y_values)))
+        if any(shared_cylinder_trim(first, second)
+               for first in wire_arcs for second in arc_geometries):
+            # Adjacent wires can leave duplicate STEP faces over the same cylindrical trim.
+            return len(wires), None
+        mapped = map_edges(edges)
+        if mapped is None:
+            mapped = map_edges(_sketch_wire_edges_with_merged_lines(wire))
+        if mapped is None:
+            return len(wires), None
+        faces.extend(mapped[0])
+        x_values.extend(mapped[1])
+        y_values.extend(mapped[2])
+        arc_geometries.extend(wire_arcs)
+    width = max(y_values) - min(y_values)
+    shape = cq.Compound.makeCompound(faces)
+    projected_paths = None
+    if sketch["plane"] != "XY":
+        x_width = max(x_values) - min(x_values)
+        direction, width = ((0, 1, 0), x_width) if x_width >= width else ((1, 0, 0), width)
+        view_shape = _sketch_plane_view_shape(shape, sketch["plane"], transform)
+        projected_paths = _projected_paths(view_shape, direction)
+    return len(wires), (shape, (feature["parameters"]["length"], width), projected_paths)
 
 
 # shortcut: arc profiles other than a two-semicircle capsule use their own STEP face matcher.
 def _sketch_capsule_cut_faces(solid, feature, sketch, instance, instances):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
-    if (sketch.get("plane") != "XY" or len(profile) != 4
+    if (sketch.get("plane") not in ("XY", "XZ", "YZ") or len(profile) != 4
             or sum(item.get("type") == "arc" for item in profile) != 2
             or sum(item.get("type") == "line" for item in profile) != 2):
         return None
@@ -1021,20 +1674,35 @@ def _sketch_orientation_geometry(sketch, constraint):
 
 def _sketch_profile_faces(solid, feature, sketch, transform, profile_edges):
     origin = sketch.get("origin", [0, 0, 0])
-    z_start = _instance_point(tuple(origin), transform)[2]
-    z_end = z_start + (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
-    z0, z1 = min(z_start, z_end), max(z_start, z_end)
+    local_axes = _sketch_plane_axes(sketch.get("plane"))
+    world_axes = _sketch_plane_axes(sketch.get("plane"), transform[0])
+    signed_length = (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
+    cut_vector = tuple(signed_length * value for value in world_axes[2])
     faces = []
     for local_start, local_end in profile_edges:
-        start = _instance_point((origin[0] + local_start[0], origin[1] + local_start[1], origin[2]), transform)
-        end = _instance_point((origin[0] + local_end[0], origin[1] + local_end[1], origin[2]), transform)
-        dx, dy = end[0] - start[0], end[1] - start[1]
-        edge_length = math.hypot(dx, dy)
+        start = _instance_point(tuple(origin[index] + local_start[0] * local_axes[0][index]
+                                      + local_start[1] * local_axes[1][index]
+                                      for index in range(3)), transform)
+        end = _instance_point(tuple(origin[index] + local_end[0] * local_axes[0][index]
+                                    + local_end[1] * local_axes[1][index]
+                                    for index in range(3)), transform)
+        edge_vector = tuple(end[index] - start[index] for index in range(3))
+        edge_length = math.sqrt(sum(value * value for value in edge_vector))
         if edge_length <= 1e-7:
             return None
-        normal = (dy / edge_length, -dx / edge_length)
-        expected = (min(start[0], end[0]), min(start[1], end[1]), z0,
-                    max(start[0], end[0]), max(start[1], end[1]), z1)
+        normal = (edge_vector[1] * cut_vector[2] - edge_vector[2] * cut_vector[1],
+                  edge_vector[2] * cut_vector[0] - edge_vector[0] * cut_vector[2],
+                  edge_vector[0] * cut_vector[1] - edge_vector[1] * cut_vector[0])
+        normal_length = math.sqrt(sum(value * value for value in normal))
+        if normal_length <= 1e-12:
+            return None
+        normal = tuple(value / normal_length for value in normal)
+        corners = [tuple(point[index] + (cut_vector[index] if end_cut else 0)
+                         for index in range(3))
+                   for point in (start, end) for end_cut in (False, True)]
+        lower = tuple(min(point[axis] for point in corners) for axis in range(3))
+        upper = tuple(max(point[axis] for point in corners) for axis in range(3))
+        expected = (*lower, *upper)
         matches = []
         for face in solid.Faces():
             if face.geomType() != "PLANE":
@@ -1043,7 +1711,7 @@ def _sketch_profile_faces(solid, feature, sketch, transform, profile_edges):
                 actual_normal = face.normalAt().toTuple()
             except Exception:
                 continue
-            if abs(abs(actual_normal[0] * normal[0] + actual_normal[1] * normal[1]) - 1) > 1e-7:
+            if abs(abs(sum(actual_normal[index] * normal[index] for index in range(3))) - 1) > 1e-7:
                 continue
             box = face.BoundingBox()
             actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
@@ -1128,7 +1796,7 @@ def _sketch_rectangle_faces(solid, feature, sketch, instance, instances):
 # shortcut: arc profiles keep their own face matcher until constrained curved edges are supported.
 def _sketch_polygon_faces(solid, feature, sketch, instance, instances):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
-    if (sketch.get("plane") != "XY" or not profile
+    if (sketch.get("plane") not in ("XY", "XZ", "YZ") or not profile
             or any(item.get("type") != "line" for item in profile)):
         return None
     from .sketch_solver import solve_sketch
@@ -1138,6 +1806,9 @@ def _sketch_polygon_faces(solid, feature, sketch, instance, instances):
     edges = _sketch_wire_edges(profile, entity_edges, wires)
     if edges is None or any(edge.geomType() != "LINE" for edge in edges):
         return None
+    if len(wires) == 1:
+        # Match the side walls STEP retains after cleaning collinear source edges.
+        edges = wires[0].clean().Edges()
     transform = _instance_transform(instance, instances)
     if transform is None:
         return None
@@ -1208,6 +1879,63 @@ def _sketch_tilted_multiwire_line_face(solid, feature, sketch, instance, instanc
             [[*points, points[0]]])
 
 
+def _sketch_tilted_multiwire_curve_face(solid, feature, sketch, instance, instances, edge):
+    if edge.geomType() != "CIRCLE":
+        return None
+    geometry = _sketch_arc_edge_geometry(edge)
+    transform = _instance_location(instance, instances)
+    if geometry is None or transform is None:
+        return None
+    cx, cy, radius, _, sweep = geometry
+    origin = sketch.get("origin", [0, 0, 0])
+    center = gp_Pnt(origin[0] + cx, origin[1] + cy, origin[2])
+    axis = gp_Vec(0, 0, 1)
+    transformation = transform.wrapped.Transformation()
+    center.Transform(transformation)
+    axis.Transform(transformation)
+    direction = tuple(value / axis.Magnitude() for value in axis.Coord())
+    signed_length = (-1 if feature["parameters"].get("reverse") else 1) * feature["parameters"]["length"]
+    matches = []
+    for face in solid.Faces():
+        if face.geomType() != "CYLINDER":
+            continue
+        try:
+            cylinder = face._geomAdaptor().Cylinder()
+            cylinder_axis = cylinder.Axis()
+            axis_direction = cylinder_axis.Direction().Coord()
+            axis_location = cylinder_axis.Location()
+            if (not math.isclose(cylinder.Radius(), radius, rel_tol=1e-7, abs_tol=1e-4)
+                    or abs(sum(a * b for a, b in zip(direction, axis_direction))) < 1 - 1e-7
+                    or not math.isclose(face.Area(), radius * abs(sweep * signed_length),
+                                        rel_tol=1e-7, abs_tol=1e-4)):
+                continue
+            offset = (axis_location.X() - center.X(), axis_location.Y() - center.Y(),
+                      axis_location.Z() - center.Z())
+            axial_offset = sum(a * b for a, b in zip(offset, direction))
+            radial_offset = math.sqrt(max(0, sum(value * value for value in offset) - axial_offset ** 2))
+            if radial_offset > 1e-4:
+                continue
+            circle_centers = [item._geomAdaptor().Circle().Location() for item in face.Edges()
+                              if item.geomType() == "CIRCLE"]
+            if len(circle_centers) != 2:
+                continue
+            end_offsets = []
+            for point in circle_centers:
+                delta = (point.X() - center.X(), point.Y() - center.Y(), point.Z() - center.Z())
+                axial = sum(a * b for a, b in zip(delta, direction))
+                radial = math.sqrt(max(0, sum(value * value for value in delta) - axial ** 2))
+                if radial > 1e-4:
+                    break
+                end_offsets.append(axial)
+            if (len(end_offsets) == 2
+                    and all(math.isclose(actual, expected, rel_tol=1e-7, abs_tol=1e-4)
+                            for actual, expected in zip(sorted(end_offsets), sorted((0, signed_length))))):
+                matches.append(face)
+        except Exception:
+            continue
+    return matches[0] if len(matches) == 1 else None
+
+
 def _sketch_wire_edges(profile, entity_edges, wires):
     if not wires or any(not wire.IsClosed() for wire in wires):
         return None
@@ -1233,6 +1961,52 @@ def _sketch_wire_edges(profile, entity_edges, wires):
     return matched
 
 
+def _merge_collinear_line_edges(first, second):
+    endpoints = ((first.startPoint().toTuple(), first.endPoint().toTuple()),
+                 (second.startPoint().toTuple(), second.endPoint().toTuple()))
+    shared = [(left, right) for left in endpoints[0] for right in endpoints[1]
+              if math.dist(left, right) <= 1e-6]
+    if len(shared) != 1:
+        return None
+    shared_left, shared_right = shared[0]
+    outer = [point for point in endpoints[0] if math.dist(point, shared_left) > 1e-6]
+    outer.extend(point for point in endpoints[1] if math.dist(point, shared_right) > 1e-6)
+    if len(outer) != 2:
+        return None
+    vectors = [tuple(point[index] - shared_left[index] for index in range(3)) for point in outer]
+    cross = (vectors[0][1] * vectors[1][2] - vectors[0][2] * vectors[1][1],
+             vectors[0][2] * vectors[1][0] - vectors[0][0] * vectors[1][2],
+             vectors[0][0] * vectors[1][1] - vectors[0][1] * vectors[1][0])
+    lengths = [math.sqrt(sum(value * value for value in vector)) for vector in vectors]
+    if (min(lengths) <= 1e-7
+            or math.sqrt(sum(value * value for value in cross)) > 1e-7 * lengths[0] * lengths[1]
+            or sum(a * b for a, b in zip(*vectors)) >= 0):
+        return None
+    return cq.Edge.makeLine(cq.Vector(*outer[0]), cq.Vector(*outer[1]))
+
+
+def _sketch_wire_edges_with_merged_lines(wire):
+    edges = wire.Edges()
+    if all(edge.geomType() == "LINE" for edge in edges):
+        return wire.clean().Edges()
+    merged = []
+    for edge in edges:
+        if edge.geomType() == "LINE" and merged and merged[-1].geomType() == "LINE":
+            joined = _merge_collinear_line_edges(merged[-1], edge)
+            if joined is not None:
+                merged[-1] = joined
+                continue
+        merged.append(edge)
+    while (len(merged) > 1 and merged[0].geomType() == "LINE"
+           and merged[-1].geomType() == "LINE"):
+        joined = _merge_collinear_line_edges(merged[-1], merged[0])
+        if joined is None:
+            break
+        merged[0] = joined
+        merged.pop()
+    return merged
+
+
 def _sketch_polygon_distance_faces(solid, feature, sketch, instance, instances, constraint):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     lines = {item["entity_id"]: item for item in profile if item.get("type") == "line"}
@@ -1255,11 +2029,21 @@ def _sketch_polygon_distance_faces(solid, feature, sketch, instance, instances, 
     if points is None:
         return None
     transform = _instance_transform(instance, instances)
-    if transform is None:
-        return None
     profile_edges = [((edge.startPoint().x, edge.startPoint().y),
                       (edge.endPoint().x, edge.endPoint().y)) for edge in (first, second)]
-    faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
+    if transform is None:
+        location = _instance_location(instance, instances)
+        if len(wires) <= 1 or location is None:
+            return None
+        mapped = [_sketch_tilted_multiwire_line_face(
+            solid, feature, sketch, instance, instances, edge) for edge in (first, second)]
+        if any(item is None for item in mapped):
+            return None
+        # Keep the verified STEP walls and measurement points in the same local XY view.
+        faces = [item[0].moved(location.inverse) for item in mapped]
+        transform = (0, 0, 0, 0)
+    else:
+        faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
     if faces is None:
         return None
     origin = sketch.get("origin", [0, 0, 0])
@@ -1268,6 +2052,8 @@ def _sketch_polygon_distance_faces(solid, feature, sketch, instance, instances, 
     world_points = [_instance_point((origin[0] + value, origin[1] + other, origin[2]), transform)
                     for start, end in profile_edges for value, other in (start, end)]
     xs, ys = [point[0] for point in world_points], [point[1] for point in world_points]
+    if max(xs) - min(xs) <= 1e-7 or max(ys) - min(ys) <= 1e-7:
+        return None
     return cq.Compound.makeCompound(faces), constraint_points, (max(xs) - min(xs), max(ys) - min(ys))
 
 
@@ -1295,7 +2081,57 @@ def _sketch_polygon_orientation_faces(solid, feature, sketch, instance, instance
         return None
     transform = _instance_transform(instance, instances)
     if transform is None:
-        return None
+        # shortcut: tilted profile views accept only line/arc/circle wires with individually unique STEP walls.
+        if len(wires) <= 1 or any(item.get("type") not in ("line", "arc", "circle")
+                                  for item in profile):
+            return None
+        location = _instance_location(instance, instances)
+        if location is None:
+            return None
+        transformation = location.wrapped.Transformation()
+        x_axis, y_axis = gp_Vec(1, 0, 0), gp_Vec(0, 1, 0)
+        x_axis.Transform(transformation)
+        y_axis.Transform(transformation)
+        x_axis = tuple(value / x_axis.Magnitude() for value in x_axis.Coord())
+        y_axis = tuple(value / y_axis.Magnitude() for value in y_axis.Coord())
+        origin = sketch.get("origin", [0, 0, 0])
+
+        def project(point):
+            world = gp_Pnt(origin[0] + point.x, origin[1] + point.y, origin[2])
+            world.Transform(transformation)
+            coordinates = (world.X(), world.Y(), world.Z())
+            return (sum(a * b for a, b in zip(coordinates, x_axis)),
+                    sum(a * b for a, b in zip(coordinates, y_axis)))
+
+        faces, bounds = [], []
+        for item in profile:
+            edge = entity_edges[item["entity_id"]]
+            if edge.geomType() == "LINE":
+                mapped = _sketch_tilted_multiwire_line_face(
+                    solid, feature, sketch, instance, instances, edge)
+                points = ((edge.startPoint().x, edge.startPoint().y),
+                          (edge.endPoint().x, edge.endPoint().y))
+                bounds.append((min(point[0] for point in points), min(point[1] for point in points),
+                               max(point[0] for point in points), max(point[1] for point in points)))
+            else:
+                mapped = _sketch_tilted_multiwire_curve_face(
+                    solid, feature, sketch, instance, instances, edge)
+                geometry = _sketch_arc_edge_geometry(edge)
+                if geometry is None:
+                    return None
+                bounds.append(_arc_bounds(*geometry))
+            if mapped is None:
+                return None
+            face = mapped if edge.geomType() == "CIRCLE" else mapped[0]
+            faces.append(face.moved(location.inverse))
+        line_start = project(entity_edges[entity_ids[0]].startPoint())
+        line_end = project(entity_edges[entity_ids[0]].endPoint())
+        xs = [point for bound in bounds for point in (bound[0], bound[2])]
+        ys = [point for bound in bounds for point in (bound[1], bound[3])]
+        if max(xs) - min(xs) <= 1e-7 or max(ys) - min(ys) <= 1e-7:
+            return None
+        return (cq.Compound.makeCompound(faces), (line_start, line_end, degrees),
+                (max(xs) - min(xs), max(ys) - min(ys)), None)
     line_profiles = [item for item in profile if item.get("type") == "line"]
     if len(wires) > 1:
         mapped = _sketch_multiwire_cut_faces(
@@ -1343,14 +2179,14 @@ def _sketch_polygon_orientation_faces(solid, feature, sketch, instance, instance
         xs, ys = [point[0] for point in world_points], [point[1] for point in world_points]
         model_size = (max(xs) - min(xs), max(ys) - min(ys))
     origin = sketch.get("origin", [0, 0, 0])
-    return subshape, (start, end, constraint["value"]), model_size
+    return subshape, (start, end, constraint["value"]), model_size, None
 
 
 def _sketch_polygon_line_face(solid, feature, sketch, instance, instances, constraint):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     entity_id = constraint.get("entity_ids", [None])[0]
     target_length = constraint.get("value")
-    if (sketch.get("plane") != "XY" or constraint.get("kind") != "length"
+    if (sketch.get("plane") not in ("XY", "XZ", "YZ") or constraint.get("kind") != "length"
             or target_length is None or not any(item.get("entity_id") == entity_id
                                                  and item.get("type") == "line" for item in profile)):
         return None
@@ -1378,7 +2214,11 @@ def _sketch_polygon_line_face(solid, feature, sketch, instance, instances, const
     dy = projection_edge.endPoint().y - projection_edge.startPoint().y
     length = math.hypot(dx, dy)
     direction = (dy / length, -dx / length, 0)
-    return face, (feature["parameters"]["length"], edge.Length()), direction, None
+    projected_paths = None
+    if sketch["plane"] != "XY":
+        view_shape = _sketch_plane_view_shape(face, sketch["plane"], transform)
+        projected_paths = _projected_paths(view_shape, direction)
+    return face, (feature["parameters"]["length"], edge.Length()), direction, projected_paths
 
 
 def _step_faces_share_sketch_vertex(first, second, point, z_start, z_end):
@@ -1421,11 +2261,20 @@ def _sketch_polygon_angle_faces(solid, feature, sketch, instance, instances, con
     if angle_geometry is None:
         return None
     transform = _instance_transform(instance, instances)
-    if transform is None:
-        return None
     profile_edges = [((edge.startPoint().x, edge.startPoint().y),
                       (edge.endPoint().x, edge.endPoint().y)) for edge in (first, second)]
-    faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
+    if transform is None:
+        location = _instance_location(instance, instances)
+        if len(wires) <= 1 or location is None:
+            return None
+        mapped = [_sketch_tilted_multiwire_line_face(
+            solid, feature, sketch, instance, instances, edge) for edge in (first, second)]
+        if any(item is None for item in mapped):
+            return None
+        faces = [item[0].moved(location.inverse) for item in mapped]
+        transform = (0, 0, 0, 0)
+    else:
+        faces = _sketch_profile_faces(solid, feature, sketch, transform, profile_edges)
     if faces is None:
         return None
     origin = sketch.get("origin", [0, 0, 0])
@@ -1444,60 +2293,179 @@ def _sketch_polygon_angle_faces(solid, feature, sketch, instance, instances, con
     return cq.Compound.makeCompound(faces), angle_geometry, (max(xs) - min(xs), max(ys) - min(ys))
 
 
-def _sketch_profile_signature(sketch):
+def _sketch_profile_signatures(sketch):
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
-    if (sketch.get("plane") != "XY" or not profile
+    axes = _sketch_plane_axes(sketch.get("plane"))
+    if (axes is None or not profile
             or any(item.get("type") not in ("line", "arc", "circle") for item in profile)):
         return None
     from .sketch_solver import solve_sketch
     report, wires = solve_sketch(sketch, return_wires=True)
-    if not wires or report["closed_wire_count"] != len(wires):
+    if (not wires or report["closed_wire_count"] != len(wires)
+            or sum(len(wire.Edges()) for wire in wires) != len(profile)):
         return None
     origin = sketch.get("origin", [0, 0, 0])
-    signatures = []
-    for wire in wires:
-        edges = []
-        for edge in wire.Edges():
-            if edge.geomType() == "LINE":
-                points = (edge.startPoint(), edge.endPoint())
-                endpoints = tuple(sorted(tuple(round(value, 7) for value in
-                                               (origin[0] + point.x, origin[1] + point.y, origin[2]))
-                                             for point in points))
-                edges.append(("line", endpoints))
-            elif edge.geomType() == "CIRCLE":
-                geometry = _sketch_arc_edge_geometry(edge)
-                if geometry is None:
+    normal = tuple(round(value, 7) for value in axes[2])
+
+    def point_signature(x, y):
+        return tuple(round(origin[index] + x * axes[0][index] + y * axes[1][index], 7)
+                     for index in range(3))
+
+    def signatures_for(edge_builder):
+        signatures = []
+        for wire in wires:
+            edges = []
+            for edge in edge_builder(wire):
+                if edge.geomType() == "LINE":
+                    points = (edge.startPoint(), edge.endPoint())
+                    endpoints = tuple(sorted(point_signature(point.x, point.y) for point in points))
+                    edges.append(("line", normal, endpoints))
+                elif edge.geomType() == "CIRCLE":
+                    geometry = _sketch_arc_edge_geometry(edge)
+                    if geometry is None:
+                        return None
+                    cx, cy, radius, _, _ = geometry
+                    endpoints = tuple(sorted(point_signature(point.x, point.y) for point in
+                                             (edge.startPoint(), edge.endPoint())))
+                    midpoint = edge.positionAt(0.5)
+                    edges.append(("arc", normal, endpoints,
+                                  point_signature(midpoint.x, midpoint.y),
+                                  (*point_signature(cx, cy), round(radius, 7))))
+                else:
                     return None
-                cx, cy, radius, _, _ = geometry
-                point_signature = lambda point: tuple(round(value, 7) for value in
-                                                       (origin[0] + point.x, origin[1] + point.y, origin[2]))
-                endpoints = tuple(sorted(point_signature(point) for point in
-                                         (edge.startPoint(), edge.endPoint())))
-                edges.append(("arc", endpoints, point_signature(edge.positionAt(0.5)),
-                              tuple(round(value, 7) for value
-                                    in (origin[0] + cx, origin[1] + cy, origin[2], radius))))
-            else:
-                return None
-        signatures.append(tuple(sorted(edges)))
-    return tuple(sorted(signatures)) if sum(map(len, signatures)) == len(profile) else None
+            signatures.append(tuple(sorted(edges)))
+        return tuple(sorted(signatures))
+
+    return (signatures_for(_sketch_wire_edges_with_merged_lines),
+            signatures_for(_sketch_wire_edges_with_merged_profile_curves))
+
+
+def _sketch_profile_signature(sketch, merge_arcs=False):
+    signatures = _sketch_profile_signatures(sketch)
+    return signatures[1 if merge_arcs else 0] if signatures is not None else None
+
+
+def _merge_cocircular_arc_edges(first, second):
+    first_geometry = _sketch_arc_edge_geometry(first)
+    second_geometry = _sketch_arc_edge_geometry(second)
+    if first_geometry is None or second_geometry is None:
+        return None
+    cx, cy, radius, start, sweep = first_geometry
+    other_x, other_y, other_radius, other_start, other_sweep = second_geometry
+    if (not math.isclose(cx, other_x, rel_tol=0, abs_tol=1e-4)
+            or not math.isclose(cy, other_y, rel_tol=0, abs_tol=1e-4)
+            or not math.isclose(radius, other_radius, rel_tol=0, abs_tol=1e-4)
+            or sweep * other_sweep <= 0):
+        return None
+    first_start, first_end = first.startPoint(), first.endPoint()
+    second_start, second_end = second.startPoint(), second.endPoint()
+    if math.dist(first_end.toTuple(), second_start.toTuple()) <= 1e-6:
+        arc_start, arc_sweep = start, sweep + other_sweep
+        endpoints = first_start.toTuple(), second_end.toTuple()
+    elif math.dist(second_end.toTuple(), first_start.toTuple()) <= 1e-6:
+        arc_start, arc_sweep = other_start, other_sweep + sweep
+        endpoints = second_start.toTuple(), first_end.toTuple()
+    else:
+        return None
+    if abs(arc_sweep) > 2 * math.pi + 1e-5:
+        return None
+    if math.isclose(abs(arc_sweep), 2 * math.pi, rel_tol=0, abs_tol=1e-5):
+        return cq.Edge.makeCircle(radius, cq.Vector(cx, cy, 0))
+    middle_angle = arc_start + arc_sweep / 2
+    through = cq.Vector(cx + radius * math.cos(middle_angle),
+                        cy + radius * math.sin(middle_angle), 0)
+    return cq.Edge.makeThreePointArc(cq.Vector(*endpoints[0]), through, cq.Vector(*endpoints[1]))
+
+
+def _sketch_wire_edges_with_merged_profile_curves(wire):
+    edges = _sketch_wire_edges_with_merged_lines(wire)
+    merged = []
+    for edge in edges:
+        if edge.geomType() == "CIRCLE" and merged and merged[-1].geomType() == "CIRCLE":
+            joined = _merge_cocircular_arc_edges(merged[-1], edge)
+            if joined is not None:
+                merged[-1] = joined
+                continue
+        merged.append(edge)
+    while (len(merged) > 1 and merged[0].geomType() == "CIRCLE"
+           and merged[-1].geomType() == "CIRCLE"):
+        joined = _merge_cocircular_arc_edges(merged[-1], merged[0])
+        if joined is None:
+            break
+        merged[0] = joined
+        merged.pop()
+    return merged
 
 
 def _duplicate_profile_feature(features, sketches, feature):
     parameters = feature.get("parameters") or {}
     sketch = sketches.get(parameters.get("sketch_id"))
-    signature = _sketch_profile_signature(sketch) if sketch else None
-    if signature is None:
+    signatures = _sketch_profile_signatures(sketch) if sketch else None
+    if signatures is None or signatures[0] is None:
         return False
+    signature, canonical_signature = signatures
     for item in features:
         other = item.get("parameters") or {}
         if (item["feature_id"] != feature["feature_id"] and item.get("type") in ("cut", "hole")
                 and item.get("target_definition_id") == feature.get("target_definition_id")
-                and other.get("length") == parameters.get("length")
-                and other.get("reverse", False) == parameters.get("reverse", False)):
-            other_signature = _sketch_profile_signature(sketches.get(other.get("sketch_id")))
-            if other_signature is not None and set(signature) & set(other_signature):
+                and math.isclose(other["length"], parameters["length"], rel_tol=1e-7, abs_tol=1e-4)):
+            other_sketch = sketches.get(other.get("sketch_id"))
+            if other.get("reverse", False) != parameters.get("reverse", False):
+                if _same_reversed_profile_cut_wall(item, other_sketch, feature, sketch):
+                    return True
+                continue
+            other_signatures = _sketch_profile_signatures(other_sketch)
+            if other_signatures is None or other_signatures[0] is None:
+                continue
+            other_signature, other_canonical = other_signatures
+            if any(_profile_wires_share_edge(first, second)
+                   for first in signature for second in other_signature):
                 return True
+            if canonical_signature is not None:
+                if (other_canonical is not None
+                        and _profile_edge_signatures_match(canonical_signature, other_canonical)):
+                    return True
     return False
+
+
+def _same_reversed_profile_cut_wall(first_feature, first_sketch, second_feature, second_sketch):
+    def signature(feature, sketch):
+        if sketch is None:
+            return None
+        axes = _sketch_plane_axes(sketch.get("plane"))
+        if axes is None:
+            return None
+        origin = sketch.get("origin", [0, 0, 0])
+        normal = axes[2]
+        start = sum(origin[index] * normal[index] for index in range(3))
+        end = start + (-1 if feature["parameters"].get("reverse", False) else 1) * feature["parameters"]["length"]
+        planar_origin = [origin[index] - start * normal[index] for index in range(3)]
+        profile = _sketch_profile_signatures({**sketch, "origin": planar_origin})
+        if profile is None or profile[0] is None:
+            return None
+        return min(start, end), max(start, end), profile[1] or profile[0]
+
+    first = signature(first_feature, first_sketch)
+    second = signature(second_feature, second_sketch)
+    return (first is not None and second is not None
+            and all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4) for a, b in zip(first[:2], second[:2]))
+            and _profile_edge_signatures_match(first[2], second[2]))
+
+
+def _profile_wires_share_edge(first, second):
+    return any(_profile_edge_signatures_match(first_edge, second_edge)
+               for first_edge in first for second_edge in second)
+
+
+def _profile_edge_signatures_match(first, second):
+    if isinstance(first, tuple) and isinstance(second, tuple):
+        return (len(first) == len(second)
+                and all(_profile_edge_signatures_match(left, right)
+                        for left, right in zip(first, second)))
+    if isinstance(first, (int, float)) and isinstance(second, (int, float)):
+        # shortcut: profiles within 1e-4 mm share a STEP wall; revisit if solver/CAD tolerances change.
+        return math.isclose(first, second, rel_tol=0, abs_tol=1e-4)
+    return first == second
 
 
 def _duplicate_feature(features, feature, parameter_names):
@@ -1564,6 +2532,29 @@ def _instance_location(instance, instances):
     return transform
 
 
+def _instance_location_about_bbox(instance, instances, bbox):
+    if instance.get("parent_instance_id") is not None:
+        return None
+    location = _instance_location(instance, instances)
+    if location is None:
+        return None
+    origin = gp_Vec(*bbox["min"])
+    before, after = gp_Trsf(), gp_Trsf()
+    before.SetTranslationPart(gp_Vec(-origin.X(), -origin.Y(), -origin.Z()))
+    after.SetTranslationPart(origin)
+    return cq.Location(after) * location * cq.Location(before)
+
+
+def _part_instance_location(instance, instances, part, definitions):
+    definition = definitions.get(instance.get("definition_id"), {})
+    if definition.get("source_part_id") is not None:
+        bbox = part.get("local_bbox")
+        if bbox is None:
+            return None
+        return _instance_location_about_bbox({**instance, "parent_instance_id": None}, {}, bbox)
+    return _instance_location(instance, instances)
+
+
 def _instance_point(point, transform):
     angle, tx, ty, tz = transform
     cosine, sine = math.cos(angle), math.sin(angle)
@@ -1596,6 +2587,11 @@ def _step_dimension_annotations(project, step_shape):
             feature = features.get(annotation["feature_id"], {})
             parameter = annotation["parameter"]
             value = feature.get("parameters", {}).get(parameter)
+            if (annotation.get("kind") == "linear" and feature.get("type") == "component"
+                    and parameter in ("length", "width", "height")):
+                statuses[annotation["annotation_id"]] = (
+                    "仅参数索引：component 是器件包络，不包含在最终物理 STEP")
+                continue
         else:
             sketch = sketches.get(annotation.get("sketch_id"))
             sketch_constraint = next((item for item in sketch.get("constraints", [])
@@ -1612,15 +2608,59 @@ def _step_dimension_annotations(project, step_shape):
             projection_annotation = {**annotation, "feature_id": feature["feature_id"],
                                      "parameter": parameter, "sketch_constraint": sketch_constraint,
                                      "sketch_name": sketch["name"]}
-        is_overall = (feature.get("target_definition_id") is None
-                      and parameter in _STEP_SPAN_PARAMETERS.get(feature.get("type"), set()))
+        is_sheet_blank_dimension = (feature.get("type") == "sheet_blank"
+                                    and parameter in _STEP_SPAN_PARAMETERS["sheet_blank"]
+                                    and (feature.get("target_definition_id") is None
+                                         or (definitions.get(feature.get("target_definition_id"), {}).get(
+                                             "manufacturing") or {}).get("process") == "sheet_metal"))
+        is_overall = (parameter in _STEP_SPAN_PARAMETERS.get(feature.get("type"), set())
+                      and (feature.get("target_definition_id") is None or is_sheet_blank_dimension))
         is_pocket = (feature.get("type") == "pocket" and parameter in ("length", "width")
                      and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
+        is_pocket_position_dimension = (feature.get("type") == "pocket" and parameter in ("x", "y")
+                                        and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
         is_pocket_radius = (feature.get("type") == "pocket" and parameter == "corner_radius"
                             and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
         is_counterbore = (feature.get("type") == "counterbore"
                           and parameter in ("hole_diameter", "depth", "counterbore_diameter", "counterbore_depth")
                           and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
+        is_counterbore_position_dimension = (feature.get("type") == "counterbore" and parameter in ("x", "y")
+                                             and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
+        is_sheet_cutout_dimension = (
+            feature.get("type") == "sheet_cutout"
+            and (parameter in ("x", "y")
+                 or parameter in ("length", "width", "corner_radius")
+                 and (parameter != "width" or feature.get("parameters", {}).get("shape") == "slot")
+                 and (parameter != "corner_radius" or feature.get("parameters", {}).get("shape") == "slot"))
+            and ((feature.get("target_definition_id") is None
+                  and (project.get("spec") or {}).get("process") == "sheet_metal")
+                 or (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get(
+                     "process") == "sheet_metal"))
+        is_sheet_cutout_position_dimension = is_sheet_cutout_dimension and parameter in ("x", "y")
+        is_sheet_cutout_size_dimension = is_sheet_cutout_dimension and not is_sheet_cutout_position_dimension
+        is_boss_diameter = (feature.get("type") == "boss"
+                            and parameter in ("outer_diameter", "hole_diameter")
+                            and feature.get("target_definition_id") is None)
+        is_boss_height = (feature.get("type") == "boss" and parameter == "height"
+                          and feature.get("target_definition_id") is None)
+        is_boss_position_dimension = (feature.get("type") == "boss" and parameter in ("x", "y")
+                                      and feature.get("target_definition_id") is None)
+        is_boss_dimension = is_boss_diameter or is_boss_height
+        is_shell_section_dimension = (feature.get("type") == "shell"
+                                      and parameter in ("wall_thickness", "floor_thickness")
+                                      and feature.get("target_definition_id") is None)
+        is_shell_draft_angle = (feature.get("type") == "shell" and parameter == "draft_angle"
+                                and feature.get("target_definition_id") is None)
+        is_shell_corner_radius = (feature.get("type") == "shell" and parameter == "corner_radius"
+                                  and feature.get("target_definition_id") is None)
+        is_rib_dimension = (feature.get("type") == "rib" and parameter in ("length", "height", "thickness")
+                            and feature.get("target_definition_id") is None)
+        is_rib_position_dimension = (feature.get("type") == "rib" and parameter in ("x", "y")
+                                     and feature.get("target_definition_id") is None)
+        is_opening_dimension = (feature.get("type") == "opening" and parameter in ("width", "height")
+                                and feature.get("target_definition_id") is None)
+        is_opening_position_dimension = (feature.get("type") == "opening" and parameter in ("x", "z")
+                                         and feature.get("target_definition_id") is None)
         is_sketch_cut = (feature.get("type") in ("cut", "hole")
                          and (parameter == "length" or sketch_constraint is not None
                               and parameter in ("radius", "distance", "angle", "arc_angle", "orientation"))
@@ -1629,11 +2669,11 @@ def _step_dimension_annotations(project, step_shape):
                            and feature.get("type") == "cut" and is_sketch_cut)
         reason = "仅参数索引：当前没有该参数的 STEP 尺寸映射"
         candidates = []
-        if ((annotation.get("kind") == "linear" and (is_overall or is_pocket or is_pocket_radius or is_counterbore or is_sketch_cut))
-                or (annotation.get("kind") == "angular" and is_sketch_angle)):
+        if ((annotation.get("kind") == "linear" and (is_overall or is_pocket or is_pocket_position_dimension or is_pocket_radius or is_counterbore or is_counterbore_position_dimension or is_sheet_cutout_dimension or is_boss_dimension or is_boss_position_dimension or is_shell_section_dimension or is_shell_corner_radius or is_rib_dimension or is_rib_position_dimension or is_opening_dimension or is_opening_position_dimension or is_sketch_cut))
+                or (annotation.get("kind") == "angular" and (is_sketch_angle or is_shell_draft_angle))):
             owner_parts = [part for part in parts if feature["feature_id"] in part.get("feature_ids", [])
                            and part.get("kind") in ("manufactured", "purchased")
-                           and (not (is_pocket or is_pocket_radius or is_counterbore or is_sketch_cut)
+                           and (not (is_pocket or is_pocket_position_dimension or is_pocket_radius or is_counterbore or is_counterbore_position_dimension or is_sheet_cutout_dimension or is_sketch_cut)
                                 or instances.get(part.get("part_id"), {}).get("definition_id")
                                 == feature.get("target_definition_id"))]
             if owner_parts:
@@ -1641,6 +2681,7 @@ def _step_dimension_annotations(project, step_shape):
                 for part in owner_parts:
                     instance = instances.get(part.get("part_id"), {})
                     transform = _instance_transform(instance, instances)
+                    local_projection = False
                     if transform is None:
                         sketch = sketches.get(feature.get("parameters", {}).get("sketch_id"))
                         profile = [item for item in sketch.get("entities", []) if not item.get("construction")] if sketch else []
@@ -1654,16 +2695,58 @@ def _step_dimension_annotations(project, step_shape):
                                        and sketch_constraint.get("kind") == "length"
                                        and parameter == "length"
                                        and target is not None and target.get("type") == "line")
-                        if not (is_sketch_cut and feature.get("type") == "cut" and sketch is not None
-                                and sketch.get("plane") == "XY" and len(profile) > 1
-                                and (tilted_circle or tilted_line)):
-                            reason = "仅参数索引：实例姿态不是可映射的纯 Z 轴旋转"
+                        tilted_arc = (sketch_constraint is not None
+                                      and sketch_constraint.get("kind") in ("radius", "arc_angle")
+                                      and parameter in ("radius", "arc_angle")
+                                      and target is not None and target.get("type") == "arc")
+                        tilted_orientation = (sketch_constraint is not None
+                                             and sketch_constraint.get("kind") == "orientation"
+                                             and parameter == "orientation"
+                                             and target is not None and target.get("type") == "line")
+                        tilted_distance = (sketch_constraint is not None
+                                           and sketch_constraint.get("kind") == "distance"
+                                           and parameter == "distance"
+                                           and target is not None and target.get("type") == "line")
+                        tilted_angle = (sketch_constraint is not None
+                                        and sketch_constraint.get("kind") == "angle"
+                                        and parameter == "angle"
+                                        and target is not None and target.get("type") == "line")
+                        tilted_cut_length = (sketch_constraint is None and parameter == "length"
+                                             and feature.get("type") in ("cut", "hole"))
+                        tilted_feature_dimension = (is_overall or is_pocket or is_pocket_position_dimension or is_pocket_radius
+                                                    or is_counterbore or is_counterbore_position_dimension or is_sheet_cutout_dimension or is_boss_dimension or is_boss_position_dimension or is_shell_section_dimension
+                                                    or is_shell_corner_radius or is_shell_draft_angle
+                                                    or is_rib_dimension or is_opening_dimension
+                                                    or is_rib_position_dimension or is_opening_position_dimension)
+                        generated_nonzero_pivot = (definitions.get(instance.get("definition_id"), {}).get(
+                            "source_part_id") is not None and part.get("local_bbox") is not None
+                            and any(abs(value) > 1e-8 for value in part["local_bbox"]["min"]))
+                        if (tilted_feature_dimension
+                                or sketch is not None and sketch.get("plane") == "XY"
+                                and (tilted_circle or tilted_arc or tilted_line or tilted_distance or tilted_angle
+                                     or tilted_orientation and all(item.get("type") in ("line", "arc", "circle")
+                                                                   for item in profile)
+                                     or tilted_cut_length)):
+                            local_projection = True
+                        else:
+                            reason = "仅参数索引：实例姿态不是可映射的局部 STEP 尺寸"
                             break
                     if (transform is not None
-                            and abs(math.remainder(transform[0], 2 * math.pi)) > 1e-8
+                            and (abs(math.remainder(transform[0], 2 * math.pi)) > 1e-8
+                                 or is_boss_dimension or is_boss_position_dimension
+                                 or is_pocket_position_dimension
+                                 or is_counterbore_position_dimension
+                                 or is_sheet_cutout_dimension
+                                 or is_shell_section_dimension
+                                 or is_shell_corner_radius
+                                 or is_shell_draft_angle
+                                 or is_opening_dimension
+                                 or is_opening_position_dimension
+                                 or is_rib_position_dimension
+                                 or is_rib_dimension
+                                 and any(abs(value) > 1e-8 for value in transform[1:]))
                             and not (is_pocket or is_pocket_radius or is_counterbore or is_sketch_cut)):
-                        reason = "仅参数索引：旋转实例上的该尺寸类型没有 STEP 映射"
-                        break
+                        local_projection = True
                     matches = [(index, solid) for index, solid in enumerate(solids)
                                if _step_solid_matches_part(solid, part)]
                     if len(matches) != 1:
@@ -1673,15 +2756,43 @@ def _step_dimension_annotations(project, step_shape):
                     if any(item[0] == solid_index for item in staged):
                         reason = "仅参数索引：多个实例映射到同一 STEP 子形状"
                         break
+                    mapping_instance, mapping_instances = instance, instances
+                    local_view = local_projection
+                    instance_rotation = _instance_location(instance, instances)
                     bbox = part["bbox"]
+                    placement = _part_instance_location(instance, instances, part, definitions)
+                    if placement is None:
+                        reason = "仅参数索引：实例局部坐标系无法确定"
+                        break
+                    if local_projection:
+                        location = placement
+                        if location is None:
+                            reason = "仅参数索引：实例层级位姿无效"
+                            break
+                        definition = definitions.get(instance.get("definition_id"), {})
+                        if (definition.get("source_part_id") is not None
+                                and (instance.get("parent_instance_id") is not None
+                                     or part.get("local_bbox") is None)):
+                            reason = "仅参数索引：带父级的参数化实例局部尺寸尚不能唯一定位"
+                            break
+                        # Match the saved world STEP first, then inspect its actual faces in source coordinates.
+                        solid = solid.moved(location.inverse)
+                        mapping_instance, mapping_instances = {}, {}
+                        transform = (0, 0, 0, 0)
+                        local_box = solid.BoundingBox()
+                        bbox = {"min": (local_box.xmin, local_box.ymin, local_box.zmin),
+                                "max": (local_box.xmax, local_box.ymax, local_box.zmax)}
                     spans = [bbox["max"][axis] - bbox["min"][axis] for axis in range(3)]
                     subshape = solid
                     subshape_kind = None
                     radius_geometry = None
                     circle_projection_direction = None
+                    sketch_projection_axis = None
                     projected_paths = None
-                    local_bbox = part.get("local_bbox") if is_pocket or is_pocket_radius or is_counterbore else None
-                    if (is_pocket or is_pocket_radius or is_counterbore) and local_bbox is None:
+                    local_bbox = (part.get("local_bbox") if is_pocket or is_pocket_position_dimension
+                                  or is_pocket_radius or is_counterbore or is_counterbore_position_dimension else None)
+                    if (is_pocket or is_pocket_position_dimension or is_pocket_radius
+                            or is_counterbore or is_counterbore_position_dimension) and local_bbox is None:
                         reason = "仅参数索引：同版 STEP 零件没有局部加工边界"
                         break
                     if is_pocket:
@@ -1699,6 +2810,34 @@ def _step_dimension_annotations(project, step_shape):
                         axis = 0 if parameter == "length" else 1
                         direction, view_name = (0, 0, 1), "俯视 / XY 腔槽底面"
                         model_size = (expected[3] - expected[0], expected[4] - expected[1])
+                    elif is_pocket_position_dimension:
+                        parameters = feature["parameters"]
+                        if _duplicate_feature(features.values(), feature,
+                                              ("x", "y", "length", "width", "depth", "corner_radius")):
+                            reason = "仅参数索引：多个腔槽特征对应同一 STEP 底面"
+                            break
+                        expected, _ = _pocket_bottom_geometry(local_bbox, parameters, transform, parameter)
+                        if _pocket_bottom_face(solid, expected, parameters) is None:
+                            reason = "仅参数索引：腔槽底面不能唯一映射到 STEP 平面"
+                            break
+                        value = parameters[parameter]
+                        if value <= 0:
+                            reason = "仅参数索引：腔槽位置尺寸不能与零件局部原点区分"
+                            break
+                        x = local_bbox["min"][0] + parameters["x"]
+                        y = local_bbox["min"][1] + parameters["y"]
+                        constraint_points = (((local_bbox["min"][0], y), (x, y)) if parameter == "x" else
+                                             ((x, local_bbox["min"][1]), (x, y)))
+                        if not math.isclose(math.dist(*constraint_points), value,
+                                            rel_tol=1e-7, abs_tol=1e-4):
+                            reason = "仅参数索引：最终 STEP 腔槽定位尺寸不能唯一恢复"
+                            break
+                        subshape = solid
+                        axis, direction = 0, (0, 0, 1)
+                        model_size = (local_bbox["max"][0] - local_bbox["min"][0],
+                                      local_bbox["max"][1] - local_bbox["min"][1])
+                        subshape_kind = f"pocket-{parameter}-position"
+                        view_name = f"俯视 / STEP 腔槽{PARAMETER_LABELS[parameter]}定位"
                     elif is_pocket_radius:
                         parameters = feature["parameters"]
                         if _duplicate_feature(features.values(), feature,
@@ -1734,7 +2873,11 @@ def _step_dimension_annotations(project, step_shape):
                             subshape = _counterbore_cylinder_face(
                                 solid, local_bbox, parameters, parameter, transform)
                         if subshape is None:
-                            reason = "仅参数索引：沉孔圆柱面不能唯一映射到 STEP 圆柱"
+                            reason = ("仅参数索引：沉孔已关闭，没有对应 STEP 圆柱面"
+                                      if (parameter in ("counterbore_diameter", "counterbore_depth")
+                                          and parameters["counterbore_diameter"] == 0
+                                          and parameters["counterbore_depth"] == 0)
+                                      else "仅参数索引：沉孔圆柱面不能唯一映射到 STEP 圆柱")
                             break
                         counterbore = parameter in ("counterbore_diameter", "counterbore_depth")
                         diameter = (parameters["counterbore_diameter"] if counterbore
@@ -1747,6 +2890,334 @@ def _step_dimension_annotations(project, step_shape):
                         axis = 0 if parameter in ("counterbore_depth", "depth") else 1
                         direction, view_name = (1, 0, 0), "侧视 / YZ 圆柱壁"
                         model_size = (axial_length, diameter)
+                    elif is_counterbore_position_dimension:
+                        parameters = feature["parameters"]
+                        if _duplicate_feature(features.values(), feature, (
+                                "x", "y", "hole_diameter", "depth", "counterbore_diameter", "counterbore_depth")):
+                            reason = "仅参数索引：多个沉孔特征对应同一 STEP 圆柱面"
+                            break
+                        hole_face = _counterbore_cylinder_face(
+                            solid, local_bbox, parameters, "hole_diameter", transform)
+                        counterbore_face = (_counterbore_cylinder_face(
+                            solid, local_bbox, parameters, "counterbore_diameter", transform)
+                            if parameters["counterbore_diameter"] > 0 else None)
+                        if hole_face is None or (parameters["counterbore_diameter"] > 0
+                                                 and counterbore_face is None):
+                            reason = (f"仅参数索引：沉孔{PARAMETER_LABELS[parameter]}不能唯一匹配 STEP 圆柱面")
+                            break
+                        value = parameters[parameter]
+                        if value <= 0:
+                            reason = "仅参数索引：沉孔位置尺寸不能与零件局部原点区分"
+                            break
+                        x = local_bbox["min"][0] + parameters["x"]
+                        y = local_bbox["min"][1] + parameters["y"]
+                        constraint_points = (((local_bbox["min"][0], y), (x, y)) if parameter == "x" else
+                                             ((x, local_bbox["min"][1]), (x, y)))
+                        if not math.isclose(math.dist(*constraint_points), value,
+                                            rel_tol=1e-7, abs_tol=1e-4):
+                            reason = "仅参数索引：最终 STEP 沉孔定位尺寸不能唯一恢复"
+                            break
+                        subshape = solid
+                        axis, direction = 0, (0, 0, 1)
+                        model_size = (local_bbox["max"][0] - local_bbox["min"][0],
+                                      local_bbox["max"][1] - local_bbox["min"][1])
+                        subshape_kind = f"counterbore-{parameter}-position"
+                        view_name = f"俯视 / STEP 沉孔{PARAMETER_LABELS[parameter]}定位"
+                    elif is_sheet_cutout_position_dimension:
+                        parameters = feature["parameters"]
+                        duplicate_parameters = (("shape", "x", "y", "length")
+                                               if parameters["shape"] == "hole" else
+                                               ("shape", "x", "y", "length", "width", "corner_radius"))
+                        if _duplicate_feature(features.values(), feature,
+                                              duplicate_parameters):
+                            reason = "仅参数索引：重复钣金孔/槽位置不能唯一对应 STEP 面"
+                            break
+                        blank_feature = next((item for item in features.values()
+                                              if item.get("type") == "sheet_blank"
+                                              and item.get("target_definition_id")
+                                              == feature.get("target_definition_id")), None)
+                        if blank_feature is None:
+                            reason = "仅参数索引：钣金孔/槽没有对应的显式平板"
+                            break
+                        mapped = _sheet_cutout_faces(solid, parameters,
+                                                     blank_feature["parameters"]["thickness"])
+                        if mapped is None:
+                            reason = "仅参数索引：钣金孔/槽边界不能唯一匹配 STEP 圆柱/平面壁"
+                            break
+                        value = parameters[parameter]
+                        if value <= 0:
+                            reason = "仅参数索引：钣金孔/槽位置尺寸不能与零件局部原点区分"
+                            break
+                        x, y = parameters["x"], parameters["y"]
+                        if parameters["shape"] == "hole":
+                            constraint_points = (((0, y), (x, y)) if parameter == "x" else
+                                                 ((x, 0), (x, y)))
+                        elif parameter == "x":
+                            transverse = y + parameters["width"] / 2
+                            constraint_points = ((0, transverse), (x, transverse))
+                        else:
+                            transverse = x + parameters["length"] / 2
+                            constraint_points = ((transverse, 0), (transverse, y))
+                        if not math.isclose(math.dist(*constraint_points), value,
+                                            rel_tol=1e-7, abs_tol=1e-4):
+                            reason = "仅参数索引：最终 STEP 钣金孔/槽定位尺寸不能唯一恢复"
+                            break
+                        box = solid.BoundingBox()
+                        subshape = solid
+                        axis, direction = 0, (0, 0, 1)
+                        model_size = (box.xlen, box.ylen)
+                        subshape_kind = f"sheet-cutout-{parameter}-position"
+                        view_name = f"俯视 / STEP 钣金孔/槽{PARAMETER_LABELS[parameter]}定位"
+                    elif is_sheet_cutout_size_dimension:
+                        parameters = feature["parameters"]
+                        duplicate_parameters = (("shape", "x", "y", "length")
+                                                if parameters["shape"] == "hole" else
+                                                ("shape", "x", "y", "length", "width", "corner_radius"))
+                        if _duplicate_feature(features.values(), feature, duplicate_parameters):
+                            reason = "仅参数索引：重复钣金孔/槽尺寸不能唯一对应 STEP 面"
+                            break
+                        blank_feature = next((item for item in features.values()
+                                              if item.get("type") == "sheet_blank"
+                                              and item.get("target_definition_id")
+                                              == feature.get("target_definition_id")), None)
+                        if blank_feature is None:
+                            reason = "仅参数索引：钣金孔/槽没有对应的显式平板"
+                            break
+                        if parameters["shape"] == "hole" and parameter == "length":
+                            mapped = _sheet_cutout_faces(
+                                solid, parameters, blank_feature["parameters"]["thickness"])
+                            if mapped is None:
+                                reason = "仅参数索引：钣金孔圆柱壁不能唯一匹配 STEP 圆柱面"
+                                break
+                            subshape, _ = mapped
+                            radius = parameters["length"] / 2
+                            constraint_points = ((parameters["x"] - radius, parameters["y"]),
+                                                 (parameters["x"] + radius, parameters["y"]))
+                            model_size = (parameters["length"], parameters["length"])
+                            subshape_kind = "sheet-cutout-hole-diameter"
+                        else:
+                            mapped = _sheet_cutout_faces(
+                                solid, parameters, blank_feature["parameters"]["thickness"])
+                            if mapped is None:
+                                reason = "仅参数索引：钣金孔/槽边界不能唯一匹配 STEP 圆柱/平面壁"
+                                break
+                            subshape, radius_geometry = mapped
+                            model_size = (parameters["length"], parameters["width"])
+                            if parameter == "corner_radius":
+                                if radius_geometry is None:
+                                    reason = "仅参数索引：钣金槽圆角不能唯一匹配 STEP 圆柱侧壁"
+                                    break
+                                subshape_kind = "sheet-cutout-corner-radius"
+                            else:
+                                if parameter == "length":
+                                    transverse = parameters["y"] + parameters["width"] / 2
+                                    constraint_points = ((parameters["x"], transverse),
+                                                         (parameters["x"] + parameters["length"], transverse))
+                                else:
+                                    transverse = parameters["x"] + parameters["length"] / 2
+                                    constraint_points = ((transverse, parameters["y"]),
+                                                         (transverse, parameters["y"] + parameters["width"]))
+                                subshape_kind = f"sheet-cutout-{parameter}"
+                        axis, direction = 0, (0, 0, 1)
+                        view_name = f"俯视 / STEP 钣金孔/槽{PARAMETER_LABELS[parameter]}"
+                    elif is_boss_position_dimension or is_boss_dimension:
+                        shell_feature = next((item for item in features.values()
+                                              if item.get("type") == "shell"), None)
+                        if shell_feature is None or shell_feature["parameters"].get("draft_angle") != 0:
+                            reason = ("仅参数索引：壳体拔模会使螺丝柱内外圆柱壁成为锥面"
+                                      if is_boss_diameter or is_boss_position_dimension else
+                                      "仅参数索引：壳体拔模会使螺丝柱侧壁成为锥面")
+                            break
+                        parameters = feature["parameters"]
+                        if is_boss_position_dimension:
+                            if _duplicate_feature(features.values(), feature, ("x", "y")):
+                                reason = "仅参数索引：重复螺丝柱位置不能唯一对应 STEP 圆柱壁"
+                                break
+                            outer_face = _boss_diameter_cylinder_face(
+                                solid, parameters, shell_feature["parameters"], "outer_diameter")
+                            hole_face = _boss_diameter_cylinder_face(
+                                solid, parameters, shell_feature["parameters"], "hole_diameter")
+                            if outer_face is None or hole_face is None:
+                                reason = (f"仅参数索引：螺丝柱{PARAMETER_LABELS[parameter]}不能唯一匹配 STEP 圆柱侧壁")
+                                break
+                            value = parameters[parameter]
+                            if value <= 0:
+                                reason = "仅参数索引：螺丝柱位置尺寸不能与坐标原点区分"
+                                break
+                            constraint_points = (((0, parameters["y"]), (parameters["x"], parameters["y"]))
+                                                 if parameter == "x" else
+                                                 ((parameters["x"], 0), (parameters["x"], parameters["y"])))
+                            if not math.isclose(math.dist(*constraint_points), value,
+                                                rel_tol=1e-7, abs_tol=1e-4):
+                                reason = "仅参数索引：最终 STEP 螺丝柱定位尺寸不能唯一恢复"
+                                break
+                            subshape = solid
+                            axis, direction = 0, (0, 0, 1)
+                            model_size = (shell_feature["parameters"]["length"],
+                                          shell_feature["parameters"]["width"])
+                            subshape_kind = f"boss-{parameter}-position"
+                            view_name = f"俯视 / STEP 螺丝柱{PARAMETER_LABELS[parameter]}定位"
+                        else:
+                            face_parameter = "outer_diameter" if is_boss_height else parameter
+                            subshape = _boss_diameter_cylinder_face(
+                                solid, parameters, shell_feature["parameters"], face_parameter)
+                            if subshape is None:
+                                reason = (f"仅参数索引：螺丝柱{PARAMETER_LABELS[parameter]}不能唯一匹配 STEP 圆柱侧壁")
+                                break
+                            axis, direction = (1 if is_boss_height else 0), (0, -1, 0)
+                            model_size = (parameters["outer_diameter"] if is_boss_height else parameters[parameter],
+                                          parameters["height"])
+                            subshape_kind = ("boss-height" if is_boss_height else
+                                             "boss-outer-diameter" if parameter == "outer_diameter" else
+                                             "boss-hole-diameter")
+                            view_name = f"侧视 / STEP 螺丝柱{PARAMETER_LABELS[parameter]}"
+                    elif is_shell_section_dimension:
+                        mapped = _shell_section_dimension(solid, feature["parameters"], parameter)
+                        if mapped is None:
+                            reason = f"仅参数索引：最终 STEP 截面不能唯一匹配壳体{PARAMETER_LABELS[parameter]}"
+                            break
+                        subshape, constraint_points, projected_paths, model_size = mapped
+                        axis, direction = 0, (1, 0, 0)
+                        subshape_kind = ("shell-wall-thickness" if parameter == "wall_thickness"
+                                         else "shell-floor-thickness")
+                        view_name = "剖视 / STEP 壳体中截面"
+                    elif is_shell_draft_angle:
+                        mapped = _shell_section_dimension(solid, feature["parameters"], parameter)
+                        if mapped is None:
+                            reason = "仅参数索引：最终 STEP 外壳斜线不能在多位置截面中唯一匹配"
+                            break
+                        subshape, angle_geometry, projected_paths, model_size = mapped
+                        axis, direction = 0, (1, 0, 0)
+                        subshape_kind = "shell-draft-angle"
+                        view_name = "剖视 / STEP 壳体外壁拔模角"
+                    elif is_shell_corner_radius:
+                        if feature["parameters"].get("draft_angle", 0) != 0:
+                            reason = "仅参数索引：壳体拔模会使外圆角壁成为锥面"
+                            break
+                        mapped = _shell_corner_radius_faces(solid, feature["parameters"])
+                        if mapped is None:
+                            reason = "仅参数索引：壳体外圆角不能唯一匹配 STEP 圆柱面"
+                            break
+                        subshape, radius_geometry = mapped
+                        axis, direction = 0, (0, 0, 1)
+                        parameters = feature["parameters"]
+                        model_size = (parameters["length"], parameters["width"])
+                        subshape_kind = "shell-corner-radius"
+                        view_name = "俯视 / STEP 壳体外圆角"
+                    elif is_rib_dimension or is_rib_position_dimension:
+                        shell_feature = next((item for item in features.values()
+                                              if item.get("type") == "shell"), None)
+                        if shell_feature is None or shell_feature["parameters"].get("draft_angle") != 0:
+                            reason = "仅参数索引：壳体拔模会使筋肋侧壁倾斜"
+                            break
+                        if _duplicate_feature(features.values(), feature,
+                                              ("x", "y", "length", "thickness", "height", "axis")):
+                            reason = "仅参数索引：重复筋肋会重复认领 STEP 平面侧壁"
+                            break
+                        parameters = feature["parameters"]
+                        if is_rib_position_dimension:
+                            if _rib_dimension_side_faces(solid, parameters, shell_feature["parameters"],
+                                                         "thickness") is None:
+                                reason = (f"仅参数索引：筋肋{PARAMETER_LABELS[parameter]}对应的 STEP "
+                                          "顶面边界不能唯一匹配")
+                                break
+                            value = parameters[parameter]
+                            if value <= 0:
+                                reason = "仅参数索引：筋肋位置尺寸不能与坐标原点区分"
+                                break
+                            if parameter == "x":
+                                transverse = (parameters["y"] + parameters["thickness"] / 2
+                                              if parameters["axis"] == "x" else
+                                              parameters["y"] + parameters["length"] / 2)
+                                constraint_points = ((0, transverse), (parameters["x"], transverse))
+                            else:
+                                transverse = (parameters["x"] + parameters["length"] / 2
+                                              if parameters["axis"] == "x" else
+                                              parameters["x"] + parameters["thickness"] / 2)
+                                constraint_points = ((transverse, 0), (transverse, parameters["y"]))
+                            if not math.isclose(math.dist(*constraint_points), value,
+                                                rel_tol=1e-7, abs_tol=1e-4):
+                                reason = "仅参数索引：最终 STEP 筋肋定位尺寸不能唯一恢复"
+                                break
+                            subshape = solid
+                            axis, direction = 0, (0, 0, 1)
+                            model_size = (shell_feature["parameters"]["length"],
+                                          shell_feature["parameters"]["width"])
+                            subshape_kind = f"rib-{parameter}-position"
+                            view_name = f"俯视 / STEP 筋肋{PARAMETER_LABELS[parameter]}定位"
+                        else:
+                            subshape = _rib_dimension_side_faces(solid, parameters,
+                                                                 shell_feature["parameters"], parameter)
+                        if subshape is None:
+                            reason = (f"仅参数索引：筋肋{PARAMETER_LABELS[parameter]}对应的 STEP "
+                                      "平面侧壁不能唯一匹配")
+                            break
+                        if not is_rib_position_dimension:
+                            if parameter == "thickness":
+                                model_size = ((parameters["length"], parameters["thickness"])
+                                              if parameters["axis"] == "x" else
+                                              (parameters["thickness"], parameters["length"]))
+                                axis = 1 if parameters["axis"] == "x" else 0
+                                direction = (0, 0, 1)
+                                subshape_kind = "rib-thickness"
+                                view_name = "俯视 / STEP 筋肋厚度"
+                            else:
+                                axis = 0 if parameter == "length" else 1
+                                direction = (0, -1, 0) if parameters["axis"] == "x" else (-1, 0, 0)
+                                model_size = (parameters["length"], parameters["height"])
+                                subshape_kind = f"rib-{parameter}"
+                                view_name = f"侧视 / STEP 筋肋{PARAMETER_LABELS[parameter]}"
+                    elif is_opening_dimension:
+                        shell_feature = next((item for item in features.values()
+                                              if item.get("type") == "shell"), None)
+                        if shell_feature is None:
+                            reason = "仅参数索引：开口没有对应的壳体参数"
+                            break
+                        subshape = _opening_dimension_side_faces(
+                            solid, feature["parameters"], shell_feature["parameters"])
+                        if subshape is None:
+                            reason = (f"仅参数索引：开口{PARAMETER_LABELS[parameter]}对应的 STEP "
+                                      "平面侧壁不能唯一匹配")
+                            break
+                        parameters = feature["parameters"]
+                        axis = 0 if parameter == "width" else 1
+                        direction = (0, -1, 0) if parameters["side"] == "front" else (0, 1, 0)
+                        model_size = (parameters["width"], parameters["height"])
+                        subshape_kind = f"opening-{parameter}"
+                        view_name = f"正视 / STEP 开口{PARAMETER_LABELS[parameter]}"
+                    elif is_opening_position_dimension:
+                        shell_feature = next((item for item in features.values()
+                                              if item.get("type") == "shell"), None)
+                        parameters = feature["parameters"]
+                        if (shell_feature is None
+                                or _opening_dimension_side_faces(solid, parameters,
+                                                                 shell_feature["parameters"]) is None):
+                            reason = (f"仅参数索引：开口{PARAMETER_LABELS[parameter]}对应的 STEP "
+                                      "边界不能唯一匹配")
+                            break
+                        value = parameters[parameter]
+                        if value <= 0:
+                            reason = "仅参数索引：开口位置尺寸不能与坐标原点区分"
+                            break
+                        if parameter == "x":
+                            constraint_points = ((0, parameters["z"]), (parameters["x"], parameters["z"]))
+                            axis = 0
+                        else:
+                            constraint_points = ((parameters["x"] + parameters["width"] / 2, 0),
+                                                 (parameters["x"] + parameters["width"] / 2,
+                                                  parameters["z"]))
+                            axis = 1
+                        if not math.isclose(math.dist(*constraint_points), value,
+                                            rel_tol=1e-7, abs_tol=1e-4):
+                            reason = "仅参数索引：最终 STEP 开口位置尺寸不能唯一恢复"
+                            break
+                        subshape = solid
+                        direction = ((0, -1, 0) if parameters["side"] == "front"
+                                     else (0, 1, 0))
+                        model_size = (shell_feature["parameters"]["length"],
+                                      shell_feature["parameters"]["height"])
+                        subshape_kind = f"opening-{parameter}-position"
+                        view_name = f"正视 / STEP 开口{PARAMETER_LABELS[parameter]}定位"
                     elif is_sketch_cut:
                         sketch = sketches.get(feature["parameters"]["sketch_id"])
                         if sketch is None:
@@ -1758,12 +3229,15 @@ def _step_dimension_annotations(project, step_shape):
                         if sketch_constraint is not None:
                             if sketch_constraint.get("kind") == "length":
                                 faces = _sketch_rectangle_faces(solid, feature, sketch,
-                                                                instances.get(part.get("part_id"), {}), instances)
+                                                                mapping_instance, mapping_instances)
                                 entity = next((item for item in sketch["entities"]
                                                if item["entity_id"] == sketch_constraint["entity_ids"][0]), None)
                                 if faces is not None and entity is not None and entity.get("type") == "line":
+                                    if _duplicate_profile_feature(features.values(), sketches, feature):
+                                        reason = "仅参数索引：不同草图引用同一 STEP 多边形侧壁"
+                                        break
                                     subshape = cq.Compound.makeCompound(faces)
-                                    transform = _instance_transform(instances.get(part.get("part_id"), {}), instances)
+                                    transform = _instance_transform(mapping_instance, mapping_instances)
                                     world_points = _sketch_rectangle_world_points(sketch, transform)
                                     xs_profile, ys_profile = [point[0] for point in world_points], [point[1] for point in world_points]
                                     model_size = (max(xs_profile) - min(xs_profile),
@@ -1787,31 +3261,40 @@ def _step_dimension_annotations(project, step_shape):
                                         reason = "仅参数索引：不同草图引用同一 STEP 多边形侧壁"
                                         break
                                     mapped = _sketch_polygon_line_face(
-                                        solid, feature, sketch, instances.get(part.get("part_id"), {}),
-                                        instances, sketch_constraint)
+                                        solid, feature, sketch, mapping_instance,
+                                        mapping_instances, sketch_constraint)
                                     if mapped is None:
                                         reason = "仅参数索引：多边形边长不能唯一映射到 STEP 直壁"
                                         break
                                     subshape, model_size, direction, projected_paths = mapped
                                     axis = 0
                                     subshape_kind = "sketch-polygon-line-length"
-                                    view_name = ("倾斜侧视 / STEP 多边形直壁长度" if transform is None
-                                                 else "侧视 / STEP 多边形直壁长度")
+                                    view_name = (f"沿切削轴 / {sketch['plane']} 多边形单边长度"
+                                                 if sketch["plane"] != "XY" else
+                                                 "倾斜侧视 / STEP 多边形直壁长度" if transform is None else
+                                                 "侧视 / STEP 多边形直壁长度")
                             elif sketch_constraint.get("kind") == "radius":
                                 entity = next((item for item in sketch["entities"]
                                                if item["entity_id"] == sketch_constraint["entity_ids"][0]), None)
                                 if entity is not None and entity.get("type") == "circle":
                                     profile = [item for item in sketch["entities"] if not item.get("construction")]
                                     if len(profile) == 1:
-                                        subshape = _sketch_hole_face(solid, feature, sketch,
-                                                                     instances.get(part.get("part_id"), {}), instances)
+                                        if _duplicate_profile_feature(features.values(), sketches, feature):
+                                            reason = "仅参数索引：不同草图引用同一 STEP 圆孔切削侧壁"
+                                            break
+                                        mapped = _sketch_hole_face(solid, feature, sketch,
+                                                                   mapping_instance, mapping_instances)
+                                        if mapped is not None:
+                                            subshape, circle_projection_direction, sketch_projection_axis = mapped
+                                        else:
+                                            subshape = None
                                     else:
                                         if _duplicate_profile_feature(features.values(), sketches, feature):
                                             reason = "仅参数索引：不同草图引用同一 STEP 多圆切削侧壁"
                                             break
                                         mapped = _sketch_multiwire_circle_radius_face(
-                                            solid, feature, sketch, instances.get(part.get("part_id"), {}),
-                                            instances, sketch_constraint)
+                                            solid, feature, sketch, mapping_instance,
+                                            mapping_instances, sketch_constraint)
                                         if mapped is None:
                                             reason = "仅参数索引：圆 entity ID 的半径与 STEP 圆柱不能唯一匹配"
                                             break
@@ -1821,39 +3304,66 @@ def _step_dimension_annotations(project, step_shape):
                                         reason = "仅参数索引：圆半径、位置和轴向范围不能唯一匹配 STEP 圆柱"
                                         break
                                     model_size = (2 * value, 2 * value)
-                                    view_name, subshape_kind = "俯视 / XY 草图圆半径", "sketch-hole-radius"
+                                    view_name, subshape_kind = (
+                                        f"俯视 / {sketch['plane']} 草图圆半径" if sketch["plane"] == "XY" else
+                                        f"沿切削轴 / {sketch['plane']} 草图圆半径", "sketch-hole-radius")
                                 elif entity is not None and entity.get("type") == "arc" and feature.get("type") == "cut":
+                                    if _duplicate_profile_feature(features.values(), sketches, feature):
+                                        reason = "仅参数索引：不同草图引用同一 STEP 侧壁"
+                                        break
                                     mapped = _sketch_arc_cylinder_face(
-                                        solid, feature, sketch, instances.get(part.get("part_id"), {}),
-                                        instances, sketch_constraint)
+                                        solid, feature, sketch, mapping_instance,
+                                        mapping_instances, sketch_constraint)
                                     if mapped is None:
                                         reason = "仅参数索引：圆弧中心、半径、扫角和轴向范围不能唯一匹配 STEP 圆柱面"
                                         break
                                     subshape, arc_geometry, model_size = mapped
                                     radius_geometry = (*arc_geometry[:3], arc_geometry[3] + arc_geometry[4] / 2)
-                                    view_name, subshape_kind = "俯视 / XY 草图圆弧半径", "sketch-arc-radius"
+                                    if sketch["plane"] != "XY":
+                                        view_shape = _sketch_plane_view_shape(
+                                            subshape, sketch["plane"],
+                                            _instance_transform(mapping_instance, mapping_instances))
+                                        projected_paths = _projected_paths(view_shape, (0, 0, 1))
+                                        view_name = f"沿切削轴 / {sketch['plane']} 草图圆弧半径"
+                                    else:
+                                        view_name = "俯视 / XY 草图圆弧半径"
+                                    subshape_kind = "sketch-arc-radius"
                                 else:
                                     reason = "仅参数索引：半径约束不是当前支持的圆或圆弧"
                                     break
                                 axis, direction = 0, circle_projection_direction or (0, 0, 1)
                                 if abs(direction[2]) < 1 - 1e-7:
-                                    view_name = "沿切削轴 / XY 草图圆半径"
+                                    view_name = f"沿切削轴 / {sketch['plane']} 草图圆半径"
                             elif sketch_constraint.get("kind") == "arc_angle":
+                                if _duplicate_profile_feature(features.values(), sketches, feature):
+                                    reason = "仅参数索引：不同草图引用同一 STEP 侧壁"
+                                    break
                                 mapped = _sketch_arc_cylinder_face(
-                                    solid, feature, sketch, instances.get(part.get("part_id"), {}),
-                                    instances, sketch_constraint)
+                                    solid, feature, sketch, mapping_instance,
+                                    mapping_instances, sketch_constraint)
                                 if mapped is None:
                                     reason = "仅参数索引：圆弧端点、扫角、半径和轴向范围不能唯一匹配 STEP 圆柱面"
                                     break
                                 subshape, arc_geometry, model_size = mapped
                                 axis, direction = 0, (0, 0, 1)
-                                view_name, subshape_kind = "俯视 / XY 草图圆弧角度", "sketch-arc-angle"
+                                if sketch["plane"] != "XY":
+                                    view_shape = _sketch_plane_view_shape(
+                                        subshape, sketch["plane"],
+                                        _instance_transform(mapping_instance, mapping_instances))
+                                    projected_paths = _projected_paths(view_shape, (0, 0, 1))
+                                    view_name = f"沿切削轴 / {sketch['plane']} 草图圆弧角度"
+                                else:
+                                    view_name = "俯视 / XY 草图圆弧角度"
+                                subshape_kind = "sketch-arc-angle"
                             elif sketch_constraint.get("kind") == "orientation":
                                 faces = _sketch_rectangle_faces(solid, feature, sketch,
-                                                                instances.get(part.get("part_id"), {}), instances)
+                                                                mapping_instance, mapping_instances)
                                 orientation = _sketch_orientation_geometry(sketch, sketch_constraint)
-                                transform = _instance_transform(instances.get(part.get("part_id"), {}), instances)
+                                transform = _instance_transform(mapping_instance, mapping_instances)
                                 if faces is not None and orientation is not None and transform is not None:
+                                    if _duplicate_profile_feature(features.values(), sketches, feature):
+                                        reason = "仅参数索引：不同草图引用同一 STEP 多边形方向轮廓"
+                                        break
                                     subshape = cq.Compound.makeCompound(faces)
                                     world_points = _sketch_rectangle_world_points(sketch, transform)
                                     xs_profile, ys_profile = [point[0] for point in world_points], [point[1] for point in world_points]
@@ -1865,27 +3375,35 @@ def _step_dimension_annotations(project, step_shape):
                                         reason = "仅参数索引：不同草图引用同一 STEP 多边形方向轮廓"
                                         break
                                     mapped = _sketch_polygon_orientation_faces(
-                                        solid, feature, sketch, instances.get(part.get("part_id"), {}),
-                                        instances, sketch_constraint)
-                                    if mapped is None or transform is None:
+                                        solid, feature, sketch, mapping_instance,
+                                        mapping_instances, sketch_constraint)
+                                    if mapped is None:
                                         reason = "仅参数索引：多边形方向线不能唯一匹配 solver 边和 STEP 侧壁"
                                         break
-                                    subshape, orientation, model_size = mapped
+                                    subshape, orientation, model_size, projected_paths = mapped
                                     subshape_kind = "sketch-polygon-orientation"
                                 line_start, line_end, degrees = orientation
-                                origin = sketch.get("origin", [0, 0, 0])
-                                cx, cy, _ = _instance_point((origin[0] + line_start[0],
-                                                             origin[1] + line_start[1], origin[2]), transform)
                                 radius = math.dist(line_start, line_end) * 0.3
-                                orientation_geometry = (cx, cy, radius, transform[0], math.radians(degrees))
+                                if local_view:
+                                    orientation_geometry = (line_start[0], line_start[1], radius,
+                                                            0, math.radians(degrees))
+                                    view_name = "俯视 / XY 多边形方向角"
+                                else:
+                                    origin = sketch.get("origin", [0, 0, 0])
+                                    cx, cy, _ = _instance_point((origin[0] + line_start[0],
+                                                                 origin[1] + line_start[1], origin[2]), transform)
+                                    orientation_geometry = (cx, cy, radius, transform[0], math.radians(degrees))
+                                    view_name = "俯视 / XY 草图方向角"
                                 axis, direction = 0, (0, 0, 1)
-                                view_name = "俯视 / XY 草图方向角"
                             elif sketch_constraint.get("kind") == "distance":
                                 faces = _sketch_rectangle_faces(solid, feature, sketch,
-                                                                instances.get(part.get("part_id"), {}), instances)
+                                                                mapping_instance, mapping_instances)
                                 points = _sketch_distance_points(sketch, sketch_constraint)
-                                transform = _instance_transform(instances.get(part.get("part_id"), {}), instances)
+                                transform = _instance_transform(mapping_instance, mapping_instances)
                                 if faces is not None and points is not None and transform is not None:
+                                    if _duplicate_profile_feature(features.values(), sketches, feature):
+                                        reason = "仅参数索引：不同草图引用同一 STEP 多边形定位轮廓"
+                                        break
                                     subshape = cq.Compound.makeCompound(faces)
                                     origin = sketch.get("origin", [0, 0, 0])
                                     constraint_points = tuple(_instance_point((origin[0] + point[0],
@@ -1903,20 +3421,25 @@ def _step_dimension_annotations(project, step_shape):
                                         reason = "仅参数索引：不同草图引用同一 STEP 多边形定位轮廓"
                                         break
                                     mapped = _sketch_polygon_distance_faces(
-                                        solid, feature, sketch, instances.get(part.get("part_id"), {}),
-                                        instances, sketch_constraint)
+                                        solid, feature, sketch, mapping_instance,
+                                        mapping_instances, sketch_constraint)
                                     if mapped is None:
                                         reason = "仅参数索引：多边形定位点或 STEP 侧壁不能唯一映射"
                                         break
                                     subshape, constraint_points, model_size = mapped
                                     axis, direction = 0, (0, 0, 1)
-                                    view_name, subshape_kind = "俯视 / XY 多边形定位间距", "sketch-polygon-distance"
+                                    view_name = ("俯视 / XY 多边形定位间距" if local_view
+                                                 else "俯视 / XY 多边形定位间距")
+                                    subshape_kind = "sketch-polygon-distance"
                             elif sketch_constraint.get("kind") == "angle":
                                 faces = _sketch_rectangle_faces(solid, feature, sketch,
-                                                                instances.get(part.get("part_id"), {}), instances)
+                                                                mapping_instance, mapping_instances)
                                 angle_geometry = _sketch_angle_geometry(sketch, sketch_constraint)
-                                transform = _instance_transform(instances.get(part.get("part_id"), {}), instances)
+                                transform = _instance_transform(mapping_instance, mapping_instances)
                                 if faces is not None and angle_geometry is not None and transform is not None:
+                                    if _duplicate_profile_feature(features.values(), sketches, feature):
+                                        reason = "仅参数索引：不同草图引用同一 STEP 多边形角度轮廓"
+                                        break
                                     subshape = cq.Compound.makeCompound(faces)
                                     origin = sketch.get("origin", [0, 0, 0])
                                     angle_geometry = tuple(_instance_point((origin[0] + point[0],
@@ -1933,15 +3456,16 @@ def _step_dimension_annotations(project, step_shape):
                                         reason = "仅参数索引：不同草图引用同一 STEP 多边形角度轮廓"
                                         break
                                     mapped = _sketch_polygon_angle_faces(
-                                        solid, feature, sketch, instances.get(part.get("part_id"), {}),
-                                        instances, sketch_constraint)
+                                        solid, feature, sketch, mapping_instance,
+                                        mapping_instances, sketch_constraint)
                                     if mapped is None:
                                         reason = "仅参数索引：多边形夹角两直壁/共用顶点不能唯一映射到 STEP"
                                         break
                                     subshape, angle_geometry, model_size = mapped
                                     subshape_kind = "sketch-polygon-angle"
                                 axis, direction = 0, (0, 0, 1)
-                                view_name = "俯视 / XY 草图角度"
+                                view_name = ("俯视 / XY 草图角度" if local_view
+                                             else "俯视 / XY 草图角度")
                             else:
                                 reason = "仅参数索引：草图约束不能映射到当前支持的 STEP 子形状"
                                 break
@@ -1958,7 +3482,7 @@ def _step_dimension_annotations(project, step_shape):
                                 from .sketch_solver import solve_sketch
                                 solved = solve_sketch(sketch, return_entity_edges=True)
                                 mapped_multiwire = _sketch_multiwire_cut_faces(
-                                    solid, feature, sketch, instances.get(part.get("part_id"), {}), instances, solved)
+                                    solid, feature, sketch, mapping_instance, mapping_instances, solved)
                             if mapped_multiwire is not None:
                                 if mapped_multiwire[1] is None:
                                     reason = "仅参数索引：多 wire 轮廓不能逐边唯一映射到 STEP 侧壁"
@@ -1966,13 +3490,24 @@ def _step_dimension_annotations(project, step_shape):
                                 if _duplicate_profile_feature(features.values(), sketches, feature):
                                     reason = "仅参数索引：不同草图引用同一 STEP 多轮廓切削侧壁"
                                     break
-                                subshape, model_size = mapped_multiwire[1]
+                                subshape, model_size, projected_paths = mapped_multiwire[1]
                                 subshape_kind = ("sketch-polygon-cut" if profile_types == {"line"}
                                                  else "sketch-multiwire-cut")
-                                view_name = "侧视 / YZ 多轮廓切削壁"
+                                if sketch["plane"] == "XY":
+                                    view_name = "侧视 / YZ 多轮廓切削壁"
+                                else:
+                                    view_name = f"沿切削轴 / {sketch['plane']} 多轮廓切削壁"
                             else:
-                                subshape = _sketch_hole_face(solid, feature, sketch,
-                                                             instances.get(part.get("part_id"), {}), instances)
+                                if (profile_types == {"circle"} and len(profile_entities) == 1
+                                        and _duplicate_profile_feature(features.values(), sketches, feature)):
+                                    reason = "仅参数索引：不同草图引用同一 STEP 圆孔切削侧壁"
+                                    break
+                                mapped = _sketch_hole_face(solid, feature, sketch,
+                                                           mapping_instance, mapping_instances)
+                                if mapped is not None:
+                                    subshape, _, sketch_projection_axis = mapped
+                                else:
+                                    subshape = None
                         if sketch_constraint is None and subshape_kind is not None:
                             pass
                         elif sketch_constraint is None and subshape is not None:
@@ -1982,36 +3517,49 @@ def _step_dimension_annotations(project, step_shape):
                                            if item.get("kind") == "radius"), circle["radius"])
                             model_size = (feature["parameters"]["length"], 2 * radius)
                             subshape_kind = "sketch-hole-wall"
-                            view_name = "侧视 / YZ 圆孔壁"
+                            view_name = {"XY": "侧视 / YZ 圆孔壁", "XZ": "侧视 / YZ 圆孔壁",
+                                         "YZ": "正视 / XZ 圆孔壁"}[sketch["plane"]]
                         elif (sketch_constraint is None
                               and sum(item.get("type") == "arc" and not item.get("construction")
                                       for item in sketch["entities"]) == 2):
                             if _duplicate_profile_feature(features.values(), sketches, feature):
-                                reason = "仅参数索引：不同草图引用同一 STEP 胶囊槽切削侧壁"
+                                reason = "仅参数索引：不同草图引用同一 STEP 双弧轮廓侧壁"
                                 break
                             mapped = _sketch_capsule_cut_faces(
-                                solid, feature, sketch, instances.get(part.get("part_id"), {}), instances)
+                                solid, feature, sketch, mapping_instance, mapping_instances)
                             if mapped is None:
-                                reason = "仅参数索引：胶囊槽弧壁和直壁不能唯一映射到 STEP"
+                                reason = "仅参数索引：双弧双线曲线切削不能唯一映射到 STEP 侧壁"
                                 break
                             subshape, model_size = mapped
                             subshape_kind = "sketch-capsule-cut"
-                            view_name = "侧视 / YZ 胶囊槽切削壁"
+                            if sketch["plane"] == "XY":
+                                view_name = "侧视 / YZ 胶囊槽切削壁"
+                            else:
+                                view_shape = _sketch_plane_view_shape(subshape, sketch["plane"], transform)
+                                projected_paths = _projected_paths(view_shape, (1, 0, 0))
+                                view_name = f"沿切削轴 / {sketch['plane']} 胶囊槽切削壁"
                         elif (sketch_constraint is None
                               and any(item.get("type") == "arc" and not item.get("construction")
                                       for item in sketch["entities"])):
+                            if _duplicate_profile_feature(features.values(), sketches, feature):
+                                reason = "仅参数索引：不同草图引用同一 STEP 侧壁"
+                                break
                             mapped = _sketch_arc_chord_side_faces(
-                                solid, feature, sketch, instances.get(part.get("part_id"), {}), instances)
+                                solid, feature, sketch, mapping_instance, mapping_instances)
                             if mapped is None:
                                 reason = "仅参数索引：圆弧和弦线不能唯一映射到 STEP 切削侧壁"
                                 break
                             subshape, model_size = mapped
                             subshape_kind = "sketch-arc-cut"
-                            view_name = "侧视 / YZ 圆弧切削壁"
+                            view_name = ("侧视 / YZ 圆弧切削壁" if sketch["plane"] in ("XY", "XZ")
+                                         else "正视 / XZ 圆弧切削壁")
                         elif sketch_constraint is None:
                             faces = _sketch_rectangle_faces(solid, feature, sketch,
-                                                            instances.get(part.get("part_id"), {}), instances)
+                                                            mapping_instance, mapping_instances)
                             if faces is not None:
+                                if _duplicate_profile_feature(features.values(), sketches, feature):
+                                    reason = "仅参数索引：不同草图引用同一 STEP 多边形切削侧壁"
+                                    break
                                 y_values = [point[1] for item in sketch["entities"]
                                             if item.get("type") == "line" and not item.get("construction")
                                             for point in (item["start"], item["end"])]
@@ -2023,18 +3571,20 @@ def _step_dimension_annotations(project, step_shape):
                                     reason = "仅参数索引：不同草图引用同一 STEP 多边形切削侧壁"
                                     break
                                 mapped = _sketch_polygon_faces(
-                                    solid, feature, sketch, instances.get(part.get("part_id"), {}), instances)
+                                    solid, feature, sketch, mapping_instance, mapping_instances)
                                 if mapped is None:
                                     reason = "仅参数索引：草图切削不能唯一映射到 STEP 圆柱或多边形直壁"
                                     break
                                 faces, profile_width = mapped
                                 model_size = (feature["parameters"]["length"], profile_width)
                                 subshape_kind = "sketch-polygon-cut"
-                                view_name = "侧视 / YZ 多边形切削壁"
+                                view_name = ("侧视 / YZ 多边形切削壁" if sketch["plane"] == "XY"
+                                             else f"沿切削轴 / {sketch['plane']} 多边形切削壁")
                             subshape = cq.Compound.makeCompound(faces)
                         if sketch_constraint is None:
                             axis = 0
-                            direction = (math.cos(transform[0]), math.sin(transform[0]), 0)
+                            direction = (sketch_projection_axis
+                                         or _sketch_plane_axes(sketch["plane"], transform[0])[0])
                     else:
                         matching_axes = [axis for axis, span in enumerate(spans)
                                          if math.isclose(span, value, rel_tol=1e-7, abs_tol=1e-4)]
@@ -2052,7 +3602,7 @@ def _step_dimension_annotations(project, step_shape):
                         subshape = (subshape.translate((-transform[1], -transform[2], -transform[3]))
                                     .rotate((0, 0, 0), (0, 0, 1), -math.degrees(transform[0])))
                         if sketch_constraint is None:
-                            direction = (1, 0, 0)
+                            direction = _sketch_plane_axes(sketch["plane"])[0]
                     try:
                         paths = projected_paths or _projected_paths(subshape, direction)
                     except ValueError:
@@ -2067,7 +3617,11 @@ def _step_dimension_annotations(project, step_shape):
                         break
                     projection_ratio = (max(xs) - min(xs)) / (max(ys) - min(ys))
                     model_ratio = model_size[0] / model_size[1]
-                    if (subshape_kind == "sketch-polygon-line-length"
+                    if (subshape_kind in ("sketch-polygon-line-length", "sketch-multiwire-cut",
+                                          "boss-outer-diameter", "boss-hole-diameter", "boss-height",
+                                          "rib-length", "rib-height", "rib-thickness", "opening-width", "opening-height",
+                                          "opening-x-position", "opening-z-position", "sketch-hole-wall", "sketch-arc-cut",
+                                          "sketch-polygon-cut")
                             and math.isclose(projection_ratio, 1 / model_ratio,
                                              rel_tol=0.03, abs_tol=0.02)):
                         paths = [[(y, x) for x, y in path] for path in paths]
@@ -2078,16 +3632,26 @@ def _step_dimension_annotations(project, step_shape):
                         reason = (f"仅参数索引：STEP 投影视图与外形尺寸不一致"
                                   f"（投影宽高比 {projection_ratio:.6g}，预期 {model_ratio:.6g}）")
                         break
+                    if local_projection and not view_name.startswith(("零件局部坐标 / ", "倾斜", "沿切削轴")):
+                        view_name = "零件局部坐标 / " + view_name
                     staged.append((solid_index, {
                         "annotation": projection_annotation, "feature": feature, "part": part,
                         "sketch_constraint": sketch_constraint,
-                        **({"constraint_points": constraint_points} if is_pocket
+                        **({"constraint_points": constraint_points} if is_pocket or is_pocket_position_dimension
+                           or is_counterbore_position_dimension
+                           or is_sheet_cutout_dimension and parameter != "corner_radius"
+                           or is_shell_section_dimension
+                           or is_boss_position_dimension
+                           or is_rib_position_dimension
+                           or is_opening_position_dimension
                            or sketch_constraint is not None
                            and (sketch_constraint.get("kind") == "distance"
                                 or subshape_kind == "sketch-rect-length") else {}),
                         **({"angle_geometry": angle_geometry} if sketch_constraint is not None
-                           and sketch_constraint.get("kind") == "angle" else {}),
-                        **({"radius_geometry": radius_geometry} if is_pocket_radius or
+                           and sketch_constraint.get("kind") == "angle" or is_shell_draft_angle
+                           else {}),
+                        **({"radius_geometry": radius_geometry} if is_pocket_radius or is_shell_corner_radius
+                           or is_sheet_cutout_size_dimension and parameter == "corner_radius" or
                            sketch_constraint is not None and sketch_constraint.get("kind") == "radius"
                            and subshape_kind in ("sketch-arc-radius", "sketch-hole-radius") else {}),
                         **({"arc_geometry": arc_geometry} if sketch_constraint is not None
@@ -2100,7 +3664,11 @@ def _step_dimension_annotations(project, step_shape):
                                            "pocket-bottom" if is_pocket else
                                            "counterbore-depth" if is_counterbore and parameter == "depth" else
                                            "counterbore-cylinder" if is_counterbore else
-                                           subshape_kind if is_sketch_cut else "part-solid"),
+                                           subshape_kind if is_sketch_cut or is_boss_dimension or is_shell_section_dimension or is_shell_corner_radius or is_rib_dimension
+                                           or is_pocket_position_dimension or is_counterbore_position_dimension
+                                           or is_sheet_cutout_dimension
+                                           or is_boss_position_dimension or is_shell_draft_angle or is_rib_position_dimension or is_opening_dimension
+                                           or is_opening_position_dimension else "part-solid"),
                     }))
                 else:
                     candidates = [item[1] for item in staged]
@@ -2112,10 +3680,10 @@ def _step_dimension_annotations(project, step_shape):
     return pages, statuses
 
 
-def _feature_detail_pages(project):
+def _feature_detail_pages(project, step_shape=None):
     part_names = _feature_part_names(project)
-    definition_names = {item["definition_id"]: item["name"]
-                        for item in project.get("part_definitions", [])}
+    definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
+    definition_names = {key: item["name"] for key, item in definitions.items()}
     features = project.get("features", [])
     shell = next((item.get("parameters", {}) for item in features if item.get("type") == "shell"), {})
     pages = []
@@ -2217,6 +3785,29 @@ def _feature_detail_pages(project):
                 }, f"L {p['length']:g} mm", f"W {p['width']:g} mm")]
             location = (f"展开毛坯坐标：X {p['x']:g}，Y {p['y']:g} mm；"
                         f"最小边距 {p['min_edge_distance']:g} mm。")
+        if not views:
+            owner_parts = [part for part in (project.get("geometry") or {}).get("parts", [])
+                           if feature.get("feature_id") in part.get("feature_ids", [])]
+            views = [view("来源索引", "step-reference", 10, 10, {})]
+            location = "当前特征参数、依赖与草图来源见索引；无法唯一定位时不推断中间曲面或尺寸。"
+            if step_shape is not None and owner_parts:
+                part = owner_parts[0]
+                matches = [solid for solid in step_shape.Solids() if _step_solid_matches_part(solid, part)]
+                instances = {item["instance_id"]: item for item in project.get("instances", [])}
+                location_transform = _part_instance_location(
+                    instances.get(part.get("part_id"), {}), instances, part, definitions)
+                if len(matches) == 1 and location_transform is not None:
+                    solid = matches[0].moved(location_transform.inverse)
+                    box = solid.BoundingBox()
+                    spans = (box.xlen, box.ylen, box.zlen)
+                    views = []
+                    for title, direction, axes in (("局部 XY 最终 STEP", (0, 0, 1), (0, 1)),
+                                                   ("局部 XZ 最终 STEP", (0, -1, 0), (0, 2))):
+                        paths = _projected_paths(solid, direction)
+                        views.append(view(title, "step", spans[axes[0]], spans[axes[1]], {"paths": paths},
+                                          f"外形 {'XYZ'[axes[0]]} {spans[axes[0]]:g} mm",
+                                          f"外形 {'XYZ'[axes[1]]} {spans[axes[1]]:g} mm"))
+                    location = "所属零件的最终 STEP 局部视图与外形尺寸；不是特征中间状态，也不推断曲面尺寸。"
         if views:
             owners = part_names.get(feature.get("feature_id"), [])
             target_name = definition_names.get(feature.get("target_definition_id"))
@@ -2239,6 +3830,11 @@ def _dimension_line(ax, start, end, label, font, offset=(0, 0)):
 def _detail_limits(spec, scale):
     w, h = spec["width"] * scale, spec["height"] * scale
     span = max(w, h, 1)
+    if spec["kind"] == "step":
+        points = [point for path in spec["data"]["paths"] for point in path]
+        xs, ys = [point[0] * scale for point in points], [point[1] * scale for point in points]
+        return ((min(xs) - span * 0.15, max(xs) + span * 0.2),
+                (min(ys) - span * 0.3, max(ys) + span * 0.2))
     if spec["kind"] == "circles":
         outer = max(item[0] for item in spec["data"]["circles"]) * scale / 2
         margin = outer * 1.8
@@ -2255,7 +3851,16 @@ def _draw_feature_detail(ax, spec, scale, font):
     data = spec["data"]
     w, h = width * scale, height * scale
     span = max(w, h, 1)
-    if spec["kind"] in ("rect", "rounded-rect"):
+    if spec["kind"] == "step-reference":
+        ax.text(0.5, 0.5, "最终 STEP 子形状不能唯一定位；保留参数与草图来源索引。",
+                transform=ax.transAxes, ha="center", va="center", fontproperties=font, fontsize=8)
+    elif spec["kind"] == "step":
+        paths = [[(x * scale, y * scale) for x, y in path] for path in data["paths"]]
+        for points in paths:
+            ax.plot([point[0] for point in points], [point[1] for point in points],
+                    color="#263f4f", linewidth=0.9)
+        _dimension(ax, paths, spec["horizontal"], spec["vertical"], font)
+    elif spec["kind"] in ("rect", "rounded-rect"):
         if spec["kind"] == "rect":
             ax.add_patch(Rectangle((0, 0), w, h, fill=False, linewidth=0.9, edgecolor="#263f4f"))
         else:
@@ -2308,11 +3913,12 @@ def _draw_feature_detail(ax, spec, scale, font):
         _dimension_line(ax, (length * scale + height * scale * 0.14, 0),
                         (length * scale + height * scale * 0.14, height * scale),
                         spec["vertical"], font, (height * scale * 0.14, 0))
-        _dimension_line(ax, (inner_left * scale, data["floor"] * scale * 0.45),
-                        ((inner_left + data["wall"]) * scale, data["floor"] * scale * 0.45),
+        _dimension_line(ax, (data["floor"] * draft * scale, data["floor"] * scale * 0.45),
+                        (inner_left * scale, data["floor"] * scale * 0.45),
                         f"壁 {data['wall']:g} mm", font, (0, height * scale * 0.05))
-        _dimension_line(ax, (data["wall"] * scale * 0.45, 0),
-                        (data["wall"] * scale * 0.45, data["floor"] * scale),
+        floor_measure_x = (data["floor"] * draft + data["wall"] / 2) * scale
+        _dimension_line(ax, (floor_measure_x, 0),
+                        (floor_measure_x, data["floor"] * scale),
                         f"底 {data['floor']:g} mm", font, (-span * 0.1, 0))
     elif spec["kind"] == "rib-section":
         taper = height * math.tan(math.radians(data["draft"]))
@@ -2364,11 +3970,14 @@ def _draw_feature_detail(ax, spec, scale, font):
 
 def _draw_feature_detail_page(detail, font, project, step_sha256, tolerance_mm, scale_choices):
     fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
-    fig.text(0.055, 0.945, f"{detail['part_name']} · {detail['feature_name']} · 参数详图",
+    title = f"{detail['part_name']} · {detail['feature_name']} · 参数详图"
+    title = "\n".join(title[index:index + 48] for index in range(0, len(title), 48))
+    title_note_y = 0.91 - title.count("\n") * 0.03
+    fig.text(0.055, 0.97, title, va="top",
              fontsize=18, fontproperties=font, weight="bold", color="#233c4c")
     fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
              fontsize=13, fontproperties=font, color="#233c4c")
-    fig.text(0.055, 0.91,
+    fig.text(0.055, title_note_y,
              f"特征 ID {detail['feature_id']} · {detail['feature_type']} · 同版 STEP SHA-256 {step_sha256}",
              fontsize=8, fontproperties=font, color="#668093")
     instance_names = detail.get("instance_names", [])
@@ -2376,9 +3985,10 @@ def _draw_feature_detail_page(detail, font, project, step_sha256, tolerance_mm, 
         shown = "、".join(instance_names[:3])
         if len(instance_names) > 3:
             shown += f" 等{len(instance_names)}个实例"
-        fig.text(0.055, 0.885, f"此特征适用于：{shown}（参数坐标为零件定义局部坐标）",
+        fig.text(0.055, title_note_y - 0.025, f"此特征适用于：{shown}（参数坐标为零件定义局部坐标）",
                  fontsize=7.5, fontproperties=font, color="#668093")
-    panels = ([0.055, 0.28, 0.42, 0.52], [0.525, 0.28, 0.42, 0.52])
+    panel_height = max(0.32, min(0.52, title_note_y - (0.065 if len(instance_names) > 1 else 0.04) - 0.28))
+    panels = ([0.055, 0.28, 0.42, panel_height], [0.525, 0.28, 0.42, panel_height])
     for index, spec in enumerate(detail["views"]):
         panel = panels[index] if len(detail["views"]) > 1 else [0.19, 0.22, 0.62, 0.60]
         panel_width_mm = panel[2] * fig.get_figwidth() * 25.4 * 0.94
@@ -2407,7 +4017,9 @@ def _draw_feature_detail_page(detail, font, project, step_sha256, tolerance_mm, 
                       if tolerance_mm is not None else "一般公差未指定；角度公差与 GD&T 未指定。")
     fig.text(0.055, 0.145, tolerance_note, fontsize=8, fontproperties=font, color="#668093")
     fig.text(0.055, 0.105,
-             "按当前特征参数绘制；位置使用特征所属的参数坐标系，未定义的基准与公差不作推断。",
+             ("最终 STEP 视图与外形尺寸已绑定该修订；特征参数和草图来源完整保留在索引。"
+              if any(spec["kind"] in ("step", "step-reference") for spec in detail["views"])
+              else "按当前特征参数绘制；位置使用特征所属的参数坐标系，未定义的基准与公差不作推断。"),
              fontsize=8, fontproperties=font, color="#875b43")
     return fig
 
@@ -2421,6 +4033,43 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     if constraint is None:
         value = feature["parameters"][annotation["parameter"]]
         target = f"{feature['name']}.{annotation['parameter']} {value:g} ±{annotation['value']:g} mm"
+        if detail.get("subshape_kind") in ("boss-outer-diameter", "boss-hole-diameter"):
+            target = (f"{feature['name']}.{PARAMETER_LABELS[annotation['parameter']]} "
+                      f"Ø{value:g} ±{annotation['value']:g} mm")
+        elif detail.get("subshape_kind") in ("shell-wall-thickness", "shell-floor-thickness"):
+            target = (f"{feature['name']}.{PARAMETER_LABELS[annotation['parameter']]} "
+                      f"{value:g} ±{annotation['value']:g} mm")
+        elif detail.get("subshape_kind") in ("opening-width", "opening-height"):
+            target = (f"{feature['name']}.{PARAMETER_LABELS[annotation['parameter']]} "
+                      f"{value:g} ±{annotation['value']:g} mm")
+        elif detail.get("subshape_kind") in ("opening-x-position", "opening-z-position"):
+            target = (f"{feature['name']}.{PARAMETER_LABELS[annotation['parameter']]} "
+                      f"{value:g} ±{annotation['value']:g} mm")
+        elif detail.get("subshape_kind") in ("rib-x-position", "rib-y-position"):
+            target = (f"{feature['name']}.{PARAMETER_LABELS[annotation['parameter']]} "
+                      f"{value:g} ±{annotation['value']:g} mm")
+        elif detail.get("subshape_kind") in ("boss-x-position", "boss-y-position"):
+            target = (f"{feature['name']}.{PARAMETER_LABELS[annotation['parameter']]} "
+                      f"{value:g} ±{annotation['value']:g} mm")
+        elif detail.get("subshape_kind") in ("pocket-x-position", "pocket-y-position"):
+            target = (f"{feature['name']}.{PARAMETER_LABELS[annotation['parameter']]} "
+                      f"{value:g} ±{annotation['value']:g} mm")
+        elif detail.get("subshape_kind") in ("counterbore-x-position", "counterbore-y-position"):
+            target = (f"{feature['name']}.{PARAMETER_LABELS[annotation['parameter']]} "
+                      f"{value:g} ±{annotation['value']:g} mm")
+        elif detail.get("subshape_kind") in ("sheet-cutout-x-position", "sheet-cutout-y-position"):
+            target = (f"{feature['name']}.{PARAMETER_LABELS[annotation['parameter']]} "
+                      f"{value:g} ±{annotation['value']:g} mm")
+        elif detail.get("subshape_kind") == "sheet-cutout-hole-diameter":
+            target = f"{feature['name']}.孔径 Ø{value:g} ±{annotation['value']:g} mm"
+        elif detail.get("subshape_kind") == "sheet-cutout-corner-radius":
+            target = f"{feature['name']}.圆角半径 R{value:g} ±{annotation['value']:g} mm"
+        elif detail.get("subshape_kind") == "shell-corner-radius":
+            target = (f"{feature['name']}.{PARAMETER_LABELS[annotation['parameter']]} "
+                      f"R{value:g} ±{annotation['value']:g} mm")
+        elif detail.get("subshape_kind") == "shell-draft-angle":
+            target = (f"{feature['name']}.{PARAMETER_LABELS[annotation['parameter']]} "
+                      f"{value:g}° ±{annotation['value']:g}°")
     elif constraint.get("kind") == "radius":
         value = constraint["value"]
         target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
@@ -2446,10 +4095,17 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
                   f"{constraint['entity_ids'][0]} 长度 {value:g} ±{annotation['value']:g} mm")
     radius_detail = detail.get("subshape_kind") in (
-        "sketch-hole-radius", "sketch-arc-radius", "pocket-corner-radius")
+        "sketch-hole-radius", "sketch-arc-radius", "pocket-corner-radius", "shell-corner-radius",
+        "sheet-cutout-corner-radius")
     distance_detail = detail.get("subshape_kind") in (
-        "sketch-rect-distance", "sketch-polygon-distance", "sketch-rect-length", "pocket-bottom")
-    angle_detail = detail.get("subshape_kind") in ("sketch-rect-angle", "sketch-polygon-angle")
+        "sketch-rect-distance", "sketch-polygon-distance", "sketch-rect-length", "pocket-bottom",
+        "shell-wall-thickness", "shell-floor-thickness", "opening-x-position", "opening-z-position",
+        "rib-x-position", "rib-y-position", "boss-x-position", "boss-y-position",
+        "pocket-x-position", "pocket-y-position", "counterbore-x-position", "counterbore-y-position",
+        "sheet-cutout-x-position", "sheet-cutout-y-position", "sheet-cutout-length",
+        "sheet-cutout-width", "sheet-cutout-hole-diameter")
+    angle_detail = detail.get("subshape_kind") in (
+        "sketch-rect-angle", "sketch-polygon-angle", "shell-draft-angle")
     orientation_detail = detail.get("subshape_kind") in (
         "sketch-rect-orientation", "sketch-polygon-orientation")
     arc_angle_detail = detail.get("subshape_kind") == "sketch-arc-angle"
@@ -2483,6 +4139,29 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     elif detail.get("subshape_kind") == "pocket-bottom":
         horizontal = target if detail["axis"] == 0 else f"腔槽底面长度 {detail['model_size'][0]:g} mm"
         vertical = target if detail["axis"] == 1 else f"腔槽底面宽度 {detail['model_size'][1]:g} mm"
+    elif detail.get("subshape_kind") in ("boss-outer-diameter", "boss-hole-diameter"):
+        horizontal = target
+        vertical = f"STEP 螺丝柱高度 {detail['model_size'][1]:g} mm"
+    elif detail.get("subshape_kind") == "boss-height":
+        horizontal = f"STEP 螺丝柱外径 Ø{detail['model_size'][0]:g} mm"
+        vertical = target
+    elif detail.get("subshape_kind") == "rib-length":
+        horizontal = target
+        vertical = f"STEP 筋肋高度 {detail['model_size'][1]:g} mm"
+    elif detail.get("subshape_kind") == "rib-height":
+        horizontal = f"STEP 筋肋长度 {detail['model_size'][0]:g} mm"
+        vertical = target
+    elif detail.get("subshape_kind") == "rib-thickness":
+        horizontal = (target if detail["axis"] == 0 else
+                      f"STEP 筋肋长度 {detail['model_size'][0]:g} mm")
+        vertical = (target if detail["axis"] == 1 else
+                    f"STEP 筋肋长度 {detail['model_size'][1]:g} mm")
+    elif detail.get("subshape_kind") == "opening-width":
+        horizontal = target
+        vertical = f"STEP 开口高度 {detail['model_size'][1]:g} mm"
+    elif detail.get("subshape_kind") == "opening-height":
+        horizontal = f"STEP 开口宽度 {detail['model_size'][0]:g} mm"
+        vertical = target
     elif detail["axis"] == 0:
         horizontal, vertical = target, f"STEP 外形 Y {spans[1]:g} mm"
     else:
@@ -2491,14 +4170,17 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
     title_target = (f"{annotation['sketch_name']}.{constraint['constraint_id']}"
                     if constraint is not None else f"{feature['name']}.{annotation['parameter']}")
-    fig.text(0.055, 0.945, f"{part['name']} · {title_target} · STEP 子形状投影",
+    title = f"{part['name']} · {title_target} · STEP 子形状投影"
+    title = "\n".join(title[index:index + 48] for index in range(0, len(title), 48))
+    title_note_y = 0.91 - title.count("\n") * 0.03
+    fig.text(0.055, 0.97, title, va="top",
              fontsize=18, fontproperties=font, weight="bold", color="#233c4c")
     fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
              fontsize=13, fontproperties=font, color="#233c4c")
-    fig.text(0.055, 0.91,
+    fig.text(0.055, title_note_y,
              f"零件实例 {part['part_id']} · 特征 ID {feature['feature_id']} · {detail['view_name']} · 同版 STEP SHA-256 {step_sha256}",
              fontsize=8, fontproperties=font, color="#668093")
-    ax = fig.add_axes([0.13, 0.17, 0.74, 0.68])
+    ax = fig.add_axes([0.13, 0.17, 0.74, max(0.4, min(0.68, title_note_y - 0.08 - 0.17))])
     for path in detail["paths"]:
         ax.plot([point[0] for point in path], [point[1] for point in path],
                 color="#263f4f", linewidth=0.7)
@@ -2506,8 +4188,11 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         _radius_leader(ax, detail["paths"], f"R{value:g} ±{annotation['value']:g} mm", font,
                        detail.get("radius_geometry"))
     elif distance_detail:
+        label = (f"Ø{value:g} ±{annotation['value']:g} mm"
+                 if detail.get("subshape_kind") == "sheet-cutout-hole-diameter"
+                 else f"{value:g} ±{annotation['value']:g} mm")
         _distance_dimension(ax, detail["paths"], detail["constraint_points"],
-                            f"{value:g} ±{annotation['value']:g} mm", font)
+                            label, font)
     elif angle_detail:
         _angle_dimension(ax, detail["paths"], detail["angle_geometry"],
                          f"{value:g}° ±{annotation['value']:g}°", font)
@@ -2541,13 +4226,7 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
 
 
 def _same_version_analysis(store, project_id, version, analysis_type):
-    summaries = store.list_analysis_runs(project_id, limit=20, analysis_type=analysis_type)
-    item = next((run for run in summaries if run["design_version"] == version
-                 and run["status"] == "completed" and not run["stale"]), None)
-    if item is None:
-        return None
-    return (store.get_static_analysis_run(project_id, item["run_id"]) if analysis_type == "static"
-            else store.get_analysis_run(project_id, item["run_id"]))
+    return store.get_latest_completed_analysis_run(project_id, version, analysis_type)
 
 
 def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, tolerance_mm: float | None,
@@ -2561,6 +4240,15 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
     shape = cq.importers.importStep(str(step_path)).val()
     if shape.isNull() or not shape.isValid():
         raise ValueError("当前修订的 STEP 无法作为有效工程图来源")
+    exact = geometry["exact"]
+    box = shape.BoundingBox()
+    actual_bounds = {"min": (box.xmin, box.ymin, box.zmin),
+                     "max": (box.xmax, box.ymax, box.zmax)}
+    if (len(shape.Solids()) != exact.get("solid_count")
+            or not math.isclose(shape.Volume(), exact.get("volume_mm3", -1), rel_tol=1e-7, abs_tol=1e-4)
+            or any(not math.isclose(actual, expected, rel_tol=1e-7, abs_tol=1e-4)
+                   for side in ("min", "max") for actual, expected in zip(actual_bounds[side], bounds[side]))):
+        raise ValueError("当前修订的 STEP 与保存的实体数量、体积或边界不一致")
     font = _font()
     plt.rcParams["pdf.fonttype"] = 42
     min_xyz, max_xyz = bounds["min"], bounds["max"]
@@ -2575,12 +4263,12 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
     step_dimension_pages, projection_status = _step_dimension_annotations(project, shape)
     annotation_rows = _drawing_annotation_rows(project, projection_status)
     approvals = approvals or []
-    detail_pages = _feature_detail_pages(project)
+    detail_pages = _feature_detail_pages(project, shape)
     parts = geometry.get("parts", [])
     definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
     instance_definitions = {item["instance_id"]: item["definition_id"]
                             for item in project.get("instances", [])}
-    rows = []
+    rows, material_rows = [], []
     process_labels = {"injection_molding": "注塑", "cnc": "CNC", "sheet_metal": "钣金", "fdm": "FDM"}
     kind_labels = {"manufactured": "制造", "purchased": "采购", "envelope": "包络"}
     for part in parts:
@@ -2593,12 +4281,25 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
             grade = " ".join(grade.split()[-2:])
             if material.get("family"):
                 grade = f"{material['family']} / {grade}"
-        rows.append([part["name"][:16], process_labels.get(manufacturing.get("process"), "未指定"),
-                     grade, kind_labels.get(part["kind"], part["kind"])])
-    dimension_pages = max(1, math.ceil(len(dimension_rows) / 36))
-    datum_pages = max(1, math.ceil(len(datum_rows) / 36))
-    material_pages = math.ceil(max(0, len(rows) - 12) / 32)
-    annotation_pages = math.ceil(len(annotation_rows) / 6)
+        row = [part["name"], process_labels.get(manufacturing.get("process"), "未指定"),
+               grade, kind_labels.get(part["kind"], part["kind"])]
+        material_rows.append(row)
+        rows.append([row[0] if len(row[0]) <= 16 else f"{row[0][:15]}…", *row[1:]])
+    dimension_widths, datum_widths = [0.14, 0.18, 0.24, 0.23, 0.21], [0.14, 0.18, 0.17, 0.15, 0.36]
+    dimension_schedule_pages = _drawing_schedule_pages(dimension_rows, dimension_widths)
+    datum_schedule_pages = _drawing_schedule_pages(datum_rows, datum_widths)
+    long_material_names = any(len(row[0]) > 16 for row in material_rows)
+    material_widths = [0.28, 0.16, 0.38, 0.18]
+    material_schedule_pages = (_drawing_schedule_pages(material_rows, material_widths)
+                               if long_material_names else [])
+    annotation_widths = [0.28, 0.12, 0.16, 0.27, 0.17]
+    annotation_schedule_pages = (_drawing_schedule_pages(annotation_rows, annotation_widths)
+                                 if annotation_rows else [])
+    dimension_pages = len(dimension_schedule_pages)
+    datum_pages = len(datum_schedule_pages)
+    material_pages = (len(material_schedule_pages) if long_material_names
+                      else math.ceil(max(0, len(rows) - 12) / 32))
+    annotation_pages = len(annotation_schedule_pages)
     approval_pages = math.ceil(len(approvals) / 12)
     page_count = (1 + len(detail_pages) + len(step_dimension_pages) + dimension_pages + datum_pages
                   + material_pages + annotation_pages + approval_pages)
@@ -2616,15 +4317,20 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                                     "Subject": f"Project {project['id']} revision {project['current_version']}",
                                     "CreationDate": creation_date}) as pdf:
         fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
-        fig.text(0.055, 0.945, project["name"], fontsize=21, fontproperties=font,
+        project_title = "\n".join(project["name"][index:index + 48]
+                                  for index in range(0, len(project["name"]), 48))
+        title_note_y = 0.915 - project_title.count("\n") * 0.03
+        header_rule_y = title_note_y - 0.02
+        view_top = header_rule_y - 0.03
+        fig.text(0.055, 0.97, project_title, va="top", fontsize=18, fontproperties=font,
                  weight="bold", color="#233c4c")
-        fig.text(0.055, 0.915, "工程图预览  ·  正投影  ·  单位 mm", fontsize=9,
+        fig.text(0.055, title_note_y, "工程图预览  ·  正投影  ·  单位 mm", fontsize=9,
                  fontproperties=font, color="#668093")
         fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
                  fontsize=13, fontproperties=font, color="#233c4c")
-        fig.text(0.945, 0.915, f"修订时间 {revision_at}",
+        fig.text(0.945, title_note_y, f"修订时间 {revision_at}",
                  ha="right", fontsize=8, fontproperties=font, color="#668093")
-        fig.add_artist(plt.Line2D([0.055, 0.945], [0.895, 0.895], color="#aec0cc", linewidth=0.8,
+        fig.add_artist(plt.Line2D([0.055, 0.945], [header_rule_y, header_rule_y], color="#aec0cc", linewidth=0.8,
                                   transform=fig.transFigure))
 
         main_view_axes = []
@@ -2632,7 +4338,7 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                            (dimensions[1], dimensions[2]))
         for index, (title, direction, horizontal, vertical) in enumerate(views):
             left = 0.055 + index * 0.302
-            ax = fig.add_axes([left, 0.505, 0.285, 0.36])
+            ax = fig.add_axes([left, 0.505, 0.285, max(0.28, view_top - 0.505)])
             paths = _projected_paths(shape, direction)
             if index:
                 paths = [[(y, x) for x, y in points] for points in paths]
@@ -2686,7 +4392,10 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
         left.text(0.025, 0.195,
                   f"一般线性尺寸公差（本次导出输入）：{f'±{tolerance_mm:g} mm' if tolerance_mm is not None else '未指定'}",
                   transform=left.transAxes, fontsize=8, fontproperties=font, color="#334b5b")
-        if len(parts) > 12:
+        if long_material_names:
+            left.text(0.025, 0.145, "封面长名称为缩写，完整零件名称见后续材料索引页。",
+                      transform=left.transAxes, fontsize=7, fontproperties=font, color="#875b43")
+        elif len(parts) > 12:
             left.text(0.025, 0.145, f"其余 {len(parts) - 12} 项零件与材料列在后续页。",
                       transform=left.transAxes, fontsize=7, fontproperties=font, color="#875b43")
         left.text(0.025, 0.085, f"Project {project['id']}  ·  STEP SHA-256 {step_sha256}",
@@ -2763,19 +4472,22 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
             page_number += 1
 
         schedule_specs = (
-            (dimension_rows, "参数尺寸索引", ["零件", "特征", "特征 ID", "尺寸参数", "值"],
-             [0.14, 0.18, 0.24, 0.23, 0.21],
-             "仅列当前修订中显式保存的数值参数和草图尺寸约束；未指定公差不代表默认制造公差。"),
-            (datum_rows, "基准引用索引", ["零件/实例", "基准名称", "基准 ID", "类型/状态", "局部位置与姿态"],
-             [0.14, 0.18, 0.17, 0.15, 0.36],
+            (dimension_schedule_pages, "参数尺寸索引", ["零件", "特征", "特征 ID", "尺寸参数", "值"],
+             dimension_widths,
+             "列出当前修订的特征类型、参数、依赖草图及关系/尺寸约束；未指定公差不代表默认制造公差。"),
+            (datum_schedule_pages, "基准引用索引", ["零件/实例", "基准名称", "基准 ID", "类型/状态", "局部位置与姿态"],
+             datum_widths,
              "姿态使用当前零件定义的局部坐标和 xyzw 四元数；不代表形位公差或装配公差。"),
         )
-        for schedule_rows, title, columns, widths, note in schedule_specs:
-            displayed_rows = schedule_rows
-            for start in range(0, max(1, len(displayed_rows)), 36):
-                page_rows = displayed_rows[start:start + 36]
+        if material_schedule_pages:
+            schedule_specs = ((material_schedule_pages, "零件、工艺与材料明细",
+                               ["零件", "工艺", "材料标识", "类别"], material_widths,
+                               "封面中的长零件名为缩写；此表保留完整名称。"),) + schedule_specs
+        for schedule_pages, title, columns, widths, note in schedule_specs:
+            start = 0
+            for page_rows in schedule_pages:
                 fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
-                fig.text(0.055, 0.945, f"{project['name']} · {title}", fontsize=18,
+                fig.text(0.055, 0.945, title, fontsize=18,
                          fontproperties=font, weight="bold", color="#233c4c")
                 fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
                          fontsize=13, fontproperties=font, color="#233c4c")
@@ -2783,12 +4495,16 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                 if page_rows:
                     ax = fig.add_axes([0.055, 0.12, 0.89, 0.75])
                     ax.axis("off")
-                    table_height = min(0.75, (len(page_rows) + 1) * 0.035)
+                    row_lines = [2] + [max(value.count("\n") + 1 for value in row) for row in page_rows]
+                    table_height = min(0.75, (sum(row_lines) + 1) * 0.035)
                     table = ax.table(cellText=page_rows, colLabels=columns, colWidths=widths,
                                      bbox=[0, 1 - table_height / 0.75, 1, table_height / 0.75],
                                      cellLoc="left", colLoc="left")
                     table.auto_set_font_size(False)
                     table.set_fontsize(6.5)
+                    for row_index, line_count in enumerate(row_lines):
+                        for column_index in range(len(columns)):
+                            table[(row_index, column_index)].set_height(table_height * line_count / sum(row_lines))
                     for cell in table.get_celld().values():
                         cell.get_text().set_fontproperties(font)
                         cell.set_edgecolor("#d5e0e7")
@@ -2796,19 +4512,21 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                 else:
                     fig.text(0.055, 0.82, f"当前修订没有已定义的{title}条目。",
                              fontsize=12, fontproperties=font, color="#334b5b")
-                item_range = (f"{start + 1}–{min(start + 36, len(schedule_rows))} / {len(schedule_rows)}"
-                              if schedule_rows else "0 项")
+                end = start + len(page_rows)
+                total_items = sum(len(page) for page in schedule_pages)
+                item_range = (f"{start + 1}–{end} / {total_items}" if total_items else "0 项")
                 fig.text(0.945, 0.045,
                          f"Project {project['id']}  ·  STEP SHA-256 {step_sha256}  ·  {item_range}  ·  第 {page_number}/{page_count} 页",
                          ha="right", fontsize=6.5, fontproperties=font, color="#71899a")
                 pdf.savefig(fig)
                 plt.close(fig)
                 page_number += 1
+                start = end
 
-        for start in range(0, len(annotation_rows), 6):
-            page_rows = annotation_rows[start:start + 6]
+        start = 0
+        for page_rows in annotation_schedule_pages:
             fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
-            fig.text(0.055, 0.945, f"{project['name']} · 局部公差与 GD&T 来源索引", fontsize=18,
+            fig.text(0.055, 0.945, "局部公差与 GD&T 来源索引", fontsize=18,
                      fontproperties=font, weight="bold", color="#233c4c")
             fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
                      fontsize=13, fontproperties=font, color="#233c4c")
@@ -2816,30 +4534,34 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                      fontsize=8, fontproperties=font, color="#668093")
             ax = fig.add_axes([0.055, 0.12, 0.89, 0.75])
             ax.axis("off")
-            table_height = min(0.75, (len(page_rows) + 1) * 0.11)
+            row_lines = [2] + [max(value.count("\n") + 1 for value in row) for row in page_rows]
+            table_height = min(0.75, (sum(row_lines) + 1) * 0.035)
             table = ax.table(cellText=page_rows, colLabels=["目标参数", "标注值", "基准引用", "来源", "STEP映射"],
-                             colWidths=[0.28, 0.12, 0.16, 0.27, 0.17],
+                             colWidths=annotation_widths,
                              bbox=[0, 1 - table_height / 0.75, 1, table_height / 0.75],
                              cellLoc="left", colLoc="left")
             table.auto_set_font_size(False)
-            table.set_fontsize(7)
+            table.set_fontsize(6.5)
+            for row_index, line_count in enumerate(row_lines):
+                for column_index in range(len(annotation_widths)):
+                    table[(row_index, column_index)].set_height(table_height * line_count / sum(row_lines))
             for cell in table.get_celld().values():
                 cell.get_text().set_fontproperties(font)
                 cell.set_edgecolor("#d5e0e7")
                 cell.set_linewidth(0.35)
+            end = start + len(page_rows)
             fig.text(0.945, 0.045,
-                     f"Project {project['id']} · STEP SHA-256 {step_sha256} · {start + 1}–{start + len(page_rows)} / {len(annotation_rows)} · 第 {page_number}/{page_count} 页",
+                     f"Project {project['id']} · STEP SHA-256 {step_sha256} · {start + 1}–{end} / {len(annotation_rows)} · 第 {page_number}/{page_count} 页",
                      ha="right", fontsize=6.5, fontproperties=font, color="#71899a")
             pdf.savefig(fig)
             plt.close(fig)
             page_number += 1
+            start = end
 
-        for start in range(12, len(rows), 32):
+        for start in (range(12, len(rows), 32) if not long_material_names else ()):
             continuation = plt.figure(figsize=(16.54, 11.69), facecolor="white")
-            continuation.text(0.055, 0.945, project["name"], fontsize=18,
+            continuation.text(0.055, 0.945, "零件、工艺与材料明细（续）", fontsize=18,
                               fontproperties=font, weight="bold", color="#233c4c")
-            continuation.text(0.055, 0.91, "零件、工艺与材料明细（续）", fontsize=10,
-                              fontproperties=font, color="#668093")
             continuation.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
                               fontsize=13, fontproperties=font, color="#233c4c")
             continuation_axis = continuation.add_axes([0.055, 0.08, 0.89, 0.79])
@@ -2868,7 +4590,7 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                           item["step_sha256"][:32] + "\n" + item["step_sha256"][32:]]
                          for item in approvals[start:start + 12]]
             fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
-            fig.text(0.055, 0.945, f"{project['name']} · 设计评审批准记录", fontsize=18,
+            fig.text(0.055, 0.945, "设计评审批准记录", fontsize=18,
                      fontproperties=font, weight="bold", color="#233c4c")
             fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
                      fontsize=13, fontproperties=font, color="#233c4c")

@@ -611,4 +611,40 @@ describe("design version comparison", () => {
     ]);
     expect(result[1].after).toBe("—");
   });
+  it("compares all editable design inputs by ID and ignores derived or version metadata", () => {
+    const before = projectFixture(), after = projectFixture();
+    after.current_version = 2;
+    after.name = "装配项目";
+    after.design_brief!.request_text = "增加连接轴";
+    after.rule_set.material = "铝合金";
+    after.sketches = [{ sketch_id: "profile", name: "轮廓", plane: "XY", origin: [0, 0, 0],
+      entities: [], constraints: [], created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T01:00:00Z" }];
+    after.part_definitions = [{ definition_id: "generated", name: "支架", kind: "manufactured",
+      source_part_id: "bracket", source_feature_ids: ["bracket"], import_id: null, source_node_id: null,
+      source_has_geometry: false, manufacturing: null, datums: [] }];
+    after.instances = [{ instance_id: "instance", definition_id: "generated", name: "支架实例",
+      pose: { translation_mm: [1, 2, 3], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: null }];
+    after.joints = [{ joint_id: "hinge", name: "转轴", kind: "revolute", parent_instance_id: "instance",
+      child_instance_id: "instance-2", parent_datum_id: "axis-a", child_datum_id: "axis-b", limits: null,
+      drive: null, status: "invalid", invalid_reason: "实例已删除" }];
+    after.step_imports = [{ import_id: "step", original_name: "assembly.step", file_name: "step-step.step",
+      source_version: 1, size: 1, sha256: "a".repeat(64), source_units: [], assumed_unit: "MM", unit_assumed: true }];
+    after.drawing_annotations = [{ annotation_id: "tolerance", feature_id: "shell", parameter: "wall_thickness",
+      kind: "linear", value: 0.1, symbol: null, datum_ids: [], source_kind: "user_instruction", source_reference: "用户" }];
+    after.locked_parameters = ["shell.wall_thickness"];
+    after.features[0].modified_at = "2026-10-15T02:00:00Z";
+    after.geometry!.exact.volume_mm3 = 2000;
+    after.checks[0].message = "重算检查";
+    after.history.push({ version: 2 });
+
+    const paths = compareProjects(before, after).map((item) => item.path);
+    for (const path of ["项目.name", "需求说明.request_text", "制造规则.material", "草图.profile",
+      "零件定义.generated", "实例.instance", "关节.hinge", "STEP来源.step", "图纸标注.tolerance", "参数锁"])
+      expect(paths).toContain(path);
+    expect(paths).not.toContain("current_version");
+    expect(paths).not.toContain("geometry");
+    expect(paths).not.toContain("checks");
+    expect(paths).not.toContain("history");
+    expect(paths.some((path) => path.endsWith("modified_at"))).toBe(false);
+  });
 });

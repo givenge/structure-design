@@ -787,12 +787,12 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
         if kind == "hole" and (len(profile_entities) != 1 or profile_entities[0].get("type") != "circle"):
             raise GeometryFailure("invalid_hole: a hole requires one complete circle", fid)
         if kind == "cut" and len(item[1]) > 1:
-            # shortcut: multiwire cuts support XY lines and circular edges only; add complete CAD/STEP coverage before other curves.
+            # shortcut: multiwire cuts support standard planes and line/circular profiles only; add CAD/STEP coverage before other curves.
             profile_types = {entity.get("type") for entity in profile_entities}
-            if (item[0]["plane"] != "XY" or not profile_entities
+            if (item[0]["plane"] not in ("XY", "XZ", "YZ") or not profile_entities
                     or not profile_types <= {"line", "arc", "circle"}
                     or item[0]["closed_wire_count"] != len(item[1])):
-                raise GeometryFailure("invalid_profile: multiple cut wires require closed XY lines, arcs or circles", fid)
+                raise GeometryFailure("invalid_profile: multiple cut wires require closed XY/XZ/YZ lines, arcs or circles", fid)
             plane = _plane_for_sketch(item[0], item[2])
             wires = [wire.moved(plane.location) for wire in item[1]]
             try:
@@ -853,8 +853,19 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
         return _valid(_drafted_rectangle(dx, dy, p["height"], shell["draft_angle"], p["x"], p["y"], floor, fid), fid)
     if p["x"] < 0 or p["x"] + p["width"] > length or p["z"] < floor or p["z"] + p["height"] > height:
         raise GeometryFailure("invalid_opening: opening must lie on the selected wall above the floor", fid)
-    y = -EPS if p["side"] == "front" else width - wall - EPS
-    return _valid(cq.Solid.makeBox(p["width"], wall + 2 * EPS, p["height"], cq.Vector(p["x"], y, p["z"])), fid)
+    draft = math.tan(math.radians(shell["draft_angle"]))
+    if p["side"] == "front":
+        bottom, top = wall + p["z"] * draft + EPS, wall + (p["z"] + p["height"]) * draft + EPS
+        points = ((-EPS, p["z"]), (bottom, p["z"]), (top, p["z"] + p["height"]),
+                  (-EPS, p["z"] + p["height"]))
+    else:
+        bottom = width - wall - p["z"] * draft - EPS
+        top = width - wall - (p["z"] + p["height"]) * draft - EPS
+        points = ((bottom, p["z"]), (width + EPS, p["z"]),
+                  (width + EPS, p["z"] + p["height"]), (top, p["z"] + p["height"]))
+    profile = cq.Wire.makePolygon([cq.Vector(0, y, z) for y, z in points], close=True)
+    cutter = cq.Solid.extrudeLinear(profile, [], cq.Vector(p["width"], 0, 0)).translate((p["x"], 0, 0))
+    return _valid(cutter, fid)
 
 
 def _bbox(shape: cq.Shape) -> dict:
@@ -1548,7 +1559,9 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
 
         body = shapes[base_id] if base_id else None
         modifiers = [f for f in features if f.get("target_definition_id") is None and f["type"] in ("fillet", "chamfer")]
-        modifiers.extend(f for f in features if f.get("target_definition_id") is None and f["type"] in ("boss", "rib", "opening", "extrude", "cut", "hole", "revolve", "sweep", "loft", "hollow", "pattern", "mirror", "pocket", "counterbore", "flange", "sheet_cutout"))
+        modifiers.extend(f for f in features if f.get("target_definition_id") is None and f["type"] in (
+            "boss", "rib", "opening", "extrude", "cut", "hole", "revolve", "sweep", "loft", "hollow",
+            "pattern", "mirror", "pocket", "counterbore", "flange", "sheet_cutout"))
         aggregate_key = "body:" + keys[base_id] if base_id else None
         for feature in modifiers:
             active_id = feature["feature_id"]
@@ -1784,7 +1797,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
             else:
                 placements = instances_by_definition.get(definition["definition_id"], [])
                 part_kind = "envelope" if definition["kind"] == "reference" else "manufactured"
-                source_features = definition["source_feature_ids"]
+                source_features = feature_ids + [feature["feature_id"] for feature in targeted_features.get(
+                    definition["definition_id"], [])]
             for instance in placements:
                 active_id = instance["instance_id"]
                 # A distinct instance needs independent topology even when it has an identity pose.
@@ -1793,6 +1807,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 if rendered_faces > _STEP_MAX_FACES:
                     raise GeometryFailure("assembly_resource_limit: preview geometry exceeds 100,000 faces")
                 record = _part(placed, instance["instance_id"], instance["name"], part_kind, source_features)
+                record["local_bbox"] = _bbox(source_shape)
                 parts.append(record)
                 part_shapes.append(placed)
                 if part_kind in ("manufactured", "purchased"):

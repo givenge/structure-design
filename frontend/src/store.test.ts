@@ -3,12 +3,14 @@ vi.mock("./api", async (original) => ({
   ...(await original<typeof import("./api")>()),
   request: vi.fn(),
   download: vi.fn(),
+  importJson: vi.fn(),
 }));
-import { request } from "./api";
+import { request, importJson } from "./api";
 import { useDesign } from "./store";
 import { projectFixture } from "./schema.fixture";
 import type { Project } from "./schema";
 const mockedRequest = vi.mocked(request);
+const mockedImportJson = vi.mocked(importJson);
 function version(version: number, wall: number): Project {
   const p = projectFixture();
   p.current_version = version;
@@ -58,6 +60,57 @@ beforeEach(() => {
   });
 });
 describe("transactional editor state", () => {
+  it("opens a newly imported JSON project and refreshes its current revision", async () => {
+    const imported = projectFixture();
+    imported.id = "imported-project";
+    imported.name = "导入项目";
+    const file = new Blob(["{}"]);
+    mockedImportJson.mockResolvedValue(imported);
+    const summary = { id: imported.id, name: imported.name, current_version: 1, role: "owner" };
+    mockedRequest.mockImplementation(async (path) => {
+      if (path === "/projects") return [summary];
+      if (path.endsWith("/versions")) return [{ version: 1, created_at: imported.created_at, message: "JSON 导入" }];
+      if (path.endsWith("/operations") || path.endsWith("/tasks")
+        || path.endsWith("/analyses/dynamics") || path.endsWith("/analyses/static")) return [];
+      throw new Error(`Unexpected ${path}`);
+    });
+    useDesign.setState({ hidden: ["shell"], undoStack: [1], redoStack: [2], chat: [{ role: "user", text: "旧项目" }],
+      activeTaskId: "old-task", activeTaskProjectId: "project-test", taskStatus: "paused", taskStage: "paused", taskPauseRequested: true });
+    await useDesign.getState().importJson(file);
+    expect(mockedImportJson).toHaveBeenCalledWith(file);
+    expect(useDesign.getState().project).toEqual(imported);
+    expect(useDesign.getState().projects).toEqual([summary]);
+    expect(useDesign.getState().versions[0].version).toBe(1);
+    expect(useDesign.getState()).toMatchObject({ busy: null, error: null, hidden: [], undoStack: [], redoStack: [], chat: [],
+      activeTaskId: null, activeTaskProjectId: null, taskStatus: null, taskStage: null, taskPauseRequested: false });
+  });
+  it("keeps the open project when JSON import fails", async () => {
+    const previous = useDesign.getState().project;
+    mockedImportJson.mockRejectedValue(new Error("JSON 导入失败：无效实体"));
+    await useDesign.getState().importJson(new Blob(["{}"]));
+    expect(useDesign.getState().project).toBe(previous);
+    expect(useDesign.getState()).toMatchObject({ busy: null, error: "JSON 导入失败：无效实体" });
+    expect(mockedRequest).not.toHaveBeenCalled();
+  });
+  it("keeps the open project when the imported response violates the current contract", async () => {
+    const previous = useDesign.getState().project;
+    const invalid = version(2, 2.4);
+    invalid.geometry!.design_version = 1;
+    mockedImportJson.mockResolvedValue(invalid);
+    await useDesign.getState().importJson(new Blob(["{}"]));
+    expect(useDesign.getState().project).toBe(previous);
+    expect(useDesign.getState().error).toContain("几何结果与设计版本不同");
+    expect(mockedRequest).not.toHaveBeenCalled();
+  });
+  it("keeps the open project and editor history if refreshing an imported project fails", async () => {
+    const previous = useDesign.getState().project;
+    mockedImportJson.mockResolvedValue({ ...projectFixture(), id: "imported-project" });
+    mockedRequest.mockRejectedValue(new Error("项目列表加载失败"));
+    useDesign.setState({ undoStack: [1], hidden: ["shell"] });
+    await useDesign.getState().importJson(new Blob(["{}"]));
+    expect(useDesign.getState().project).toBe(previous);
+    expect(useDesign.getState()).toMatchObject({ busy: null, error: "项目列表加载失败", undoStack: [1], hidden: ["shell"] });
+  });
   it("records approval for the downloaded PDF content hash and selected tolerance", async () => {
     const drawingSha256 = "a".repeat(64), stepSha256 = "b".repeat(64);
     mockedRequest.mockImplementation(async (path) => {

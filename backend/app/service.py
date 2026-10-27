@@ -23,6 +23,7 @@ from .artifact_files import file_record
 from .dynamics import AnalysisRun, DynamicsRequest, TrajectoryCheck, prepare_dynamics, run_chrono
 from .domain import MAX_STEP_IMPORT_BYTES, PARAMETERS, Datum, DesignBrief, DrawingAnnotation, ExtractedRequirement, Feature, GeometryResult, Joint, ManufacturingRuleSet, ManufacturingSettings, Material, PartDefinition, PartInstance, Pose, Project, SheetMetalBendData, Sketch, Specification, StepImport, StrictModel, analyze_design_brief, default_project, invalidated_features, joint_topology, now
 from .materials import material_catalog
+from .project_document import MAX_PROJECT_DOCUMENT_BYTES, ProjectDocument
 from .rules import hard_failures, run_checks
 from .static_analysis import (StaticAnalysisRequest, StaticAnalysisRun, prepare_static_analysis,
                               run_static as run_calculix, validate_static_request)
@@ -709,6 +710,47 @@ class DesignService:
             shutil.rmtree(directory, ignore_errors=True)
             raise
         self.store.log(project.id, "user", "create_project", 1, "success", message)
+        return project
+
+    async def create_from_json(self, chunks, owner_id):
+        contents = bytearray()
+        async for chunk in chunks:
+            contents.extend(chunk)
+            if len(contents) > MAX_PROJECT_DOCUMENT_BYTES:
+                raise DesignError("project_document_size_limit", "项目 JSON 最多 150 MiB", 413)
+        try:
+            document = ProjectDocument.model_validate_json(contents)
+        except ValueError:
+            raise DesignError("invalid_project_document", "JSON 不符合当前项目结构，或包含禁止的字段/来源记录", 422) from None
+        project = document.project.model_copy(deep=True)
+        definition_ids = {item.definition_id for item in project.part_definitions}
+        instance_ids = {item.instance_id for item in project.instances}
+        project.id, project.current_version, project.created_at = str(uuid4()), 1, now()
+        project.ai_paused = True
+        for record in project.step_imports:
+            record.source_version = 1
+        message = "从当前 JSON 导入设计并重建 CAD"
+        project.history = [{"version": 1, "at": project.created_at, "actor": "user", "tool": "import_json",
+                            "message": message, "source_project_id": document.project.id,
+                            "source_design_version": document.project.current_version,
+                            "source_document_sha256": hashlib.sha256(contents).hexdigest()}]
+        with tempfile.TemporaryDirectory(prefix="json-upload-", dir=self.store.artifacts) as staging:
+            input_files = {}
+            for record, source in document.decoded_sources():
+                path = Path(staging) / record.file_name
+                path.write_bytes(source)
+                input_files[record.file_name] = path
+            project, directory = await self.compute(project, [feature.feature_id for feature in project.features],
+                                                    input_files=input_files)
+            try:
+                if (definition_ids != {item.definition_id for item in project.part_definitions}
+                        or instance_ids != {item.instance_id for item in project.instances}):
+                    raise DesignError("invalid_project_document", "JSON 的零件定义或实例数量与真实 CAD 来源不一致", 422)
+                self.store.save(project, 0, directory, message, owner_id=owner_id,
+                                audit=("user", "import_json", "success", message))
+            except Exception:
+                shutil.rmtree(directory, ignore_errors=True)
+                raise
         return project
 
     async def import_step(self, project_id, expected_version, original_name, chunks, assumed_unit="MM", actor_user_id=None):

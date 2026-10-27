@@ -749,6 +749,13 @@ class Store:
                  "error": json.loads(row[6]) if row[6] else None}
                 for row in rows]
 
+    def get_latest_completed_analysis_run(self, project_id: str, design_version: int, analysis_type: str):
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT id FROM analysis_runs WHERE project_id=? AND design_version=? AND analysis_type=? AND status='completed' AND stale=0 ORDER BY created_at DESC LIMIT 1",
+                (project_id, design_version, analysis_type)).fetchone()
+        return self.get_analysis_run(project_id, row[0], analysis_type) if row else None
+
     def recover_interrupted_analysis_runs(self):
         with self.connect() as db:
             db.execute("UPDATE analysis_runs SET status='failed',error_json=json_object('code','worker_interrupted','message',CASE analysis_type WHEN 'static' THEN '静力分析worker中断；请重新运行' ELSE '服务在分析完成前退出；请重新运行' END),stale=CASE WHEN design_version=(SELECT version FROM projects WHERE id=analysis_runs.project_id) THEN 0 ELSE 1 END,updated_at=? WHERE status='running'",

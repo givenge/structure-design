@@ -1790,6 +1790,39 @@ function StepImportDialog({ onClose }: { onClose: () => void }) {
     </Modal>
   );
 }
+function JsonImportDialog({ onClose }: { onClose: () => void }) {
+  const busy = useDesign((s) => s.busy),
+    error = useDesign((s) => s.error),
+    importJson = useDesign((s) => s.importJson);
+  const [file, setFile] = useState<File | null>(null);
+  return (
+    <Modal title="导入 JSON 项目" onClose={onClose}>
+      <form onSubmit={async (event) => {
+        event.preventDefault();
+        if (!file) return;
+        await importJson(file);
+        if (!useDesign.getState().error) onClose();
+      }}>
+        <div className="modal-content">
+          <label className="stacked-label">
+            项目 JSON 文件
+            <input type="file" accept=".json,application/json"
+              onChange={(event) => setFile(event.target.files?.[0] ?? null)} required />
+          </label>
+          <p className="muted small">选择此前导出的完整项目 JSON，将新建项目并重建模型。文件不超过 150 MiB。</p>
+          {error && <p className="warning-text" role="alert">{error}</p>}
+        </div>
+        <footer>
+          <button className="secondary" type="button" onClick={onClose}>取消</button>
+          <button className="primary" disabled={!file || !!busy}>
+            {busy ? <LoaderCircle size={14} className="spin" /> : <Upload size={14} />}
+            {busy ? "导入并重建中" : "从 JSON 新建项目"}
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  );
+}
 function HistoryDialog({ onClose }: { onClose: () => void }) {
   const versions = useDesign((s) => s.versions),
     project = useDesign((s) => s.project)!,
@@ -2780,7 +2813,7 @@ export default function App() {
     [dock, setDock] = useState<"assistant" | "logs">("assistant"),
     [transformMode, setTransformMode] = useState<"select" | "translate">("select");
   const [dialog, setDialog] = useState<
-      "new" | "add" | "step" | "history" | "candidates" | "spec" | "brief" | "agent" | "access" | "drawing" | null
+      "new" | "add" | "step" | "json" | "history" | "candidates" | "spec" | "brief" | "agent" | "access" | "drawing" | null
     >(null),
     [exportOpen, setExportOpen] = useState(false),
     [drawingTolerance, setDrawingTolerance] = useState(""),
@@ -2929,6 +2962,10 @@ export default function App() {
             onClick={() => setDialog("step")}>
             <Upload size={14} />导入 STEP
           </button>
+          <button className="header-button" disabled={!!busy || !state.connected}
+            onClick={() => setDialog("json")}>
+            <FileJson size={14} />导入 JSON
+          </button>
           {canManageProject && (
             <button className="header-button" disabled={!!busy} onClick={() => setDialog("access")}>
               <UserPlus size={14} />权限
@@ -3017,6 +3054,10 @@ export default function App() {
           <button disabled={!state.connected || !!busy || (currentRole === "viewer" && !state.user.is_admin)} onClick={() => setDialog("step")}>
             <Upload size={14} />
             导入 STEP
+          </button>
+          <button disabled={!state.connected || !!busy} onClick={() => setDialog("json")}>
+            <FileJson size={14} />
+            导入 JSON
           </button>
           <button
             disabled={!project || !!busy}
@@ -3257,7 +3298,7 @@ export default function App() {
               <button
                 aria-label="切换剖切视图"
                 className={view.clip ? "active" : ""}
-                title="剖切视图（不生成截面封口）"
+                title="剖切视图（封口基于显示网格，仅辅助查看；不修改精确实体或导出）"
                 onClick={() => toggle("clip")}
               >
                 <ScanLine size={15} />
@@ -3665,6 +3706,7 @@ export default function App() {
         <AddFeature onClose={() => setDialog(null)} />
       )}
       {dialog === "step" && <StepImportDialog onClose={() => setDialog(null)} />}
+      {dialog === "json" && <JsonImportDialog onClose={() => setDialog(null)} />}
       {dialog === "spec" && project && (
         <SpecDialog onClose={() => setDialog(null)} />
       )}
