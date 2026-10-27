@@ -5,9 +5,9 @@
 ## 当前接续点
 
 - 最新部署接续（2026-10-27）：提交 `a590ceb` 将 Zod 升到 4.6.7，并为 `STRUCTURE_ALLOWED_ORIGINS` 增加精确 HTTPS Origin/Host 白名单；Ubuntu 24.04 ARM64 已拉取并构建。systemd drop-in `/etc/systemd/system/structure-design.service.d/remote-access.conf` 仅允许 `https://arm.grandy.fun:8096`，应用仍只绑定 `127.0.0.1:3017`。公网首页与 health 返回200；配置来源返回200，未配置来源返回403。最后复查 `/api/v1/auth/status` 为 `setup_required=false`，首次管理员初始化已完成。P8.1 仍未验收，health 保持 `production_validated=false`。
-- 当前验证：前端 `npm test` **153 passed /6 files**；`npm run build` TypeScript/Vite通过（1.54s，JS 1,069.26 kB /gzip292.22 kB）；后端 Host/Origin 及 HTTPS 配置边界 **3 passed /1 warning**；`npm audit --omit=dev` **0 vulnerabilities**。远端 `npm ci`、`make build`（4.85s）成功；外部 HTTPS 反代 smoke 通过。全量后端/求解器套件未运行；完整 npm 安装摘要仍报告 1 moderate、2 critical（被 `--omit=dev` 排除）。
-- 本次修改入口：`frontend/package.json`/lock 与 `schema.ts` 的 Zod 4 迁移，`backend/app/main.py`/`backend/tests/test_api.py` 的来源白名单及回归；运行配置位于上述 systemd drop-in。远端 service active，应用代码为 `a590ceb`，仓库已同步到 docs-only 提交 `d73c34a`；项目数据目录仍为 `/home/ubuntu/structure-design-data`（0700）。P3.4 真实模型端点仍未配置。
-- 下一条开发动作：继续 P7.6，设计带版本绑定的 B-rep 面/边标识与通用位置标注，不将网格三角序号当作稳定拓扑引用。P3.4真实模型端点仍需管理员配置；现有 `/api/v1/auth/status` 已显示管理员初始化完成。
+- 当前验证：前端 `npm test` **153 passed /6 files**；`npm run build` TypeScript/Vite通过（1.54s，JS 1,069.26 kB /gzip292.22 kB）；后端 Host/Origin 及 HTTPS 配置边界 **3 passed /1 warning**；`npm audit --omit=dev` **0 vulnerabilities**。远端 `npm ci`、`make build`（4.85s）成功；外部 HTTPS 反代 smoke 通过。P3.4 实际模型两轮变更让真实 CAD 从 v1→v2→v3，25项检查通过、8项保持 not_checked；第二轮无效工具参数被模型纠正后成功提交，临时目录已清理。全量后端/求解器套件未运行；完整 npm 安装摘要仍报告 1 moderate、2 critical（被 `--omit=dev` 排除）。
+- 本次修改入口：`frontend/package.json`/lock 与 `schema.ts` 的 Zod 4 迁移，`backend/app/main.py`/`backend/tests/test_api.py` 的来源白名单及回归；运行配置位于上述 systemd drop-in。远端 service active，应用代码为 `a590ceb`，仓库已同步 `origin/main`；项目数据目录仍为 `/home/ubuntu/structure-design-data`（0700）。管理员配置的 `gpt-6-luna` 端点已通过真实模型调用验收；API key 未回显。
+- 下一条开发动作：继续 P7.6，设计带版本绑定的 B-rep 面/边标识与通用位置标注，不将网格三角序号当作稳定拓扑引用。管理员初始化及 P3.4 实际模型验收均已完成。
 - 首次部署快照（2026-10-27，后由上列配置扩展）：Ubuntu 24.04 ARM64 从 `origin/main` 拉取 `701c6605eebe1e7e020a61e4a7e1b0f4bdaaa496` 并部署到 loopback；当时尚无公网 Origin allowlist，Zod 高危项待修复。systemd `structure-design.service` 与独立 0700 数据目录首次建立；旧验证细节见下方 `validation.md` 部署记录。
 - 最新接续（2026-10-27）：P7.5 当前 JSON 导入与 BOM 已完成并勾选。P7.6 已交付网格预览剖切封口、完整设计输入历史差异、0.125 mm 实例定位回归及跨格式修订证据；仍未完成通用 B-rep 面/边定位，该目标在 [工程图验收矩阵](drawing-acceptance.md) 明确归入 P7.6，因此本项保持 `[ ]`。临时预览使用独立 `/tmp` 数据库，已关闭并清理；实际 `.local-data/` 未访问或修改。
 - 实际验证：P7.5 最近完整 `make test` **447后端 passed /1 warning、18求解器基线 OK、149前端 passed /5 files**。本次 P7.6 前端 `npm test` **153 passed /6 files /571ms**；`make build` TypeScript/Vite成功（1.42s，JS 1,025.79 kB / gzip 276.45 kB，>500 kB chunk 提醒）；定向后端 `test_instances_use_local_pose_and_rebuild_versioned_assembly` 与 `test_four_manufacturing_processes_share_one_step_assembly_and_revision` **2 passed /1 warning /100.70s**；`git diff --check`通过。未在本次前端改动后重跑完整 `make test`。
@@ -174,7 +174,7 @@
 - [x] **P3.1 需求创建与持久对话**：空白/外壳模板新建、明确需求提取、澄清问题/答复/用户确认假设的版本化保存、刷新续聊与当前唯一 Project 绑定通过。空白首个壳体经真实 OCCT/STEP 回读。验证见第5节及 validation.md。
 - [x] **P3.2 工具编排与自动修复**：Agent 写入前读取动态能力、需求、规格、特征、几何与检查；草图/装配变更读取对应结构。关联修改批量提交，CAD 结果回传同版检查。修复预算最多三次并持久化；达到上限停止后续写入，报告工具代码/规则编号并保留当前有效版本。`make test` 与生产构建通过；详见第5节及 validation.md。
 - [x] **P3.3 人工辅助交互**：UI 显示任务阶段、同版修改说明和安全暂停/取消/继续状态；锁定沿用服务端保护；对话仅呈现 user/assistant 文本。前端状态回归与契约构建通过，详见 validation.md。
-- [ ] **P3.4 真实模型验收（环境阻塞）**：当前 `.local-data` Agent 配置为本地解析、无模型名/API key/自定义端点；管理员配置真实模型服务后完成需求→CAD→检查修复→微调→再次修改。模拟协议和本地解析不能替代。
+- [x] **P3.4 真实模型验收**：2026-10-27 使用管理员配置的 `gpt-6-luna` 在隔离临时项目完成真实请求；基于当前需求将壁厚从2.0改为2.7、再改为2.9，经历两次真实 CAD 重建和同版制造检查（各25项 pass、8项 not_checked）。第二轮模型先给出一次无效工具参数，随后纠正并提交成功；项目版本 v1→v2→v3。API key 未回显，测试项目与配置副本均已清理。具体输出见 validation.md。
 
 ### P4 四种工艺（依赖 P1.2、P2；四条路径可并行）
 

@@ -1773,3 +1773,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `backend/app/main.py` 增加 `STRUCTURE_ALLOWED_ORIGINS`：仅接受 HTTPS Origin 配置，Host 必须匹配配置的 authority/hostname，Origin 必须精确匹配，跨站 Fetch Metadata 仍拒绝。定向回归 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py::test_local_session_rejects_foreign_origins_and_unauthorized_mutation backend/tests/test_api.py::test_configured_https_reverse_proxy_origin_is_exact backend/tests/test_api.py::test_remote_origin_configuration_requires_https_origin` → **3 passed /1 Starlette-httpx warning /3.67s**。
 - 远端已 fast-forward 到 `a590ceb6c439ea75537b33fc4a0a5f6f84670c84`，执行 `npm ci` 与 `make build` 成功；systemd drop-in 配置 `STRUCTURE_ALLOWED_ORIGINS=https://arm.grandy.fun:8096` 并重启服务。`https://arm.grandy.fun:8096/` 与 `/api/v1/health` 从公网返回200；同源 Origin 请求返回200，`https://attacker.example` Origin 返回403。后端端口仍只绑定 `127.0.0.1:3017`，数据仍留在 0700 私有目录。
 - 开放时 `/api/v1/auth/status` 为 `setup_required=true`；最后复查已变为 `false`，首次管理员初始化现已完成。health 的 `production_validated` 仍为 false，未运行完整后端/求解器套件，也未完成 P8.1 的备份恢复、登录限速和目标 Linux 求解器验收；本次公网可达仅表示用户管理的 TLS 反代和来源白名单通过冒烟。
+
+## 2026-10-27：P3.4 真实模型端点验收
+
+- 使用管理员登录远端 `/api/v1/auth/login`，再读取受保护的 `/api/v1/agent/config`；确认 `mode=openai_compatible`、模型 `gpt-6-luna`、`api_key_configured=true`，响应不包含 `api_key`。配置仍保存在服务器权限为 0600 的文件中。
+- 从服务端读取同一 `AgentConfig`，复制到 `/home/ubuntu/structure-design-data` 下权限受限的一次性临时目录，使用真实 `DesignService`/CAD worker 和实际外部模型执行 `run_agent`。项目包含明确的控制器壳体需求；连续请求将壁厚从2.0 mm调到2.7 mm，再调到2.9 mm。真实几何/检查随同版修订提交，版本 v1→v2→v3；每轮均为25项 pass、8项 not_checked。第二轮模型首次返回一次 `invalid_tool_arguments`，后续调用修正并成功提交；首轮六个必需读取工具均成功。
+- 测试项目和 API key 配置副本位于隔离的临时目录，执行结束自动删除；远端复查没有残留 `.p34*` 临时目录，正式项目库没有写入，systemd 服务仍 active。API key 未输出到命令结果或验证记录。
+- P3.4 已按真实端点工具调用、真实 CAD 重建、同版制造检查和二次修改验收并勾选。检查中的 `not_checked` 仍按契约显示，不能解释为专业制造验证通过。本次未运行完整 `make test`/求解器套件，也未执行更复杂的空白项目从零建模流程。
