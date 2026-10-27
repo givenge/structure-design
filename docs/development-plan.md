@@ -4,10 +4,11 @@
 
 ## 当前接续点
 
+- 本次服务器更新（2026-10-27）：Ubuntu `/home/ubuntu/structure-design` 从 `0b9d64e` fast-forward 到 `212e859`；远端 `make build` 成功（4.72s），`structure-design.service` 重启后为 active。127.0.0.1:3017 与 `https://arm.grandy.fun:8096` health 均返回 200；公网首页引用新 JS bundle `index-CSPeDPxt.js`，资源包含聊天区拖动控件。远端工作树干净，项目数据未修改；`production_validated=false` 仍保持。
 - 本次 UI 改动（2026-10-27）：聊天/日志 dock 顶部增加水平拖动分隔条；鼠标和触控可调高度，聚焦后支持上下方向键及 Home/End。桌面调整保留视口最小高度，窄屏按视口高度限幅，浏览器尺寸变化时会重新夹定。设置只保存在当前页面状态，刷新后恢复响应式默认高度。
-- 本次验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`npm run build` → TypeScript/Vite成功（1.48s，JS 1,071.42 kB / gzip 293.15 kB）；`git diff --check`通过。构建保留 Zod 注释提示和 >500 kB chunk 提醒；未做浏览器手动拖动验收。
-- 修改入口：`frontend/src/App.tsx` 的 dock 分隔条、指针/键盘调整与窗口重置，`frontend/src/styles.css` 的响应式 grid 行高及拖动手柄。未改后端、项目数据或远端部署；无运行中任务。
-- 尚未完成/下一步：通用 B-rep 面/边定位与真实 CAD/历史版本回归仍是 P7.6 下一项；聊天区高度偏好刷新后不保留。
+- 本次验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；本地 `npm run build` 成功（1.48s，JS 1,071.42 kB / gzip 293.15 kB）；远端构建 4.72s；`git diff --check`通过。构建保留 Zod 注释提示和 >500 kB chunk 提醒；未做浏览器手动拖动验收。
+- 修改入口：`frontend/src/App.tsx` 的 dock 分隔条、指针/键盘调整与窗口重置，`frontend/src/styles.css` 的响应式 grid 行高及拖动手柄。未改后端或项目数据；无运行中任务。
+- 尚未完成/下一步：通用 B-rep 面/边定位与真实 CAD/历史版本回归仍是 P7.6 下一项；聊天区高度偏好刷新后不保留。P8.1 的生产验证状态仍未达成。
 - 本次代码修复（2026-10-27）：测试对话暴露出 AI 工具目录永久隐藏 `delete_feature`，因此无法落实用户之前明确提出的“不要电池”；同侧矩形开口也缺少相交检查。现在仅对用户对话中明确排除、且按特征 ID/名称匹配的组件开放删除，服务端再次校验；其它特征仍不能由 AI 删除。新增同侧开口正面积重叠规则，边界相接不算重叠。
 - 本次验证：定向后端回归 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pytest-agent-deletion-overlap-final-real-cad-20261027 backend/tests/test_domain_service.py::test_ai_component_deletion_requires_explicit_current_user_intent backend/tests/test_domain_service.py::test_opening_overlap_rule_checks_same_side_positive_area_only backend/tests/test_domain_service.py::test_delete_requires_confirmation_and_ai_cannot_supply_it backend/tests/test_api.py::test_provider_can_remove_only_component_explicitly_excluded_in_chat backend/tests/test_requirements.py::test_capability_read_lists_only_current_tools_and_features backend/tests/test_api.py::test_provider_tool_calls_execute_same_validated_service backend/tests/test_requirements.py::test_explicit_ai_component_removal_rebuilds_valid_step` → **7 passed /1 warning**；包含真实 CadQuery/OCP 批量删除重算和 STEP 回读；`git diff --check`通过。未跑完整 `make test` 或真实模型端点。
 - 修改入口：`backend/app/agent.py` 的用户意图识别及动态删除 schema，`backend/app/service.py` 的组件类型/授权校验和批量调用传播，`backend/app/rules.py` 的 `opening.overlap`，以及相应后端回归、契约与验证记录。未改测试对话关联的模型项目、远端项目库或 `.local-data/`；没有运行中的任务。

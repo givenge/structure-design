@@ -1799,4 +1799,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `frontend/src/App.tsx` 为底部聊天/日志 dock 加入水平分隔条：鼠标和触控拖动改变 dock 高度；键盘聚焦后可用上下方向键按 16 px 微调，Home/End 跳到边界。滚动/拖动不影响 CAD 状态。
 - `frontend/src/styles.css` 将桌面和窄屏的固定 dock 行高改为 CSS 变量。桌面拖动至少为视口保留 250 px（宽屏 300 px）；窄屏 dock 高度限制在视口高度的 65% 以内。窗口缩放后重新夹定；高度只在当前页面保持，刷新恢复响应式默认值。
 - 验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`cd frontend && npm run build` → TypeScript/Vite成功（1.48s，JS 1,071.42 kB /gzip293.15 kB）；`git diff --check`通过。构建报告依赖包注释提示和既有 >500 kB chunk 提醒；未做浏览器手动拖动验收。
-- 本次只改前端，没有部署到远端；无运行中任务。
+- 初次本地验证后尚未部署；随后服务器更新见下一节。无运行中任务。
+
+## 2026-10-27：Ubuntu 服务更新至聊天区拖动版本
+
+- 远端 `/home/ubuntu/structure-design` 起始于 `0b9d64e`，工作树干净；快进到 `212e859`，未运行 `npm ci`（依赖锁无变化），远端 `make build` 成功（4.72s，JS 1,071.42 kB / gzip 294.79 kB）。保留 Zod Rollup 注释提示和 >500 kB chunk 提醒。
+- 重启 `structure-design.service` 后状态为 active；`http://127.0.0.1:3017/api/v1/health` 与 `https://arm.grandy.fun:8096/api/v1/health` 均返回 200。公网首页引用 `index-CSPeDPxt.js`，下载该资源并确认包含“调整聊天区高度”控件文本；远端 Git 工作树仍干净。
+- 未迁移或写入项目数据库，`DESIGN_DATA_DIR=/home/ubuntu/structure-design-data` 未修改。没有手动在浏览器拖动验收；health 仍报告 `production_validated=false`，本次不改变 P8.1 状态。
