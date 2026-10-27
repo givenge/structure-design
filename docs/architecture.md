@@ -122,7 +122,7 @@ CNC `counterbore` 的直径与深度同时为0时表示沉孔关闭；对应零�
 | 并发旧任务覆盖 | expected_version + 提交时数据库CAS；前端验证 geometry.design_version |
 | 几何成功误导制造判断 | 经验规则带来源/版本；专业检查 not_checked，界面与报告明确未生产验证 |
 | STEP/STL交付错误 | 真实文件导出与 STEP 导入回归；导出排除器件包络；完整工程图和模具数据不冒充完成 |
-| 凭据/本地服务暴露 | 本机账号、12小时会话、项目成员授权、在途 Agent 权限复查、Origin/Sec-Fetch 检查和 loopback；部署前仍需 TLS、登录限速、密码找回与主机加固 |
+| 凭据/本地服务暴露 | 本机账号、12小时会话、项目成员授权、在途 Agent 权限复查、Origin/Sec-Fetch 检查和 loopback；可用 `STRUCTURE_ALLOWED_ORIGINS` 精确限制 HTTPS 反代 Host/Origin，但仍需登录限速、密码找回、备份恢复与主机加固 |
 | 依赖许可与分发 | 上游许可证与来源单列；二进制分发前整理完整第三方声明和 OCCT 相应义务 |
 
 ## 分阶段计划与验收门槛

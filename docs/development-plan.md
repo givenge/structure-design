@@ -82,7 +82,7 @@
 
 保留 React/TypeScript/Vite/Three.js/Zustand/Zod 前端，FastAPI/Pydantic/SQLite 业务层，独立进程中的 CadQuery/OCP/OCCT。保留严格参数、DAG、增量重算、版本 CAS、失败回滚、真实 STEP/STL、候选对比及历史。
 
-现有硬限制：注塑项目为单 shell + 至多一个 lid；初始 CNC 仅为单矩形 stock + 顶面腔槽/钻孔，尚无侧向刀路；每项目一个材料配置。AI 逐工具立即提交、无持久会话；CAD jobs 在内存。账号与项目角色已支持本机多用户，但部署仍限定 loopback。
+现有硬限制：注塑项目为单 shell + 至多一个 lid；初始 CNC 仅为单矩形 stock + 顶面腔槽/钻孔，尚无侧向刀路；每项目一个材料配置。AI 逐工具立即提交、无持久会话；CAD jobs 在内存。账号与项目角色已支持本机多用户；默认 loopback，可用 `STRUCTURE_ALLOWED_ORIGINS` 限定可信 HTTPS 反向代理来源，但仍未完成 P8.1 验收。
 
 ### 领域与契约
 

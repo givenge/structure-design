@@ -91,7 +91,7 @@ export const featureSchema = z.object({
   feature_id: z.string(),
   name: z.string(),
   type: z.string(),
-  parameters: z.record(z.union([number, z.string(), z.boolean(), z.array(z.string())])),
+  parameters: z.record(z.string(), z.union([number, z.string(), z.boolean(), z.array(z.string())])),
   depends_on: z.array(z.string()),
   target_definition_id: z.string().nullable().default(null),
   status: z.string(),
@@ -152,7 +152,7 @@ export const geometrySchema = z.object({
     "rule_failure",
     "internal_error",
   ]),
-  kernel: z.record(z.unknown()),
+  kernel: z.record(z.string(), z.unknown()),
   exact: z.object({
     format: z.literal("B-rep"),
     valid: z.boolean(),
@@ -355,7 +355,7 @@ export const specSchema = z.object({
   max_dimensions: dimensions,
   wall_range: z.object({ min: number.positive(), max: number.positive() }),
   min_clearance: number.nonnegative(),
-  objectives: z.record(number),
+  objectives: z.record(z.string(), number),
   unknowns: z.array(z.string()),
   confirmed_assumptions: z.array(z.string()),
 });
@@ -680,8 +680,8 @@ export type Version = z.infer<typeof versionSchema>;
 export const candidateSchema = z
   .object({
     candidate_id: z.string(),
-    parameters: z.record(number),
-    variable_values: z.record(number),
+    parameters: z.record(z.string(), number),
+    variable_values: z.record(z.string(), number),
     feasible: z.boolean(),
     failures: z.array(z.string()),
     objectives: z.object({
@@ -747,9 +747,9 @@ export const optimizationSchema = z
     seed: z.number().int(),
     count: z.number().int(),
     algorithm: z.literal("random_sampling"),
-    variables: z.record(z.array(number)),
+    variables: z.record(z.string(), z.array(number)),
     constraints: z.array(z.string()),
-    objective_definitions: z.record(z.string()),
+    objective_definitions: z.record(z.string(), z.string()),
     objective_weights: z.object({
       mass: number,
       cost: number,
@@ -815,7 +815,7 @@ export const taskSchema = z.object({
   stage: z.string(),
   source_version: z.number().int(),
   payload: z.object({ message: z.string(), attempt: z.number().int() }).passthrough(),
-  conversation: z.record(z.unknown()),
+  conversation: z.record(z.string(), z.unknown()),
   result: agentResponseSchema.nullable(),
   error: z.object({ code: z.string(), message: z.string() }).passthrough().nullable(),
   cancel_requested: z.boolean(),
@@ -840,7 +840,7 @@ export const taskSummarySchema = taskSchema.pick({
 export const taskEventSchema = z.object({
   sequence: z.number().int().positive(),
   event: z.string(),
-  data: z.record(z.unknown()),
+  data: z.record(z.string(), z.unknown()),
   created_at: z.string(),
 });
 const vector3Schema = z.tuple([z.number(), z.number(), z.number()]);

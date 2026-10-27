@@ -215,13 +215,13 @@ Project 另有 `rule_set: {rule_set_id, version, source, process, material, wall
 - `POST /api/v1/auth/setup` 仅在尚无账户时创建首位管理员；密码至少12字符。初始化时为已有项目授予该管理员 owner 权限。
 - `POST /api/v1/auth/login` 验证账号密码并返回随机会话 token；`GET /api/v1/auth/me` 返回当前账号；`POST /api/v1/auth/logout` 撤销当前会话。
 - `GET /api/v1/admin/users` 与 `POST /api/v1/admin/users` 仅管理员可用。新账户由管理员创建，初始密码至少12字符。密码使用 scrypt 摘要保存；会话库只存 token 的 SHA-256 摘要。
-- 会话有效期12小时；浏览器仅在 `sessionStorage` 暂存 token。到期后需重新登录。所有受保护 API 仍受 loopback、Origin/Sec-Fetch 和自定义会话头保护。
+- 会话有效期12小时；浏览器仅在 `sessionStorage` 暂存 token。到期后需重新登录。默认仅 loopback 可访问；配置 `STRUCTURE_ALLOWED_ORIGINS` 后仅额外允许列出的 HTTPS Origin 及对应 Host。跨站 `Sec-Fetch-Site` 请求仍拒绝，受保护 API 仍要求自定义会话头。
 - 创建项目的账号自动成为 owner。owner 可通过 `GET/PUT/DELETE /api/v1/projects/{id}/members` 查看、添加/更新和移除成员，角色仅可分配 editor 或 viewer；owner 不可通过该入口降级或移除。管理员可访问全部项目及管理成员。
 - owner/editor 可修改项目；viewer 只能读取项目、历史、操作、任务、BOM 和工程文件。项目列表按成员过滤；无成员关系时项目接口返回404，viewer 写入返回403。Agent 配置仅管理员可读写。Agent 工具写入和 CAD 提交前重新检查发起人的项目权限，成员被移除后在途请求不能继续提交。
 
 ## HTTP `/api/v1`
 
-本机多用户开发；当前仍绑定 loopback，不可直接部署到网络。首次管理员初始化、登录和会话状态接口见上节。除 health、auth/status、auth/setup 与 auth/login 外，接口均要求 `X-Session-Token`；项目资源再按角色检查。每次修改使用 `expected_version`，不匹配 HTTP 409；校验/几何失败不改变当前有效版本。
+默认是 loopback 本机多用户开发。可通过 `STRUCTURE_ALLOWED_ORIGINS` 显式配置一个或多个 HTTPS Origin（逗号分隔），供 TLS 反向代理使用；Host 必须匹配配置的域名，Origin 必须精确匹配，跨站 `Sec-Fetch-Site` 请求仍拒绝。不要把应用端口直接暴露到公网；此路径不等同于 P8.1 部署验收。首次管理员初始化、登录和会话状态接口见上节；首次初始化仍是免登录的一次性接口，应尽快由实例所有者完成。除 health、auth/status、auth/setup 与 auth/login 外，接口均要求 `X-Session-Token`；项目资源再按角色检查。每次修改使用 `expected_version`，不匹配 HTTP 409；校验/几何失败不改变当前有效版本。
 
 - GET /health
 - GET /auth/status → `{setup_required}`

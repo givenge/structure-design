@@ -46,6 +46,24 @@ def test_local_session_rejects_foreign_origins_and_unauthorized_mutation(client)
     assert client.get(f"/api/v1/projects/{project['id']}/export/json?version=1").status_code == 401
 
 
+def test_configured_https_reverse_proxy_origin_is_exact(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRUCTURE_ALLOWED_ORIGINS", "https://arm.grandy.fun:8096")
+    with TestClient(create_app(tmp_path, build=fake_geometry)) as proxy_client:
+        path = "/api/v1/auth/status"
+        allowed = {"Host": "arm.grandy.fun:8096", "Origin": "https://arm.grandy.fun:8096"}
+        assert proxy_client.get(path, headers=allowed).status_code == 200
+        assert proxy_client.get(path, headers={"Host": "arm.grandy.fun:8096"}).status_code == 200
+        assert proxy_client.get(path, headers={**allowed, "Origin": "https://arm.grandy.fun"}).status_code == 403
+        assert proxy_client.get(path, headers={**allowed, "Host": "attacker.example"}).status_code == 403
+        assert proxy_client.get(path, headers={**allowed, "Sec-Fetch-Site": "cross-site"}).status_code == 403
+
+
+def test_remote_origin_configuration_requires_https_origin(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRUCTURE_ALLOWED_ORIGINS", "http://arm.grandy.fun:8096")
+    with pytest.raises(ValueError, match="valid HTTPS origins"):
+        create_app(tmp_path, build=fake_geometry)
+
+
 def test_http_parameter_lock_handover_and_resume(client):
     authorize(client)
     project = client.post("/api/v1/projects", json={}).json()

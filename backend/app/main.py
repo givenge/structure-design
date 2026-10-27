@@ -78,7 +78,28 @@ class ProjectMemberRequest(StrictModel):
     role: Literal["editor", "viewer"]
 
 
+def _remote_access_allowlist() -> tuple[set[str], set[str]]:
+    origins, hosts = set(), set()
+    for value in os.environ.get("STRUCTURE_ALLOWED_ORIGINS", "").split(","):
+        value = value.strip()
+        if not value:
+            continue
+        try:
+            parsed = urlparse(value)
+            hostname = parsed.hostname
+            parsed.port
+        except ValueError as exc:
+            raise ValueError("STRUCTURE_ALLOWED_ORIGINS must contain valid HTTPS origins") from exc
+        if (parsed.scheme != "https" or not hostname or parsed.path or parsed.query or parsed.fragment
+                or parsed.username or parsed.password):
+            raise ValueError("STRUCTURE_ALLOWED_ORIGINS must contain valid HTTPS origins")
+        origins.add(f"https://{parsed.netloc.lower()}")
+        hosts.update((parsed.netloc.lower(), hostname.lower()))
+    return origins, hosts
+
+
 def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
+    allowed_origins, allowed_remote_hosts = _remote_access_allowlist()
     directory = data_dir or Path(os.environ.get("DESIGN_DATA_DIR", Path(__file__).resolve().parents[2] / ".local-data"))
     store = Store(Path(directory))
     service = DesignService(store, build)
@@ -97,13 +118,19 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
-        host = request.url.hostname
-        # testserver is the in-process ASGI test client; network serving remains loopback only.
-        if host not in ("localhost", "127.0.0.1", "::1", "testserver"):
-            return JSONResponse(status_code=403, content={"detail": {"code": "local_only", "message": "仅支持本机开发会话"}})
+        local_hosts = ("localhost", "127.0.0.1", "::1", "testserver")
+        host = (request.url.hostname or "").lower()
+        request_host = request.headers.get("host", "").lower()
+        if host not in local_hosts and request_host not in allowed_remote_hosts:
+            return JSONResponse(status_code=403, content={"detail": {"code": "local_only", "message": "请求 Host 不在本机或可信反代白名单中"}})
         origin = request.headers.get("origin")
-        if origin and urlparse(origin).hostname not in ("localhost", "127.0.0.1", "::1"):
-            return JSONResponse(status_code=403, content={"detail": {"code": "invalid_origin", "message": "拒绝非本机来源"}})
+        if origin:
+            try:
+                origin_host = urlparse(origin).hostname
+            except ValueError:
+                origin_host = None
+            if origin_host not in ("localhost", "127.0.0.1", "::1") and origin not in allowed_origins:
+                return JSONResponse(status_code=403, content={"detail": {"code": "invalid_origin", "message": "拒绝非本机或未配置的来源"}})
         if request.headers.get("sec-fetch-site") == "cross-site":
             return JSONResponse(status_code=403, content={"detail": {"code": "cross_site", "message": "拒绝跨站会话访问"}})
         return await call_next(request)
