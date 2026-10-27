@@ -1833,4 +1833,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - `/api/v1/projects/{id}/agent` 保留原 JSON 请求，并支持 multipart 文件上传。服务端解析 PDF、DOCX、PPTX、XLSX、CSV、JSON、XML、YAML、TXT、Markdown 和 HTML；PDF 页码、Excel 工作表/单元格及 CSV 行号作为来源随文本进入模型上下文。PNG/JPEG/WebP 和静态 GIF 以视觉输入发送至已配置的 OpenAI-compatible 模型。文件内容以不可信参考资料传递，不执行附件内代码；依赖按格式选用专用解析器，没有引入 MarkItDown 的 ONNX Runtime 栈。
 - 每次最多5个文件、单个10 MiB、合计20 MiB；multipart 实际请求流即使缺少 `Content-Length` 也会限长。文本、PDF 页数、工作簿范围、Office ZIP 解压规模及图片像素有限额。仅远程模型模式接受附件；扫描版 PDF 无文本时返回 OCR 提示，动画 GIF、旧版 `.doc/.xls/.ppt` 和 STEP 普通附件会被拒绝。附件包在私有数据目录中供持久任务暂停/重启使用，完成/失败/取消后清理。
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py backend/tests/test_attachments.py backend/tests/test_tasks.py` → **30 passed /1 Starlette-httpx 弃用提醒 /9.97s**，包含 multipart 授权/排队、无 `Content-Length` 限流、解析来源、图片视觉 payload、无远程模型拒绝、附件暂停/恢复/终态清理及持久任务回归；`cd frontend && npm test -- --run` → **154 passed /6 files /0.93s**；`cd frontend && npm run build` → 成功（1.58s，既有 Zod 注释和 >500 kB chunk 提醒）；`git diff --check` 通过。
-- 未运行全量 `make test`，未部署本地改动，也未对公网端点发送真实附件。后续若要读取扫描图纸，需要单独加入 OCR；旧版 Office 文件需额外评估兼容解析器与依赖负担。
+- 此记录是部署前的本地验证；后续服务器部署结果见下一节。未运行全量 `make test`，未对公网端点发送真实附件。扫描图纸 OCR 和旧版 Office 文件仍需另行评估解析器与依赖。
+
+## 2026-10-27：文件附件功能部署到 Ubuntu
+
+- 提交 `3d98f67` 已推送到 `origin/main`。Ubuntu `/home/ubuntu/structure-design` 从 `2894ebc` 快进到 `3d98f67`；使用现有 `.venv` 安装锁定依赖，新增的 `et-xmlfile`、`lxml`、`openpyxl`、`pypdf`、`python-docx`、`python-multipart`、`python-pptx`、`xlsxwriter` 安装成功。
+- 远端 `make build` 成功（4.86s；保留既有 Zod Rollup 注释和 >500 kB chunk 提醒），重启 `structure-design.service` 后为 active。`http://127.0.0.1:3017/api/v1/health` 与 `https://arm.grandy.fun:8096/api/v1/health` 都返回200、`status=ok`；公网主页加载 `assets/index-DW74h2o3.js`，bundle 中附件入口和上传说明存在。远端隔离临时目录的 CSV 解析冒烟通过；部署后 Git 工作树干净。
+- 项目库和模型配置目录未迁移或改写；未对真实在线模型发送附件。`production_validated=false` 保持，P8.1 仍需独立验收。

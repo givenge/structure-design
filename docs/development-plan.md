@@ -5,9 +5,10 @@
 ## 当前接续点
 
 - 本次文件附件解析（2026-10-27）：设计助手支持 multipart 上传常见参数文档和图片；后端提取 PDF/Word/PowerPoint/Excel/CSV/JSON/YAML/XML/TXT/Markdown/HTML 文本并保留页/表格/单元格等来源，图片作为视觉输入传给配置的远程模型。请求体、文件数/大小、图片像素和 Office 压缩包均有限制；附件按不可信资料处理，临时文件在持久任务暂停时保留、终态清理。扫描 PDF OCR 和旧版 Office 格式未支持，STEP 继续使用专用导入接口。
-- 本次验证：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py backend/tests/test_attachments.py backend/tests/test_tasks.py` → **30 passed /1 Starlette-httpx 弃用提醒**；`cd frontend && npm test -- --run` → **154 passed /6 files**；`cd frontend && npm run build` 成功（保留既有 Zod 注释和 >500 kB chunk 提醒）；`git diff --check` 通过。未运行完整 `make test`，未部署。
-- 修改入口：`backend/app/attachments.py` 解析/限额/私有附件包，`backend/app/main.py` multipart API，`backend/app/agent.py` 模型消息，`backend/app/service.py` 持久任务清理，前端聊天上传入口及 store，相关测试和 README/架构/契约文档。无运行中的测试或服务任务；测试通过隔离目录运行，未访问 `.local-data/`。
-- 尚未完成/下一步：附件 P3.5 已通过定向验收；扫描 PDF OCR、旧版 `.doc/.xls/.ppt` 仍不支持，完整 `make test` 未运行，代码未部署。产品主线继续 P7.6 通用 B-rep 面/边定位与真实 CAD/历史版本回归。
+- 本次验证：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py backend/tests/test_attachments.py backend/tests/test_tasks.py` → **30 passed /1 Starlette-httpx 弃用提醒**；`cd frontend && npm test -- --run` → **154 passed /6 files**；`cd frontend && npm run build` 成功（保留既有 Zod 注释和 >500 kB chunk 提醒）；`git diff --check` 通过。未运行完整 `make test`。
+- 修改入口：`backend/app/attachments.py` 解析/限额/私有附件包，`backend/app/main.py` multipart API，`backend/app/agent.py` 模型消息，`backend/app/service.py` 持久任务清理，前端聊天上传入口及 store，相关测试和 README/架构/契约文档。无运行中的任务；测试通过隔离目录运行，未访问 `.local-data/`。
+- 远端部署：Ubuntu `/home/ubuntu/structure-design` 已更新至 `3d98f67`；依赖安装成功，`make build` 成功（4.86s），`structure-design.service` 为 active。本机与公网 `/api/v1/health` 均返回200，公网 bundle 确认包含附件入口，远端 CSV 解析冒烟通过，工作树干净。
+- 尚未完成/下一步：附件 P3.5 已部署；扫描 PDF OCR、旧版 `.doc/.xls/.ppt` 仍不支持，完整 `make test` 未运行，也未向真实模型端点发送附件。产品主线继续 P7.6 通用 B-rep 面/边定位与真实 CAD/历史版本回归；`production_validated=false` 保持。
 - 本次通用设计能力移植（2026-10-27）：新增 `skills/mechanical-product-design/SKILL.md`，将用途/装配优先、避免无依据添加零件、按用户指定连接结构选型和如实报告验证边界的指导注入所有模型 Agent 系统提示；不扩展工具权限。新建项目的前端与 API 默认改为空白机械结构，电子设备外壳仍可显式选择。
 - 远端模型复核：移除不适用于收纳箱的螺丝柱/定位销并增加卡扣结构，当前真实 CAD 精确实体有效；同版检查为 **9 通过、2 需修改、6 未验证**，四项卡扣几何检查通过。注塑直抽/侧抽各有一项失败，保持力、挠度、装配力和循环寿命仍未验证。未导出 STEP，未做实物或专业模具验证。模型和项目数据只留在远端应用。
 - 本次验证：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py::test_new_projects_default_to_blank backend/tests/test_api.py::test_local_session_rejects_foreign_origins_and_unauthorized_mutation backend/tests/test_api.py::test_provider_tool_calls_execute_same_validated_service` → **3 passed /1 Starlette-httpx 弃用提醒**；`cd frontend && npm test -- --run` → **153 passed /6 files**；`cd frontend && npm run build` → 成功；最终 `git diff --check` 通过。未运行完整 `make test`，未部署本轮代码。
