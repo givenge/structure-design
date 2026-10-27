@@ -2937,6 +2937,7 @@ export default function App() {
   }
   const currentRole = state.projects.find((item) => item.id === project?.id)?.role;
   const canManageProject = !!state.user?.is_admin || currentRole === "owner";
+  const canEditProject = !!state.user?.is_admin || currentRole === "owner" || currentRole === "editor";
   const activeTaskHere = !!state.activeTaskId && state.activeTaskProjectId === project?.id;
   const taskStatusLabel = state.taskStatus === "queued" ? "排队中"
     : state.taskStatus === "running" ? "执行中"
@@ -3541,6 +3542,20 @@ export default function App() {
                   {checkFilter !== "all" && <button type="button" className="check-filter-reset"
                     onClick={() => setCheckFilter("all")}>显示全部</button>}
                 </p>
+                {failCount > 0 && <button
+                  type="button"
+                  className="checks-repair-button"
+                  disabled={!canEditProject || !!busy || !!state.activeTaskId}
+                  title={!canEditProject ? "当前项目角色只有查看权限" : "让 AI 根据当前失败检查尝试修复并重新检查"}
+                  onClick={() => void state.agent(
+                    `请基于当前设计 v${project?.current_version}，修复检查报告中所有“需修改”的问题（当前 ${failCount} 项）。只修改与这些失败直接相关的内容，保留已确认需求和锁定参数；不得放宽检查规则或伪造通过结果。使用现有设计工具修改，每次提交后依据同版检查结果继续修复，最多尝试 3 次；如果缺少必要尺寸、来源或约束，先停止并说明需要确认什么。结束时列出已修复和仍未通过的检查。`,
+                    !!project?.ai_paused,
+                  )}
+                >
+                  <Sparkles size={13} />
+                  AI 修复需修改项
+                  <span>{failCount}</span>
+                </button>}
                 <CheckList checks={visibleChecks} />
                 <p className="scope-note">
                   通过基础检查不代表可以生产。

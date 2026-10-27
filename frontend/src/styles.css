@@ -1316,6 +1316,26 @@ button.danger {
   color: #537e9b;
   font-size: 9px;
 }
+.checks-repair-button {
+  width: calc(100% - 36px);
+  min-height: 34px;
+  justify-content: flex-start;
+  margin: 8px 18px 2px;
+  padding: 7px 9px;
+  border: 1px solid #d5e2eb;
+  border-radius: 5px;
+  background: #f4f8fb;
+  color: #456f8e;
+  font-size: 10px;
+}
+.checks-repair-button:not(:disabled):hover {
+  background: #eaf2f7;
+}
+.checks-repair-button > span {
+  margin-left: auto;
+  color: #a8754d;
+  font-family: "IBM Plex Mono", monospace;
+}
 .inspector-content > .scope-note {
   margin: 15px 18px;
 }

@@ -1811,3 +1811,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 
 - 检查面板的通过、需修改、未验证三个计数可筛选列表；再次点击当前状态或点“显示全部”可还原。计数始终展示当前版本的全部检查，项目切换时重置筛选。没有更改后端检查逻辑或数据。
 - 本地验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`cd frontend && npm run build` → TypeScript/Vite成功（1.50s，JS 1,072.42 kB / gzip 293.38 kB）；`git diff --check`通过。构建保留既有依赖注释和 >500 kB chunk 提醒；未运行完整 `make test` 或手动浏览器交互。
+
+## 2026-10-27：一键让 AI 修复失败检查
+
+- 检查报告新增“AI 修复需修改项”，点击后通过现有 Agent 持久任务提交当前设计版本和失败项总数；复用写权限、人工暂停恢复、必需读取、工具校验、版本 CAS 与检查失败自动重试，不增加修改接口。
+- 提示要求只处理与当前失败直接相关的设计，保留已确认需求和锁定参数；每次提交按同版规则重检，最多修复3次，缺尺寸/来源/约束时停止并询问；UI 对只读成员、忙碌状态和在途任务禁用。
+- 本地验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`cd frontend && npm run build` → TypeScript/Vite成功（1.48s，JS 1,073.40 kB / gzip 293.81 kB）；`git diff --check`通过。保留 Zod Rollup 注释和 >500 kB chunk 提醒。
+- 尚未在真实在线模型上对带失败项的项目执行端到端修复；本地项目库与线上项目数据未改。

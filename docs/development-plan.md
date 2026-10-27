@@ -4,6 +4,10 @@
 
 ## 当前接续点
 
+- 本次 UI 改动（2026-10-27）：检查报告新增“AI 修复需修改项”按钮，将当前版本与失败项数量交给现有持久 Agent 任务，失败规则由服务端同版重检；模型仍遵守最多3次修复，缺必要信息时停止并说明。viewer、正在执行任务或忙碌时不可启动；人工接管项目通过已有恢复标志继续。
+- 本次验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`npm run build` → TypeScript/Vite成功（1.48s，JS 1,073.40 kB / gzip 293.81 kB）；`git diff --check`通过。构建保留现有依赖注释提示与 >500 kB chunk 提醒；未运行完整 `make test` 或触发真实模型修复任务。
+- 修改入口：`frontend/src/App.tsx` 检查报告按钮调用现有 `state.agent`，`frontend/src/styles.css` 按钮样式。未改服务端规则或跳过既有任务权限/修订检查；无运行中任务。
+- 尚未完成/下一步：尚未通过真实在线模型在带失败项的项目上执行端到端修复验收；P7.6 通用 B-rep 面/边定位仍需真实 CAD/历史版本回归。
 - 本次 UI 改动（2026-10-27）：检查报告的“通过 / 需修改 / 未验证”计数现在可点击筛选，重复点击或“显示全部”可清除筛选；切换项目会重置。摘要计数保持完整报告总数。
 - 本次验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`npm run build` → TypeScript/Vite成功（1.50s，JS 1,072.42 kB / gzip 293.38 kB）；`git diff --check`通过。保留现有 Zod 注释提示和 >500 kB chunk 提醒；未跑后端全量测试或浏览器手动交互。
 - 修改入口：`frontend/src/App.tsx` 添加按检查状态筛选及全部复位，`frontend/src/styles.css` 将三个计数做为可操作的筛选控件。没有改变检查结果或后端规则。
