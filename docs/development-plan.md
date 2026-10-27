@@ -4,8 +4,12 @@
 
 ## 当前接续点
 
-- 真实外壳创建（2026-10-27）：通过远端 API 新建了一个独立项目，使用内置参数化外壳模板和真实 CAD worker；已保存 v1，几何成功且 B-rep 有效，STEP 导出通过头部/实体检查（2 个实体）。未覆盖或改写已有项目；项目标识和专有几何不进入代码仓库。本轮无源代码修改、未运行完整测试套件，systemd 服务仍 active。
-- 下一条可直接执行动作：在应用项目列表中打开刚创建的外壳，确认未定材料/防护等级/连接方式后再按需要追加特征；开发主线继续 P7.6 通用 B-rep 面/边定位。
+- 本次代码修复（2026-10-27）：测试对话暴露出 AI 工具目录永久隐藏 `delete_feature`，因此无法落实用户之前明确提出的“不要电池”；同侧矩形开口也缺少相交检查。现在仅对用户对话中明确排除、且按特征 ID/名称匹配的组件开放删除，服务端再次校验；其它特征仍不能由 AI 删除。新增同侧开口正面积重叠规则，边界相接不算重叠。
+- 本次验证：定向后端回归 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pytest-agent-deletion-overlap-final-real-cad-20261027 backend/tests/test_domain_service.py::test_ai_component_deletion_requires_explicit_current_user_intent backend/tests/test_domain_service.py::test_opening_overlap_rule_checks_same_side_positive_area_only backend/tests/test_domain_service.py::test_delete_requires_confirmation_and_ai_cannot_supply_it backend/tests/test_api.py::test_provider_can_remove_only_component_explicitly_excluded_in_chat backend/tests/test_requirements.py::test_capability_read_lists_only_current_tools_and_features backend/tests/test_api.py::test_provider_tool_calls_execute_same_validated_service backend/tests/test_requirements.py::test_explicit_ai_component_removal_rebuilds_valid_step` → **7 passed /1 warning**；包含真实 CadQuery/OCP 批量删除重算和 STEP 回读；`git diff --check`通过。未跑完整 `make test` 或真实模型端点。
+- 修改入口：`backend/app/agent.py` 的用户意图识别及动态删除 schema，`backend/app/service.py` 的组件类型/授权校验和批量调用传播，`backend/app/rules.py` 的 `opening.overlap`，以及相应后端回归、契约与验证记录。未改测试对话关联的模型项目、远端项目库或 `.local-data/`；没有运行中的任务。
+- 尚未完成/下一步：P7.6 仍需实现带版本绑定的通用 B-rep 面/边定位并补真实 CAD/历史回归。P3.4 已验收、没有环境阻塞；显式删除意图目前只匹配用户对话中的组件 ID/名称，不支持未配置别名的同义词。产品主线直接动作仍是继续 P7.6。
+- 上一项真实外壳创建（2026-10-27）：通过远端 API 新建了独立项目，使用内置参数化外壳模板和真实 CAD worker；已保存 v1，几何成功且 B-rep 有效，STEP 导出通过头部/实体检查（2 个实体）。未覆盖或改写已有项目；项目标识和专有几何不进入代码仓库。远端 systemd 服务仍 active。
+- 前次动作之后的交接：在应用项目列表中打开刚创建的外壳，确认未定材料/防护等级/连接方式后再按需要追加特征；开发主线继续 P7.6 通用 B-rep 面/边定位。
 - 最新部署接续（2026-10-27）：提交 `a590ceb` 将 Zod 升到 4.6.7，并为 `STRUCTURE_ALLOWED_ORIGINS` 增加精确 HTTPS Origin/Host 白名单；Ubuntu 24.04 ARM64 已拉取并构建。systemd drop-in `/etc/systemd/system/structure-design.service.d/remote-access.conf` 仅允许 `https://arm.grandy.fun:8096`，应用仍只绑定 `127.0.0.1:3017`。公网首页与 health 返回200；配置来源返回200，未配置来源返回403。最后复查 `/api/v1/auth/status` 为 `setup_required=false`，首次管理员初始化已完成。P8.1 仍未验收，health 保持 `production_validated=false`。
 - 当前验证：前端 `npm test` **153 passed /6 files**；`npm run build` TypeScript/Vite通过（1.54s，JS 1,069.26 kB /gzip292.22 kB）；后端 Host/Origin 及 HTTPS 配置边界 **3 passed /1 warning**；`npm audit --omit=dev` **0 vulnerabilities**。远端 `npm ci`、`make build`（4.85s）成功；外部 HTTPS 反代 smoke 通过。P3.4 实际模型两轮变更让真实 CAD 从 v1→v2→v3，25项检查通过、8项保持 not_checked；第二轮无效工具参数被模型纠正后成功提交，临时目录已清理。全量后端/求解器套件未运行；完整 npm 安装摘要仍报告 1 moderate、2 critical（被 `--omit=dev` 排除）。
 - 本次修改入口：`frontend/package.json`/lock 与 `schema.ts` 的 Zod 4 迁移，`backend/app/main.py`/`backend/tests/test_api.py` 的来源白名单及回归；运行配置位于上述 systemd drop-in。远端 service active，应用代码为 `a590ceb`，仓库已同步 `origin/main`；项目数据目录仍为 `/home/ubuntu/structure-design-data`（0700）。管理员配置的 `gpt-6-luna` 端点已通过真实模型调用验收；API key 未回显。
@@ -265,7 +269,7 @@
 ### 2026-10-19：单一开发版本决策与 P1.4 参数锁/人工接管
 
 - 文档现明确：项目只维护一个正在演进的开发版本，不做旧 API/设计 JSON 向后兼容；`current_version` 仅为设计修订号。该日源码曾有 `/api/v1` 与早期只读 `/api/v2` 路由及旧快照适配；这些原型已在 2026-10-20 删除，当前只有 `/api/v1`。
-- `Project` 保存 `locked_parameters` 和 `ai_paused`。`set_parameter_locks` 仅允许用户锁/解锁现有特征参数；锁路径经 Project 模型校验，删除特征会清理对应锁。AI 更新被锁参数返回 `parameter_locked`，未知参数路径在服务端拒绝。
+- `Project` 保存 `locked_parameters` 和 `ai_paused`。`set_parameter_locks` 仅允许用户锁/解锁现有特征参数；锁路径经 Project 模型校验，删除特征会清理对应锁。AI 更新被锁参数返回 `parameter_locked`，未知参数路径在服务端拒绝；AI 仅能删除用户明确排除且能力 schema 指定的 component。
 - 人工参数修改、批量修改、恢复和锁调整会暂停 AI。暂停时 `/agent` 拒绝新调用；显式 `resume: true` 先保存协作状态新版本，再从该最新版本运行。恢复及锁调整不重建几何，只把已验证几何/检查绑定到新修订号；真实参数修改仍正常 CAD 重算。前端参数面板支持按特征批量锁定/解锁，并显示人工接管状态。
 - 运行中的模型 HTTP 请求不支持主动取消；服务端版本检查和最终快照检查拒绝接管期间的后续写入及陈旧响应。该取消能力留待 P1.6 持久任务。
 - 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_domain_service.py backend/tests/test_api.py` → **40 passed**；`cd frontend && npm test` → **185 passed / 6 files**。

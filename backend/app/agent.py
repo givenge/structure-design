@@ -27,6 +27,40 @@ ASSEMBLY_WRITES = {"create_part_instance", "update_part_instance_pose", "delete_
                    "create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint"}
 SKETCH_WRITES = {"create_sketch", "update_sketch"}
 
+# shortcut: only explicit, locally named component intents authorize deletion; add reviewed aliases if imported parts need synonym matching.
+_COMPONENT_INTENT = re.compile(
+    r"(?P<protect>不要|别)\s*(?:删除|移除|去掉|拆除|取消)\s*(?P<protected>[\w\u3400-\u9fff-]+)"
+    r"|(?P<remove>不再需要|不需要|无需|不想要|不再保留|不保留|不要|去掉|移除|删除|拆除|取消)\s*(?P<removed>[\w\u3400-\u9fff-]+)"
+    r"|(?P<retain>保留|继续使用|继续保留|恢复|仍需|(?<!不)需要)\s*(?P<retained>[\w\u3400-\u9fff-]+)"
+    r"|(?P<english_remove>don't need|do not need|no longer need|without|remove|delete)\s+(?:(?:the|a|an)\s+)?(?P<removed_en>[\w-]+(?:\s+[\w-]+){0,2})"
+    r"|(?P<english_retain>keep|retain|restore|continue using)\s+(?:(?:the|a|an)\s+)?(?P<retained_en>[\w-]+(?:\s+[\w-]+){0,2})",
+    re.I,
+)
+
+
+def _explicit_component_deletions(project, user_messages):
+    components = [feature for feature in project.features if feature.type == "component"]
+    requested = set()
+    for feature in components:
+        labels = [re.sub(r"\W+", "", value.casefold()) for value in (feature.feature_id, feature.name)]
+        remove = False
+        for message in user_messages:
+            if "?" in message or "？" in message or re.search(r"如果|假设|为什么|为何|是否|要不要|\bif\b|\bwhy\b", message, re.I):
+                continue
+            for match in _COMPONENT_INTENT.finditer(message):
+                context = message[max(0, match.start() - 8):match.start()]
+                if re.search(r"(?:不是说|并不是说|并非|并不是|不是|不认为|不代表)\s*$", context):
+                    continue
+                target = next((match.group(name) for name in (
+                    "protected", "removed", "retained", "removed_en", "retained_en",
+                ) if match.group(name)), "")
+                target = re.sub(r"\W+", "", target.casefold()).removesuffix("了").removesuffix("啦")
+                if len(target) >= 2 and any(target in label or label in target for label in labels if label):
+                    remove = bool(match.group("remove") or match.group("english_remove"))
+        if remove:
+            requested.add(feature.feature_id)
+    return requested
+
 
 class AgentConfig(StrictModel):
     mode: Literal["local", "openai_compatible"] = "local"
@@ -93,6 +127,12 @@ async def run_agent(service, project_id, expected_version, message, resume=False
     calls, messages = [], []
     state = conversation_state if isinstance(conversation_state, dict) else {}
     conversation = state.get("messages", [])
+    user_messages = [item["content"] for item in conversation
+                     if isinstance(item, dict) and item.get("role") == "user" and isinstance(item.get("content"), str)]
+    last_message = conversation[-1] if conversation else None
+    if not isinstance(last_message, dict) or last_message.get("role") != "user" or last_message.get("content") != message:
+        user_messages.append(message)
+    authorized_component_deletions = _explicit_component_deletions(project, user_messages)
     pending_calls = state.get("pending_calls", [])
     turns = state.get("turns", 0)
     read_tools = {name for name in state.get("read_tools", []) if name in READ_TOOLS}
@@ -125,7 +165,8 @@ async def run_agent(service, project_id, expected_version, message, resume=False
         nonlocal project
         if not task_id:
             project, result = await service.tool(project_id, name, project.current_version, arguments,
-                                                 actor="ai", actor_user_id=user_id)
+                                                 actor="ai", actor_user_id=user_id,
+                                                 ai_authorized_component_deletions=authorized_component_deletions)
         else:
             durable_step_key = f"{attempt}:{step_key}"
             try:
@@ -155,7 +196,8 @@ async def run_agent(service, project_id, expected_version, message, resume=False
                 try:
                     project, result = await service.tool(project_id, name, step["source_version"], arguments,
                                                          actor="ai", actor_user_id=user_id,
-                                                         task_context=task_context)
+                                                         task_context=task_context,
+                                                         ai_authorized_component_deletions=authorized_component_deletions)
                 except Exception as exc:
                     code = exc.code if isinstance(exc, DesignError) else "invalid_tool_arguments"
                     detail = exc.message if isinstance(exc, DesignError) else "工具参数无效；未应用该调用"
@@ -236,8 +278,19 @@ async def run_agent(service, project_id, expected_version, message, resume=False
 当前 CNC 仅支持在空白 CNC 项目中创建一个矩形 stock，再添加其 pocket/counterbore；加工从 +Z 顶面进入。修改工艺为 cnc 后再创建毛坯。工具刃长/直径是用户输入，几何与规则检查不覆盖装夹、完整刀路或切削参数。
 当前钣金仅支持空白项目中的恒厚矩形板、90°圆柱折弯直边法兰和板面圆孔/圆角槽；先设 process=sheet_metal，再建立 sheet_blank。多条法兰组成 L/U/Z 或带角部避让的托盘。只有用户提供且与材料牌号、板厚、内弯半径匹配的来源 K 因子才可生成展开 DXF；按 BA=π/2×(内弯半径+K×板厚) 计算，不得自行补 K、转换来源或宣称已验证回弹/成形能力。
 当前 FDM 使用现有参数化实体生成闭合 STL；用户提供设备包络、最小壁厚/细节阈值和悬垂角后执行对应检查，可选择 X/Y/Z 轴朝上并据此定向 STL。缺阈值显示未检查；悬垂检测是三角面法线启发式，不生成支撑或 G-code。
-不得执行删除、伪造用户确认或绕过工具；最多8轮、16次工具调用。用中文简洁报告修改、检查结果和未解决问题。"""
-    tool_schemas = [{"type": "function", "function": {"name": name, "description": f"受控工程工具 {name}；调用后以返回的新版本为准", "parameters": schema.model_json_schema()}} for name, schema in TOOL_ARGUMENTS.items() if name not in ("delete_feature", "delete_part_instance", "set_parameter_locks", "update_part_manufacturing")]
+只有当用户在对话中明确表示不再需要某个组件、且 delete_feature schema 列出了该组件 ID 时，才可删除该组件；不得删除其他特征、伪造用户确认或绕过工具。最多8轮、16次工具调用。用中文简洁报告修改、检查结果和未解决问题。"""
+    tool_schemas = []
+    for name, schema in TOOL_ARGUMENTS.items():
+        if name in ("delete_feature", "delete_part_instance", "set_parameter_locks", "update_part_manufacturing"):
+            if name != "delete_feature" or not authorized_component_deletions:
+                continue
+        parameters = schema.model_json_schema()
+        if name == "delete_feature":
+            parameters["properties"]["feature_id"]["enum"] = sorted(authorized_component_deletions)
+        tool_schemas.append({"type": "function", "function": {
+            "name": name, "description": f"受控工程工具 {name}；调用后以返回的新版本为准",
+            "parameters": parameters,
+        }})
     if not conversation:
         conversation = [{"role": "system", "content": system}, {"role": "user", "content": message}]
     else:

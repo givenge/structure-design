@@ -1786,3 +1786,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 经管理员 API 在远端私有项目库创建独立项目，使用应用内置的参数化外壳模板；创建过程由生产 `DesignService`/CAD worker 完成，没有调用假几何 fixture，也未覆盖已有项目。项目身份和详细几何不写入仓库。
 - 通过项目读取接口确认 v1 几何状态为 `success`、精确 B-rep `valid=true`、包含2个实体；按 `version=1` 下载 STEP，文件头为 `ISO-10303-21;`，大小167,856字节。服务器 systemd 服务保持 active。
 - 本轮无源代码修改；未运行完整测试套件。STEP 校验只证明实体可导出，不代表材料、防护等级、接口、密封或实物制造条件已确认。
+
+## 2026-10-27：显式组件移除与侧壁开口重叠检查
+
+- 测试对话审查发现：Agent schema 永久隐藏 `delete_feature`，服务层也一律拒绝 AI 删除；用户明确表示“不需要电池”后，模型仍无法移除旧组件。现在 Agent 只扫描服务端持久化的 user-role 对话，对按组件 ID/名称明确排除的 `component` 暴露受限删除 schema；服务端在直接工具和 `apply_design_changes` 两条路径再次校验授权 ID 与组件类型。有依赖仍拒绝，模型消息不能自授权限，普通用户删除仍需 `confirm: true`。意图匹配只识别显式词句和当前名称/ID，不猜未声明的同义词。
+- 原测试几何的 I/O 与 PCIe 矩形落在同一侧壁且投影重叠；此前规则只分别检查开口是否位于壁段范围内。新增 `opening.overlap`，仅报告同一侧矩形区域的正面积重叠；边界相接与相对侧开口不判重叠。现有 OCCT 干涉检查和侧抽/直抽诊断维持原义。
+- 定向回归：`sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pytest-agent-deletion-overlap-final-real-cad-20261027 backend/tests/test_domain_service.py::test_ai_component_deletion_requires_explicit_current_user_intent backend/tests/test_domain_service.py::test_opening_overlap_rule_checks_same_side_positive_area_only backend/tests/test_domain_service.py::test_delete_requires_confirmation_and_ai_cannot_supply_it backend/tests/test_api.py::test_provider_can_remove_only_component_explicitly_excluded_in_chat backend/tests/test_requirements.py::test_capability_read_lists_only_current_tools_and_features backend/tests/test_api.py::test_provider_tool_calls_execute_same_validated_service backend/tests/test_requirements.py::test_explicit_ai_component_removal_rebuilds_valid_step` → **7 passed /1 Starlette-httpx 弃用提醒**；最后一项通过 `apply_design_changes` 做 CadQuery/OCP 重算并读回 STEP，确认实体有效且已移除电池包络。
+- 未运行完整 `make test`、真实模型端点或部署。没有改动测试对话相关的远端项目和项目数据，`.local-data/` 未访问；没有运行中任务。`git diff --check`通过。

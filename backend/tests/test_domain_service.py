@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from app.agent import ConfigPatch, run_agent, update_config
+from app.agent import ConfigPatch, _explicit_component_deletions, run_agent, update_config
 from app.domain import Feature, Joint, PreviewMesh, Project, ShellParameters, default_project, dependency_order, invalidated_features
 from app.rules import hard_failures, overlap, run_checks
 from app.service import ApplyCandidateArguments, ApplyDesignChangesArguments, CandidateArguments, DesignService
@@ -22,10 +22,11 @@ def fake_geometry(project, directory):
     volume = (2 * shell["length"] * shell["width"] + 2 * shell["height"] * (shell["length"] + shell["width"])) * shell["wall_thickness"]
     definitions = {part["definition_id"]: part for part in project.get("part_definitions", [])}
     instances = project.get("instances", [])
+    feature_ids = {feature["feature_id"] for feature in project.get("features", [])}
     sources = [(instance["instance_id"], definitions[instance["definition_id"]]["source_part_id"],
                 "envelope" if definitions[instance["definition_id"]]["kind"] == "reference" else "manufactured")
                for instance in instances if instance["definition_id"] in definitions
-               and definitions[instance["definition_id"]].get("source_part_id")]
+               and definitions[instance["definition_id"]].get("source_part_id") in feature_ids]
     if not definitions:
         sources = [(feature["feature_id"], feature["feature_id"],
                     "envelope" if feature["type"] == "component" else "manufactured")
@@ -99,6 +100,18 @@ def test_rules_report_component_interference_and_unchecked_simulation(service):
     assert all(c["design_version"] == project.current_version and c["rule_set_version"] == "1.0" for c in checks)
 
 
+def test_ai_component_deletion_requires_explicit_current_user_intent(service):
+    project = run(service.create())
+    assert _explicit_component_deletions(project, ["不需要电池"]) == {"battery"}
+    assert _explicit_component_deletions(project, ["不需要电池", "改动这个模型"]) == {"battery"}
+    assert _explicit_component_deletions(project, ["不要删除电池"]) == set()
+    assert _explicit_component_deletions(project, ["并非不需要电池"]) == set()
+    assert _explicit_component_deletions(project, ["我不认为不需要电池"]) == set()
+    assert _explicit_component_deletions(project, ["如果不需要电池就删除"]) == set()
+    assert _explicit_component_deletions(project, ["为什么不需要电池？"]) == set()
+    assert _explicit_component_deletions(project, ["不需要电池", "保留电池"]) == set()
+
+
 def test_rules_check_draft_and_fastener_geometry_but_not_thread_strength():
     project = default_project()
     project.features.append(Feature(feature_id="test-rib", name="测试筋", type="rib",
@@ -130,6 +143,25 @@ def test_rules_check_draft_and_fastener_geometry_but_not_thread_strength():
     checks = {item["rule_id"]: item for item in run_checks(project)}
     assert checks["molding.direct_pull"]["status"] == "fail"
     assert checks["molding.side_action"]["status"] == "fail"
+
+
+def test_opening_overlap_rule_checks_same_side_positive_area_only():
+    project = default_project()
+    project.features.extend([
+        Feature(feature_id="opening-a", name="开口 A", type="opening",
+                parameters={"x": 20, "z": 10, "width": 10, "height": 5, "side": "front"}, depends_on=["shell"]),
+        Feature(feature_id="opening-b", name="开口 B", type="opening",
+                parameters={"x": 30, "z": 10, "width": 10, "height": 5, "side": "front"}, depends_on=["shell"]),
+        Feature(feature_id="opening-c", name="开口 C", type="opening",
+                parameters={"x": 25, "z": 12, "width": 10, "height": 5, "side": "back"}, depends_on=["shell"]),
+    ])
+    check = next(item for item in run_checks(project) if item["rule_id"] == "opening.overlap")
+    assert check["status"] == "pass"
+
+    next(feature for feature in project.features if feature.feature_id == "opening-b").parameters["x"] = 29
+    check = next(item for item in run_checks(project) if item["rule_id"] == "opening.overlap")
+    assert check["status"] == "fail"
+    assert check["feature_ids"] == ["opening-a", "opening-b"]
 
 
 def test_rules_report_snap_undercut_and_check_assembly_geometry():
@@ -308,6 +340,11 @@ def test_delete_requires_confirmation_and_ai_cannot_supply_it(service):
             {"tool": "delete_feature", "arguments": {"feature_id": "pcb", "confirm": True}},
         ]), actor="ai"))
     assert service.store.load(project.id).current_version == 1
+    removed, _ = run(service.tool(project.id, "apply_design_changes", 1, batch_args("explicit-ai-delete", [
+        {"tool": "delete_feature", "arguments": {"feature_id": "battery", "confirm": True}},
+    ]), actor="ai", ai_authorized_component_deletions={"battery"}))
+    assert removed.current_version == 2
+    assert "battery" not in {feature.feature_id for feature in removed.features}
 
 
 def test_optimization_is_seeded_reproducible_and_never_scores_infeasible(service):

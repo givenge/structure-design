@@ -182,6 +182,53 @@ def test_provider_tool_calls_execute_same_validated_service(monkeypatch, tmp_pat
     assert service.store.load(project.id).history[-1]["actor"] == "ai"
 
 
+def test_provider_can_remove_only_component_explicitly_excluded_in_chat(monkeypatch, tmp_path):
+    service = DesignService(Store(tmp_path), build=fake_geometry)
+    project = asyncio.run(service.create())
+    update_config(tmp_path, ConfigPatch(mode="openai_compatible", model="test-model", base_url="https://model.example/v1"))
+    requests = []
+
+    class Reply:
+        def __init__(self, message): self.message = message
+        def raise_for_status(self): pass
+        def json(self): return {"choices": [{"message": self.message}]}
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def post(self, url, headers, json):
+            requests.append(json)
+            if len(requests) == 1:
+                deletion = next(tool for tool in json["tools"] if tool["function"]["name"] == "delete_feature")
+                assert deletion["function"]["parameters"]["properties"]["feature_id"]["enum"] == ["battery"]
+                names = ("get_capabilities", "get_design_brief", "get_design_spec", "list_features", "inspect_geometry", "run_manufacturing_checks")
+                calls = [{"id": f"read-{name}", "type": "function", "function": {"name": name, "arguments": "{}"}} for name in names]
+                return Reply({"role": "assistant", "content": None, "tool_calls": calls})
+            if len(requests) == 2:
+                capabilities = next(item for item in json["messages"] if item.get("tool_call_id") == "read-get_capabilities")
+                assert '"delete_feature"' in capabilities["content"]
+                return Reply({"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "delete-battery", "type": "function", "function": {
+                        "name": "delete_feature", "arguments": '{"feature_id":"battery","confirm":true}',
+                    },
+                }]})
+            return Reply({"role": "assistant", "content": "已按明确需求移除电池包络。"})
+
+    monkeypatch.setattr("app.agent.httpx.AsyncClient", Client)
+    result = asyncio.run(run_agent(
+        service, project.id, 1, "改动这个模型",
+        conversation_state={"messages": [
+            {"role": "user", "content": "不需要电池"},
+            {"role": "assistant", "content": "已记录无电池要求。"},
+        ], "new_message_pending": True},
+    ))
+    assert result["project"]["current_version"] == 2
+    assert "battery" not in {feature["feature_id"] for feature in result["project"]["features"]}
+    assert result["tool_calls"][-1]["tool"] == "delete_feature"
+    asyncio.run(service.close())
+
+
 def test_agent_blocks_writes_until_it_reads_the_current_design(monkeypatch, tmp_path):
     service = DesignService(Store(tmp_path), build=fake_geometry)
     project = asyncio.run(service.create())

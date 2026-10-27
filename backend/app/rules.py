@@ -439,6 +439,22 @@ def run_checks(project: Project) -> list[dict]:
         "由材料供应商和模具工程师确认适用拔模角", category="empirical_dfm",
         severity="info" if draft_angle > 0 else "warning")
     side_openings = [f for f in project.features if f.type == "opening"]
+    opening_overlaps = []
+    for first, second in combinations(side_openings, 2):
+        if first.parameters["side"] != second.parameters["side"]:
+            continue
+        a, b = first.parameters, second.parameters
+        overlap_x = min(a["x"] + a["width"], b["x"] + b["width"]) - max(a["x"], b["x"])
+        overlap_z = min(a["z"] + a["height"], b["z"] + b["height"]) - max(a["z"], b["z"])
+        if overlap_x > 1e-7 and overlap_z > 1e-7:
+            opening_overlaps.append((first, second))
+    if side_openings:
+        overlapping_ids = list(dict.fromkeys(feature.feature_id for pair in opening_overlaps for feature in pair))
+        add("opening.overlap", not opening_overlaps,
+            overlapping_ids or [feature.feature_id for feature in side_openings],
+            (f"{len(opening_overlaps)} 组同侧开口矩形范围重叠，实际会连成连续开口"
+             if opening_overlaps else "同一侧壁的矩形开口互不重叠"),
+            "调整开口位置以分离，或明确合并为一个连续开口")
     snap_fits = [f for f in project.features if f.type == "snap_fit"]
     unassessed_features = [f for f in project.features if f.type not in ("shell", "lid", "component", "boss", "rib", "opening", "locator")]
     direct_pull = draft_angle > 0 and not side_openings and not snap_fits and not unassessed_features and not project.step_imports

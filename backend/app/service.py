@@ -859,7 +859,7 @@ class DesignService:
             raise
         return project
 
-    def _apply_change(self, project, tool, args, actor):
+    def _apply_change(self, project, tool, args, actor, ai_authorized_component_deletions=None):
         changed = set()
         if tool == "update_design_spec":
             project.spec = Specification.model_validate(merge_patch(project.spec.model_dump(), args.patch))
@@ -909,7 +909,8 @@ class DesignService:
             if not feature:
                 raise DesignError("feature_not_found", "指定特征不存在", 404)
             if tool == "delete_feature":
-                if actor != "user":
+                if actor != "user" and (actor != "ai" or feature.type != "component"
+                                         or feature.feature_id not in (ai_authorized_component_deletions or set())):
                     raise DesignError("confirmation_required", "AI 不可自行确认删除，请由用户在编辑器中确认", 403)
                 if any(feature.feature_id in f.depends_on for f in project.features):
                     raise DesignError("has_dependents", "该特征被其他特征依赖；不能删除")
@@ -1092,7 +1093,7 @@ class DesignService:
         return {"changed_feature_ids": changed, "version": version, "replayed": True}
 
     async def apply_design_changes(self, project_id, expected_version, args, actor="user", actor_user_id=None,
-                                   task_context=None, history_extra=None):
+                                   task_context=None, history_extra=None, ai_authorized_component_deletions=None):
         key_hash = hashlib.sha256(args.idempotency_key.encode("utf-8")).hexdigest()
         parsed = [(change.tool, TOOL_ARGUMENTS[change.tool].model_validate(change.arguments)) for change in args.changes]
         request = {"source_version": expected_version, "actor": actor,
@@ -1116,7 +1117,8 @@ class DesignService:
                                   current_version=project.current_version)
             changed = set()
             for tool, change_args in parsed:
-                changed.update(self._apply_change(project, tool, change_args, actor))
+                changed.update(self._apply_change(project, tool, change_args, actor,
+                                                  ai_authorized_component_deletions))
             if actor == "user":
                 project.ai_paused = True
             recompute = not all(tool in MECHANISM_WRITES for tool, _ in parsed)
@@ -1364,14 +1366,16 @@ class DesignService:
                                  {"locked_parameters": project.locked_parameters, "ai_paused": False}, recompute=False,
                                  actor_user_id=actor_user_id)
 
-    async def tool(self, project_id, tool, expected_version, arguments, actor="user", actor_user_id=None, task_context=None):
+    async def tool(self, project_id, tool, expected_version, arguments, actor="user", actor_user_id=None, task_context=None,
+                   ai_authorized_component_deletions=None):
         if tool not in TOOL_ARGUMENTS:
             raise DesignError("unknown_tool", f"不支持工具 {tool}")
         args = TOOL_ARGUMENTS[tool].model_validate(arguments)
         if tool == "set_parameter_locks":
             return await self._set_parameter_locks(project_id, expected_version, args, actor, actor_user_id)
         if tool == "apply_design_changes":
-            return await self.apply_design_changes(project_id, expected_version, args, actor, actor_user_id, task_context)
+            return await self.apply_design_changes(project_id, expected_version, args, actor, actor_user_id, task_context,
+                                                   ai_authorized_component_deletions=ai_authorized_component_deletions)
         if tool == "apply_candidate":
             try:
                 return await self.apply_candidate(project_id, expected_version, args, actor, actor_user_id, task_context)
@@ -1391,10 +1395,11 @@ class DesignService:
             return project, result
         try:
             if tool == "get_capabilities":
+                hidden_tools = {"delete_part_instance", "delete_datum", "delete_joint",
+                                "set_parameter_locks", "update_part_manufacturing"}
                 return read_result({"features": {name: parameters.model_json_schema() for name, parameters in sorted(PARAMETERS.items())},
-                                    "tools": [name for name in TOOL_ARGUMENTS if name not in
-                                              ("delete_feature", "delete_part_instance", "delete_datum", "delete_joint",
-                                               "set_parameter_locks", "update_part_manufacturing")]})
+                                    "tools": [name for name in TOOL_ARGUMENTS if name not in hidden_tools and
+                                              (name != "delete_feature" or actor == "ai" and ai_authorized_component_deletions)]})
             if tool == "get_design_spec":
                 return read_result(project.spec.model_dump())
             if tool == "get_design_brief":
@@ -1483,7 +1488,7 @@ class DesignService:
                 return project, result
             if tool == "export_model":
                 return read_result({"url": f"/api/v1/projects/{project_id}/export/{args.format}?version={expected_version}", "version": expected_version})
-            changed = self._apply_change(project, tool, args, actor)
+            changed = self._apply_change(project, tool, args, actor, ai_authorized_component_deletions)
             if actor == "user":
                 project.ai_paused = True
             project = Project.model_validate(project.model_dump())

@@ -144,6 +144,27 @@ def test_blank_project_first_shell_produces_real_step_geometry(tmp_path):
 
 
 @pytest.mark.integration
+def test_explicit_ai_component_removal_rebuilds_valid_step(tmp_path):
+    service = DesignService(Store(tmp_path), build=build_geometry)
+    try:
+        project = run(service.create())
+        project, _ = run(service.tool(project.id, "apply_design_changes", 1, {
+            "idempotency_key": "explicit-battery-removal",
+            "changes": [{"tool": "delete_feature",
+                         "arguments": {"feature_id": "battery", "confirm": True}}],
+        }, actor="ai", ai_authorized_component_deletions={"battery"}))
+        assert project.current_version == 2
+        assert project.geometry["design_version"] == 2 and project.geometry["exact"]["valid"]
+        assert "battery" not in {part["part_id"] for part in project.geometry["parts"]}
+        assert "battery" not in {part.definition_id for part in project.part_definitions}
+        step = cq.importers.importStep(str(service.store.artifact_dir(project.id, 2) / "model.step")).val()
+        assert step.isValid()
+        assert len(step.Solids()) == project.geometry["exact"]["solid_count"]
+    finally:
+        asyncio.run(service.close())
+
+
+@pytest.mark.integration
 def test_blank_cnc_stock_pocket_and_counterbore_produce_real_step(tmp_path):
     service = DesignService(Store(tmp_path), build=build_geometry)
     project = run(service.create(template_id="blank"))

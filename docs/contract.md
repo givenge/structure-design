@@ -207,6 +207,8 @@ Part: `part_id`, `feature_ids`, `name`, `kind`（manufactured / purchased / enve
 
 RuleResult: `rule_id`, `category`（geometry / empirical_dfm / simulation）, `status`（pass / fail / not_checked）, `severity`（info / warning / error）, `feature_ids`, `position`（[x,y,z] 或 null）, `message`, `suggestion`。所有检查归属于 `current_version`；未完成专业验证不得标注可生产。
 
+矩形侧壁开口提供 `opening.overlap`：只比较同一侧的 x/z 矩形区域，正面积相交为 fail，边界相接为 pass。此项发现切口会连成连续开口，不判定其是否满足连接器或挡板的实际尺寸。
+
 Project 另有 `rule_set: {rule_set_id, version, source, process, material, wall_range}`。每个检查包含 `design_version`、`rule_set_id`、`rule_set_version`。当前规则来源为用户配置范围与解析几何，不是供应商认证；规则集随设计快照保存。
 
 ## 账号、会话与项目角色（P1.5）
@@ -279,7 +281,7 @@ Tools arguments:
 - update_design_brief: `{request_text?, answers?: Record<current_question, string>, confirmed_assumptions?: string[]}`；答案最多1000字，只接受当前未解决问题；假设仅用户可确认
 - create_feature: `{feature: {feature_id?, name, type, parameters, depends_on, target_definition_id?}}`；STEP 来源只支持以零件局部草图切除或加料
 - update_feature_parameters: `{feature_id, parameters: partial_parameter_patch}`
-- delete_feature: `{feature_id, confirm: true}`（有依赖者拒绝）
+- delete_feature: `{feature_id, confirm: true}`（有依赖者拒绝；AI 只会在用户对话明确排除该组件时看到该组件 ID，服务端仍按组件类型和该 ID 校验。其它特征删除仍需用户确认）
 - recompute_model: `{}`
 - set_parameter_locks: `{feature_id, parameters: string[], locked: boolean}`；仅用户可调用，只接受该特征现有参数名。
 - apply_design_changes: `{idempotency_key, changes:[{tool, arguments}]}`；最多50项，支持需求/规格、草图创建、特征与实例增删改；返回 `{changed_feature_ids, version, replayed}`。
