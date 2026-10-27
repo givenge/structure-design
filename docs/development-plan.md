@@ -4,6 +4,8 @@
 
 ## 当前接续点
 
+- 真实外壳创建（2026-10-27）：通过远端 API 新建了一个独立项目，使用内置参数化外壳模板和真实 CAD worker；已保存 v1，几何成功且 B-rep 有效，STEP 导出通过头部/实体检查（2 个实体）。未覆盖或改写已有项目；项目标识和专有几何不进入代码仓库。本轮无源代码修改、未运行完整测试套件，systemd 服务仍 active。
+- 下一条可直接执行动作：在应用项目列表中打开刚创建的外壳，确认未定材料/防护等级/连接方式后再按需要追加特征；开发主线继续 P7.6 通用 B-rep 面/边定位。
 - 最新部署接续（2026-10-27）：提交 `a590ceb` 将 Zod 升到 4.6.7，并为 `STRUCTURE_ALLOWED_ORIGINS` 增加精确 HTTPS Origin/Host 白名单；Ubuntu 24.04 ARM64 已拉取并构建。systemd drop-in `/etc/systemd/system/structure-design.service.d/remote-access.conf` 仅允许 `https://arm.grandy.fun:8096`，应用仍只绑定 `127.0.0.1:3017`。公网首页与 health 返回200；配置来源返回200，未配置来源返回403。最后复查 `/api/v1/auth/status` 为 `setup_required=false`，首次管理员初始化已完成。P8.1 仍未验收，health 保持 `production_validated=false`。
 - 当前验证：前端 `npm test` **153 passed /6 files**；`npm run build` TypeScript/Vite通过（1.54s，JS 1,069.26 kB /gzip292.22 kB）；后端 Host/Origin 及 HTTPS 配置边界 **3 passed /1 warning**；`npm audit --omit=dev` **0 vulnerabilities**。远端 `npm ci`、`make build`（4.85s）成功；外部 HTTPS 反代 smoke 通过。P3.4 实际模型两轮变更让真实 CAD 从 v1→v2→v3，25项检查通过、8项保持 not_checked；第二轮无效工具参数被模型纠正后成功提交，临时目录已清理。全量后端/求解器套件未运行；完整 npm 安装摘要仍报告 1 moderate、2 critical（被 `--omit=dev` 排除）。
 - 本次修改入口：`frontend/package.json`/lock 与 `schema.ts` 的 Zod 4 迁移，`backend/app/main.py`/`backend/tests/test_api.py` 的来源白名单及回归；运行配置位于上述 systemd drop-in。远端 service active，应用代码为 `a590ceb`，仓库已同步 `origin/main`；项目数据目录仍为 `/home/ubuntu/structure-design-data`（0700）。管理员配置的 `gpt-6-luna` 端点已通过真实模型调用验收；API key 未回显。

@@ -1780,3 +1780,9 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 从服务端读取同一 `AgentConfig`，复制到 `/home/ubuntu/structure-design-data` 下权限受限的一次性临时目录，使用真实 `DesignService`/CAD worker 和实际外部模型执行 `run_agent`。项目包含明确的控制器壳体需求；连续请求将壁厚从2.0 mm调到2.7 mm，再调到2.9 mm。真实几何/检查随同版修订提交，版本 v1→v2→v3；每轮均为25项 pass、8项 not_checked。第二轮模型首次返回一次 `invalid_tool_arguments`，后续调用修正并成功提交；首轮六个必需读取工具均成功。
 - 测试项目和 API key 配置副本位于隔离的临时目录，执行结束自动删除；远端复查没有残留 `.p34*` 临时目录，正式项目库没有写入，systemd 服务仍 active。API key 未输出到命令结果或验证记录。
 - P3.4 已按真实端点工具调用、真实 CAD 重建、同版制造检查和二次修改验收并勾选。检查中的 `not_checked` 仍按契约显示，不能解释为专业制造验证通过。本次未运行完整 `make test`/求解器套件，也未执行更复杂的空白项目从零建模流程。
+
+## 2026-10-27：真实外壳项目创建
+
+- 经管理员 API 在远端私有项目库创建独立项目，使用应用内置的参数化外壳模板；创建过程由生产 `DesignService`/CAD worker 完成，没有调用假几何 fixture，也未覆盖已有项目。项目身份和详细几何不写入仓库。
+- 通过项目读取接口确认 v1 几何状态为 `success`、精确 B-rep `valid=true`、包含2个实体；按 `version=1` 下载 STEP，文件头为 `ISO-10303-21;`，大小167,856字节。服务器 systemd 服务保持 active。
+- 本轮无源代码修改；未运行完整测试套件。STEP 校验只证明实体可导出，不代表材料、防护等级、接口、密封或实物制造条件已确认。
