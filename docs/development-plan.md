@@ -4,9 +4,10 @@
 
 ## 当前接续点
 
+- 远端部署（2026-10-27）：Ubuntu 24.04 ARM64 已从 `origin/main` 拉取提交 `701c6605eebe1e7e020a61e4a7e1b0f4bdaaa496`，安装锁定 Python/Node 依赖并完成前端生产构建。systemd `structure-design.service` 运行于 `127.0.0.1:3017`，前端和 API 同端口；项目库位于仓库外 `/home/ubuntu/structure-design-data`（0700）。首页/health 冒烟通过，非本机 Host/Origin 返回403。此为 loopback 部署，不是 P8.1 验收：TLS/公网入口未配置；`npm audit --omit=dev` 报告 Zod 高危项，修复需主版本升级；服务仅可经服务器本机或 SSH 隧道访问。当前远端服务运行中，无测试/构建任务。
 - 最新接续（2026-10-27）：P7.5 当前 JSON 导入与 BOM 已完成并勾选。P7.6 已交付网格预览剖切封口、完整设计输入历史差异、0.125 mm 实例定位回归及跨格式修订证据；仍未完成通用 B-rep 面/边定位，该目标在 [工程图验收矩阵](drawing-acceptance.md) 明确归入 P7.6，因此本项保持 `[ ]`。临时预览使用独立 `/tmp` 数据库，已关闭并清理；实际 `.local-data/` 未访问或修改。
 - 实际验证：P7.5 最近完整 `make test` **447后端 passed /1 warning、18求解器基线 OK、149前端 passed /5 files**。本次 P7.6 前端 `npm test` **153 passed /6 files /571ms**；`make build` TypeScript/Vite成功（1.42s，JS 1,025.79 kB / gzip 276.45 kB，>500 kB chunk 提醒）；定向后端 `test_instances_use_local_pose_and_rebuild_versioned_assembly` 与 `test_four_manufacturing_processes_share_one_step_assembly_and_revision` **2 passed /1 warning /100.70s**；`git diff --check`通过。未在本次前端改动后重跑完整 `make test`。
-- 修改入口：`frontend/src/section-cap.ts`/`Viewport.tsx`、`frontend/src/compare.ts`/`schema.ts`、`frontend/src/App.tsx`、前端测试/fixture、`backend/tests/test_assembly.py`，以及 README/架构/契约。剖切封口用显示网格生成中性预览面；开口或非流形交线不封口，绝不回写精确 B-rep 或导出。尺寸标注继续由已验收的 P7.4 提供。当前无运行测试、构建、Web 服务或模型任务。P3.4 仍需管理员配置真实模型端点，不阻塞此项。
+- 修改入口：产品改动为 `frontend/src/section-cap.ts`/`Viewport.tsx`、`frontend/src/compare.ts`/`schema.ts`、`frontend/src/App.tsx`、前端测试/fixture、`backend/tests/test_assembly.py` 及 README/架构/契约；远端部署入口为 `/home/ubuntu/structure-design-deploy/deploy_app.py` 和 systemd `structure-design.service`。剖切封口仅由显示网格生成；开口或非流形交线不封口、不写入精确 B-rep 或导出。尺寸标注继续由已验收的 P7.4 提供。远端服务运行中，无本地测试/构建或模型任务。P3.4 仍需管理员配置真实模型端点，不阻塞 P7.6。
 - 下一条可直接执行动作：为 PDF/视口设计一个带版本绑定的 B-rep 面/边选择标识，再将它接到一般位置标注；不能把网格三角形序号当作稳定拓扑引用。补齐该项真实 CAD 重建、历史版本与导出回归后再验收 P7.6。
 
 以下接续记录按原文保留；最新状态以以上四项和任务清单为准。

@@ -1759,3 +1759,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 同版导出证据组合覆盖所有格式：`test_four_manufacturing_processes_share_one_step_assembly_and_revision` 同修订验证总装 STEP、单件 CNC STEP、FDM STL、钣金 DXF 与 BOM；P7.5 参数化历史 JSON/BOM 回归覆盖所选历史修订；P7.4 PDF 回归覆盖明确修订、同版 STEP SHA 和历史 PDF。当前导出路径均要求 `version`，各结果来自所选版本快照。
 - 验证：`cd frontend && npm test` → **153 passed /6 files /571ms**；`make build` → TypeScript/Vite通过，**1.42s**，JS 1,025.79 kB /gzip276.45 kB，保留既有 >500 kB chunk 提醒；定向后端 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pytest-p76-integration-20261027 backend/tests/test_assembly.py::test_instances_use_local_pose_and_rebuild_versioned_assembly backend/tests/test_step_import.py::test_four_manufacturing_processes_share_one_step_assembly_and_revision` → **2 passed /1 warning /100.70s**。`git diff --check`通过。P7.5 后最近完整 `make test` 为447后端/18 solver/149前端通过；本次未在前端改动后重新跑整套 `make test`。
 - P7.6 仍为 `[ ]`：`docs/drawing-acceptance.md` 将通用 B-rep 面/边定位列为下一阶段。本轮未把显示网格三角索引伪装成稳定拓扑目标。下一步先定义可跨重建拒绝陈旧引用的面/边身份与回退契约，再实现一般位置标注并用真实 CAD/历史版本回归验收；P3.4真实模型端点仍待管理员配置，不阻塞该项。
+
+## 2026-10-27：ARM64 loopback 部署冒烟
+
+- 远端 `ubuntu@arm.grandy.fun` 为 Ubuntu 24.04/aarch64。在 `/home/ubuntu/structure-design` 克隆 `origin/main` 的 `701c6605eebe1e7e020a61e4a7e1b0f4bdaaa496`；`make setup` 成功，CadQuery/OCP 可导入。远端 `make build` 成功：TypeScript/Vite 4.34s，JS 1,025.79 kB / gzip 278.45 kB，保留 >500 kB 提示。
+- 用 `/home/ubuntu/structure-design-deploy/deploy_app.py` 将已构建的 `frontend/dist` 挂到现有 FastAPI app；启用 systemd `structure-design.service`，绑定 `127.0.0.1:3017`。`/home/ubuntu/structure-design-data` 为独立新目录，权限 0700；没有接触其它项目库或现有 OpenResty 配置。
+- 远端冒烟：`curl http://127.0.0.1:3017/` 返回 SPA HTML；`curl http://127.0.0.1:3017/api/v1/health` 返回 `status=ok`；设置外部 Host 或 Origin 时均返回 403；`ss` 确认端口只监听 `127.0.0.1`。未运行完整测试套件或模型求解，health 仍报告 `production_validated=false`。
+- 安装输出报告前端依赖共 4 项公告（1 moderate、1 high、2 critical）；`npm audit --omit=dev` 确认生产依赖 Zod 存在 1 项 high（`zod <4.6.6`，升级修复需进入 Zod 4 主版本）。此次未改依赖。P8.1 仍 `[ ]`：无 TLS/公网入口、备份恢复和目标 Linux 求解器验收；此部署仅用于 SSH 隧道或服务器本机访问。
