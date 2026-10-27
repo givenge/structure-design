@@ -1818,3 +1818,4 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 提示要求只处理与当前失败直接相关的设计，保留已确认需求和锁定参数；每次提交按同版规则重检，最多修复3次，缺尺寸/来源/约束时停止并询问；UI 对只读成员、忙碌状态和在途任务禁用。
 - 本地验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`cd frontend && npm run build` → TypeScript/Vite成功（1.48s，JS 1,073.40 kB / gzip 293.81 kB）；`git diff --check`通过。保留 Zod Rollup 注释和 >500 kB chunk 提醒。
 - 尚未在真实在线模型上对带失败项的项目执行端到端修复；本地项目库与线上项目数据未改。
+- 随后部署到 Ubuntu：远端从 `bf79b7e` 快进至 `0da2f86`，`make build` 成功（4.86s），重启后服务 active。3017 与公网 HTTPS health 均为200；公网首页加载 `index-BJQHLUzv.js`，该 bundle 确认包含按钮文本。远端 Git 工作树干净，项目数据库未写入；未触发真实 AI 修复任务，health 的 `production_validated=false` 保持。

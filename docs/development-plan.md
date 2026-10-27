@@ -4,6 +4,7 @@
 
 ## 当前接续点
 
+- 本次服务器更新（2026-10-27）：Ubuntu `/home/ubuntu/structure-design` 快进到 `0da2f86`；远端 `make build` 成功（4.86s），`structure-design.service` 重启后 active。3017 与公网 HTTPS health 均返回200；公网新 JS bundle `index-BJQHLUzv.js` 包含一键 AI 修复按钮。远端工作树干净，项目数据未改；未触发真实 AI 修复设计任务，`production_validated=false` 保持。
 - 本次 UI 改动（2026-10-27）：检查报告新增“AI 修复需修改项”按钮，将当前版本与失败项数量交给现有持久 Agent 任务，失败规则由服务端同版重检；模型仍遵守最多3次修复，缺必要信息时停止并说明。viewer、正在执行任务或忙碌时不可启动；人工接管项目通过已有恢复标志继续。
 - 本次验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`npm run build` → TypeScript/Vite成功（1.48s，JS 1,073.40 kB / gzip 293.81 kB）；`git diff --check`通过。构建保留现有依赖注释提示与 >500 kB chunk 提醒；未运行完整 `make test` 或触发真实模型修复任务。
 - 修改入口：`frontend/src/App.tsx` 检查报告按钮调用现有 `state.agent`，`frontend/src/styles.css` 按钮样式。未改服务端规则或跳过既有任务权限/修订检查；无运行中任务。
