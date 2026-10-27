@@ -112,7 +112,7 @@ def test_projects_roles_apply_to_current_project_resources(client):
 
 def test_admin_can_create_accounts_and_project_owner_controls_roles(client):
     admin = login(client)
-    project = client.post("/api/v1/projects", json={}).json()
+    project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
     project_url = f"/api/v1/projects/{project['id']}"
     assert client.get("/api/v1/admin/users").status_code == 200
     response = client.post("/api/v1/admin/users", json={"username": "new-user", "password": PASSWORD})
@@ -145,7 +145,7 @@ def test_all_project_and_account_data_routes_require_a_session(client):
 
 def test_revoked_editor_cannot_commit_an_inflight_agent_write(client, monkeypatch):
     login(client)
-    project = client.post("/api/v1/projects", json={}).json()
+    project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
     project_url = f"/api/v1/projects/{project['id']}"
     create_account(client, "running-editor")
     assert client.put(f"{project_url}/members", json={"username": "running-editor", "role": "editor"}).status_code == 200

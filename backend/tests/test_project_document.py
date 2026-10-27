@@ -383,7 +383,7 @@ def test_document_limits_and_save_failure_leave_no_partial_project(imported_sour
 def test_generated_source_kind_cannot_change_physical_or_reference_semantics(tmp_path, definition_id, kind):
     with TestClient(create_app(tmp_path / "data", build=build_geometry)) as client:
         login(client)
-        created = client.post("/api/v1/projects", json={})
+        created = client.post("/api/v1/projects", json={"template_id": "enclosure"})
         assert created.status_code == 200, created.text
         source = created.json()
         document = json.loads(_export(client, source))
@@ -407,7 +407,7 @@ def test_json_routes_require_session_and_import_assigns_only_callers_ownership(t
         create_account(client, "source-owner")
         importer = create_account(client, "import-owner")
         login(client, username="source-owner")
-        response = client.post("/api/v1/projects", json={})
+        response = client.post("/api/v1/projects", json={"template_id": "enclosure"})
         assert response.status_code == 200, response.text
         source = response.json()
         contents = _export(client, source)

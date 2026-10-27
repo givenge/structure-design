@@ -525,7 +525,8 @@ class DesignService:
                                          task["payload"]["message"], user_id=task["user_id"],
                                          task_id=task["id"], worker_id=self.worker_id,
                                          conversation_state=task["conversation"],
-                                         attempt=task["payload"].get("attempt", 0))
+                                         attempt=task["payload"].get("attempt", 0),
+                                         attachment_bundle_id=task["payload"].get("attachment_bundle_id"))
                 self.store.finish_task(task["id"], self.worker_id, "completed", result=result)
             except TaskInterrupted:
                 pass
@@ -540,6 +541,13 @@ class DesignService:
                     await heartbeat
                 except asyncio.CancelledError:
                     pass
+                if task["payload"].get("attachment_bundle_id"):
+                    try:
+                        if self.store.get_task(task["project_id"], task["id"])["status"] in ("completed", "failed", "cancelled"):
+                            from .attachments import remove_attachment_bundle
+                            remove_attachment_bundle(self.store.directory, task["payload"]["attachment_bundle_id"])
+                    except DesignError:
+                        pass
 
     async def _renew_lease(self, task_id):
         while True:

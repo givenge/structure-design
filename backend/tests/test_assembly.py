@@ -20,7 +20,7 @@ def tool(client, url, name, version, arguments):
 def test_instances_use_local_pose_and_rebuild_versioned_assembly(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         assert {item["definition_id"] for item in project["part_definitions"]} == {"shell", "lid", "pcb", "battery"}
         assert {item["instance_id"] for item in project["instances"]} == {"shell", "lid", "pcb", "battery"}
@@ -69,7 +69,7 @@ def test_instances_use_local_pose_and_rebuild_versioned_assembly(tmp_path):
 def test_static_checks_report_overlapping_repeated_instances(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         response = tool(client, url, "create_part_instance", 1, {
             "instance_id": "pcb-copy", "definition_id": "pcb", "name": "重叠 PCB",
@@ -98,7 +98,7 @@ def test_static_checks_report_overlapping_repeated_instances(tmp_path):
 def test_batch_can_create_and_place_an_instance_in_one_design_revision(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         response = tool(client, url, "apply_design_changes", 1, {
             "idempotency_key": "assembly-copy-1",
@@ -124,7 +124,7 @@ def test_batch_can_create_and_place_an_instance_in_one_design_revision(tmp_path)
 def test_instance_operations_reject_invalid_references_and_removing_only_shell(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
 
         missing = tool(client, url, "create_part_instance", 1, {
@@ -171,7 +171,7 @@ def test_assembly_caps_exact_pair_checks_at_128_instances():
 def test_joint_datums_limits_topology_and_explicit_invalidation(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         copied = tool(client, url, "create_part_instance", 1, {
             "instance_id": "lid-copy", "definition_id": "lid", "name": "第二块盖板",

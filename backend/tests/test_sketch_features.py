@@ -45,7 +45,7 @@ def add_feature(client, url, expected_version, feature_id, kind, sketch_id, leng
 def test_sketch_extrude_and_cut_commit_same_versioned_geometry_and_real_step(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         original_volume = project["geometry"]["exact"]["volume_mm3"]
 
@@ -108,7 +108,7 @@ def test_sketch_extrude_and_cut_commit_same_versioned_geometry_and_real_step(tmp
 def test_multi_polygon_cut_rejects_overlapping_nested_or_outside_wires(tmp_path, offset, width):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         sketch = rectangle("multi-profile", plane="XY", origin=[30, 30, 40], width=10, height=10)
         second = rectangle("second", plane="XY", origin=[30, 30, 40], width=width, height=width)
@@ -156,7 +156,7 @@ def test_point_touching_d_profiles_reject_empty_cut_without_advancing_revision(t
 
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         created_sketch = add_sketch(client, url, project["current_version"], sketch)
         assert created_sketch.status_code == 200, created_sketch.text
@@ -183,7 +183,7 @@ def test_point_touching_d_profiles_reject_empty_cut_without_advancing_revision(t
 def test_multiwire_cut_accepts_non_xy_profiles(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         sketch = {
             "sketch_id": "non-xy-profile", "name": "XZ 双轮廓", "plane": "XZ",
@@ -212,7 +212,7 @@ def test_multiwire_cut_accepts_non_xy_profiles(tmp_path):
 def test_sketch_feature_rejects_missing_sketch_and_unknown_parameters(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         missing = add_feature(client, url, 1, "bad", "extrude", "missing", 5)
         assert missing.status_code == 422
@@ -230,7 +230,7 @@ def test_sketch_feature_rejects_missing_sketch_and_unknown_parameters(tmp_path):
 def test_circle_hole_feature_cuts_real_material_and_rejects_non_circular_profile(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         original_volume = project["geometry"]["exact"]["volume_mm3"]
         circle = {
@@ -257,7 +257,7 @@ def test_circle_hole_feature_cuts_real_material_and_rejects_non_circular_profile
 def test_revolve_feature_builds_a_real_solid_from_a_closed_profile(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         original_volume = project["geometry"]["exact"]["volume_mm3"]
         sketch = rectangle("revolve-profile", plane="XZ", origin=[40, 0, 5], width=10, height=8)
@@ -341,7 +341,7 @@ def test_shell_edge_treatments_produce_real_geometry_and_reject_bad_sizes(tmp_pa
 
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         original_volume = project["geometry"]["exact"]["volume_mm3"]
         response = client.post(f"{url}/tools", json={
@@ -412,7 +412,7 @@ def test_shell_edge_treatments_produce_real_geometry_and_reject_bad_sizes(tmp_pa
 def test_pattern_and_mirror_copy_real_features_into_the_body(tmp_path, kind, parameters):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         original_volume = project["geometry"]["exact"]["volume_mm3"]
         response = client.post(f"{url}/tools", json={
@@ -455,7 +455,7 @@ def test_pattern_and_mirror_copy_real_features_into_the_body(tmp_path, kind, par
 def test_sweep_uses_a_closed_profile_and_a_real_open_path(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         original_volume = project["geometry"]["exact"]["volume_mm3"]
         profile = {
@@ -506,7 +506,7 @@ def test_sweep_uses_a_closed_profile_and_a_real_open_path(tmp_path):
 def test_loft_connects_versioned_closed_sections_and_rejects_degenerate_sections(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         original_volume = project["geometry"]["exact"]["volume_mm3"]
         first = rectangle("loft-a", plane="XY", origin=[30, 20, 1], width=10, height=8)
@@ -548,7 +548,7 @@ def test_loft_connects_versioned_closed_sections_and_rejects_degenerate_sections
 def test_hollow_opens_an_extruded_solid_and_invalid_wall_thickness_rolls_back(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         profile = rectangle("hollow-profile", plane="XY", origin=[30, 30, 1], width=12, height=12)
         response = add_sketch(client, url, 1, profile)

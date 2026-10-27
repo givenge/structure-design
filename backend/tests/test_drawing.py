@@ -2600,7 +2600,7 @@ def test_parameterized_feature_details_render_every_supported_feature_family(tmp
 def test_drawing_pdf_uses_the_requested_design_revision_and_tolerance(tmp_path):
     with TestClient(create_app(tmp_path)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         response = client.get(
             f"/api/v1/projects/{project['id']}/export/pdf?version=1&tolerance_mm=0.2"
         )
@@ -2630,7 +2630,7 @@ def test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf(tmp_pa
 
     with TestClient(create_app(tmp_path)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         shell = next(item for item in project["features"] if item["type"] == "shell")
         source_reference = "引用依据" * 30
         assert len(source_reference) == 120
@@ -3040,7 +3040,7 @@ def test_zero_draft_boss_diameters_map_step_cylinders_and_draft_stays_source_onl
 
     with TestClient(create_app(tmp_path)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         shell = next(item for item in project["features"] if item["type"] == "shell")
         changed = client.post(f"/api/v1/projects/{project['id']}/tools", json={
             "tool": "update_feature_parameters", "expected_version": project["current_version"],
@@ -3529,7 +3529,7 @@ def test_drawing_pdf_wraps_a_maximum_length_feature_name(tmp_path):
 
     with TestClient(create_app(tmp_path)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         feature_name = "长" * 100
         assert len(feature_name) == 100
         project["features"][0]["name"] = feature_name
@@ -3551,7 +3551,7 @@ def test_drawing_pdf_wraps_project_title_and_keeps_full_long_material_names(tmp_
 
     with TestClient(create_app(tmp_path)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         project_name, part_name = "项目" * 50, "零件" * 50
         assert len(project_name) == len(part_name) == 100
         project["name"] = project_name
@@ -3574,7 +3574,7 @@ def test_drawing_pdf_wraps_project_title_and_keeps_full_long_material_names(tmp_
 def test_linear_overall_dimension_uses_a_unique_step_solid_and_adds_a_projection_page(tmp_path):
     with TestClient(create_app(tmp_path)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         shell = next(item for item in project["features"] if item["type"] == "shell")
         annotation = {
             "annotation_id": "shell-length-tolerance", "feature_id": shell["feature_id"],
@@ -6067,7 +6067,7 @@ def test_drawing_approval_binds_the_exact_revision_pdf_and_is_shown_in_it(tmp_pa
 
     with TestClient(create_app(tmp_path)) as client:
         user = login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         path = f"/api/v1/projects/{project['id']}/export/pdf?version=1&tolerance_mm=0.2"
         preview = client.get(path)
         content_sha256 = preview.headers["x-drawing-content-sha256"]
@@ -6134,7 +6134,7 @@ def test_drawing_pdf_continues_long_material_lists_and_includes_analysis_conditi
 
     with TestClient(create_app(tmp_path)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         response = client.post(f"{url}/tools", json={
             "tool": "create_sketch", "expected_version": 1, "arguments": {"sketch": {

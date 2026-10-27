@@ -431,11 +431,11 @@ export default function Viewport({
           <div className="empty-symbol">
             <Box size={42} />
           </div>
-          <h2>从一个真实的外壳开始</h2>
+          <h2>从产品用途开始</h2>
           <p>
-            创建参数化实体，放入器件，
+            描述产品功能与装配关系，
             <br />
-            让每一次结构修改都有据可查。
+            再按需求生成参数化结构。
           </p>
           <button
             className="primary"
@@ -446,9 +446,9 @@ export default function Viewport({
             }
           >
             {connected ? <Plus size={15} /> : <RotateCcw size={15} />}{" "}
-            {connected ? "创建外壳项目" : "连接本机服务"}
+            {connected ? "创建结构项目" : "连接本机服务"}
           </button>
-          <small>150 × 100 × 40 mm · ABS · 孔柱 / 独立盖板</small>
+          <small>新项目从空白机械模板开始；需要电子设备外壳时可选择对应模板。</small>
         </div>
       )}
       {failure && (

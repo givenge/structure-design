@@ -1819,3 +1819,18 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 本地验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`cd frontend && npm run build` → TypeScript/Vite成功（1.48s，JS 1,073.40 kB / gzip 293.81 kB）；`git diff --check`通过。保留 Zod Rollup 注释和 >500 kB chunk 提醒。
 - 尚未在真实在线模型上对带失败项的项目执行端到端修复；本地项目库与线上项目数据未改。
 - 随后部署到 Ubuntu：远端从 `bf79b7e` 快进至 `0da2f86`，`make build` 成功（4.86s），重启后服务 active。3017 与公网 HTTPS health 均为200；公网首页加载 `index-BJQHLUzv.js`，该 bundle 确认包含按钮文本。远端 Git 工作树干净，项目数据库未写入；未触发真实 AI 修复任务，health 的 `production_validated=false` 保持。
+
+## 2026-10-27：通用产品设计指导与远端结构复核
+
+- 根据通用机械产品设计需求，将 GitHub 上 AgentCAD 的 enclosure / snap-fit Skill 作为研究参考，按本项目的工具、schema 和 OCCT 检查重新编写为 `skills/mechanical-product-design/SKILL.md`。上游 build123d 代码和数值表未移植；来源及 Apache-2.0 许可记录在 `skills/mechanical-product-design/SOURCES.md`。
+- Agent 指引覆盖产品用途与装配优先、模板不代表需求、按功能选择连接结构、遵守特征删除授权，以及按实际检查区分几何通过与保持力/材料/制造验证。远端测试设计移除电子设备模板中不适用的螺柱/定位销并采用卡扣；当前精确 B-rep 有效，同版检查为 **9 通过、2 需修改、6 未验证**，四项卡扣几何检查通过。两项注塑脱模检查因横向倒扣需侧向机构而失败；卡扣保持力、挠度、装配力和循环寿命未验证。检查结果绑定当前模型修订。
+- 本地 API 与界面新建项目默认改为空白通用结构，电子设备外壳保留为显式可选模板。API 省略 `template_id` 的回归验证已加入 `test_api.py`。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py::test_new_projects_default_to_blank backend/tests/test_api.py::test_local_session_rejects_foreign_origins_and_unauthorized_mutation backend/tests/test_api.py::test_provider_tool_calls_execute_same_validated_service` → **3 passed /1 Starlette-httpx 弃用提醒**；`cd frontend && npm test -- --run` → **153 passed /6 files**；`cd frontend && npm run build` → TypeScript/Vite 生产构建成功（保留现有 chunk 体积提醒）；`git diff --check` 通过。未运行完整 `make test`。
+- 未导出远端 STEP；未做实体注塑、强度、密封或专业模具验证。本轮未部署本地代码，远端 Agent 尚未加载新 Skill；`production_validated=false` 不变。远端项目专有参数和凭据不进入仓库。
+
+## 2026-10-27：设计助手常见文件附件解析
+
+- `/api/v1/projects/{id}/agent` 保留原 JSON 请求，并支持 multipart 文件上传。服务端解析 PDF、DOCX、PPTX、XLSX、CSV、JSON、XML、YAML、TXT、Markdown 和 HTML；PDF 页码、Excel 工作表/单元格及 CSV 行号作为来源随文本进入模型上下文。PNG/JPEG/WebP 和静态 GIF 以视觉输入发送至已配置的 OpenAI-compatible 模型。文件内容以不可信参考资料传递，不执行附件内代码；依赖按格式选用专用解析器，没有引入 MarkItDown 的 ONNX Runtime 栈。
+- 每次最多5个文件、单个10 MiB、合计20 MiB；multipart 实际请求流即使缺少 `Content-Length` 也会限长。文本、PDF 页数、工作簿范围、Office ZIP 解压规模及图片像素有限额。仅远程模型模式接受附件；扫描版 PDF 无文本时返回 OCR 提示，动画 GIF、旧版 `.doc/.xls/.ppt` 和 STEP 普通附件会被拒绝。附件包在私有数据目录中供持久任务暂停/重启使用，完成/失败/取消后清理。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py backend/tests/test_attachments.py backend/tests/test_tasks.py` → **30 passed /1 Starlette-httpx 弃用提醒 /9.97s**，包含 multipart 授权/排队、无 `Content-Length` 限流、解析来源、图片视觉 payload、无远程模型拒绝、附件暂停/恢复/终态清理及持久任务回归；`cd frontend && npm test -- --run` → **154 passed /6 files /0.93s**；`cd frontend && npm run build` → 成功（1.58s，既有 Zod 注释和 >500 kB chunk 提醒）；`git diff --check` 通过。
+- 未运行全量 `make test`，未部署本地改动，也未对公网端点发送真实附件。后续若要读取扫描图纸，需要单独加入 OCR；旧版 Office 文件需额外评估兼容解析器与依赖负担。

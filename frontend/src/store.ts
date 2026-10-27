@@ -81,7 +81,7 @@ type Store = {
   exportPartFdm: (instanceId: string) => Promise<void>;
   exportPartCnc: (instanceId: string) => Promise<void>;
   exportPartSheet: (instanceId: string) => Promise<void>;
-  agent: (message: string, resume?: boolean) => Promise<void>;
+  agent: (message: string, resume?: boolean, attachments?: File[]) => Promise<boolean>;
   runDynamics: (options: { duration_s: number; time_step_s: number; ground_instance_ids: string[]; springs: SpringDamper[];
     clearance_threshold_mm: number; max_surface_motion_mm: number }) => Promise<void>;
   cancelDynamics: () => Promise<void>;
@@ -387,14 +387,14 @@ export const useDesign = create<Store>((set, get) => {
       }
       set({ user: null, project: null, projects: [], versions: [], operations: [], selected: null, chat: [], optimization: null, analysisRun: null, staticAnalysisRun: null, staticField: null, undoStack: [], redoStack: [], activeTaskId: null, activeTaskProjectId: null, taskStatus: null, taskStage: null, taskCancelRequested: false, taskPauseRequested: false });
     },
-    newProject: async (name, templateId = "enclosure", requestText = "") => {
+    newProject: async (name, templateId = "blank", requestText = "") => {
       if (get().busy) return;
       set({ busy: templateId === "blank" ? "创建空白项目" : "生成外壳精确实体", error: null });
       try {
         const p = parseProject(
           await request("/projects", {
             method: "POST",
-            body: JSON.stringify({ name: name || "工业控制器外壳", template_id: templateId, request_text: requestText }),
+            body: JSON.stringify({ name: name || "新结构设计", template_id: templateId, request_text: requestText }),
           }),
         );
         accept(p);
@@ -684,30 +684,45 @@ export const useDesign = create<Store>((set, get) => {
         set({ busy: null });
       }
     },
-    agent: async (message, resume = false) => {
+    agent: async (message, resume = false, attachments = []) => {
       const p = get().project;
-      if (!p || get().busy || get().activeTaskId) return;
-      if (!canEdit(p.id)) return fail(new Error("当前项目角色只有查看权限"));
+      if (!p || get().busy || get().activeTaskId) return false;
+      if (!canEdit(p.id)) {
+        fail(new Error("当前项目角色只有查看权限"));
+        return false;
+      }
+      const displayText = attachments.length
+        ? `${message}\n附件：${attachments.map((file) => file.name).join("、")}`
+        : message;
       set((s) => ({
         busy: "执行设计工具",
         error: null,
-        chat: [...s.chat, { role: "user", text: message }],
+        chat: [...s.chat, { role: "user", text: displayText }],
       }));
       try {
+        let body: BodyInit;
+        if (attachments.length) {
+          const form = new FormData();
+          form.set("expected_version", String(p.current_version));
+          form.set("message", message);
+          form.set("resume", String(resume));
+          for (const file of attachments) form.append("attachments", file, file.name);
+          body = form;
+        } else {
+          body = JSON.stringify({ expected_version: p.current_version, message, resume });
+        }
         const submitted = z.object({ task_id: z.string(), status: z.literal("queued") }).parse(
           await request(`/projects/${p.id}/agent`, {
             method: "POST",
-            body: JSON.stringify({
-              expected_version: p.current_version,
-              message,
-              resume,
-            }),
+            body,
           }),
         );
         set({ activeTaskId: submitted.task_id, activeTaskProjectId: p.id, taskStatus: "queued", taskStage: "queued", taskCancelRequested: false, taskPauseRequested: false });
         await watchTask(p.id, submitted.task_id);
+        return true;
       } catch (e) {
         fail(e);
+        return false;
       } finally {
         if (get().taskStatus === null || get().taskStatus === "paused") set({ busy: null });
       }

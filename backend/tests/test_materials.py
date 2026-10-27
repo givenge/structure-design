@@ -121,7 +121,7 @@ def test_current_catalog_part_selection_and_bom_are_version_bound(tmp_path):
         assert processes.status_code == 200 and len(processes.json()) == 4
         assert client.get("/api/v2/health").status_code == 404
 
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         definitions = [item for item in project["part_definitions"] if item["kind"] == "manufactured"]
         assert len(definitions) == 2
         assert {item["manufacturing"]["process"] for item in definitions} == {"injection_molding"}

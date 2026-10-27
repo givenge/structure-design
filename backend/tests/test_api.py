@@ -35,13 +35,21 @@ def wait_for_task(client, url, task_id):
     raise AssertionError("task did not reach a terminal state")
 
 
+def test_new_projects_default_to_blank(client):
+    authorize(client)
+    project = client.post("/api/v1/projects", json={}).json()
+    assert project["name"] == "新结构设计"
+    assert project["template_id"] == "blank"
+    assert project["geometry"] is None and project["features"] == []
+
+
 def test_local_session_rejects_foreign_origins_and_unauthorized_mutation(client):
-    assert client.post("/api/v1/projects", json={}).status_code == 401
+    assert client.post("/api/v1/projects", json={"template_id": "enclosure"}).status_code == 401
     assert client.get("/api/v1/auth/status", headers={"Origin": "https://attacker.example"}).status_code == 403
     assert client.get("/api/v1/auth/status", headers={"Host": "attacker.example"}).status_code == 403
     assert client.get("/api/v1/auth/status", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
     authorize(client)
-    project = client.post("/api/v1/projects", json={}).json()
+    project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
     client.headers.pop("X-Session-Token")
     assert client.get(f"/api/v1/projects/{project['id']}/export/json?version=1").status_code == 401
 
@@ -66,7 +74,7 @@ def test_remote_origin_configuration_requires_https_origin(tmp_path, monkeypatch
 
 def test_http_parameter_lock_handover_and_resume(client):
     authorize(client)
-    project = client.post("/api/v1/projects", json={}).json()
+    project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
     url = f"/api/v1/projects/{project['id']}"
     locked = client.post(url + "/tools", json={
         "tool": "set_parameter_locks", "expected_version": 1,
@@ -91,7 +99,7 @@ def test_http_parameter_lock_handover_and_resume(client):
 
 def test_agent_runs_as_persistent_task_and_commits_once(client):
     authorize(client)
-    project = client.post("/api/v1/projects", json={}).json()
+    project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
     url = f"/api/v1/projects/{project['id']}"
     response = client.post(url + "/agent", json={
         "expected_version": 1, "message": "壁厚改为 2.5 mm",
@@ -109,7 +117,7 @@ def test_agent_runs_as_persistent_task_and_commits_once(client):
 
 def test_nonfinite_values_are_rejected_with_safe_error_json(client):
     authorize(client)
-    project = client.post("/api/v1/projects", json={}).json()
+    project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
     url = f"/api/v1/projects/{project['id']}"
     payload = {"tool": "update_feature_parameters", "expected_version": 1, "arguments": {"feature_id": "shell", "parameters": {"wall_thickness": float("nan")}}}
     response = client.post(url + "/tools", content=json.dumps(payload), headers={"Content-Type": "application/json"})
@@ -129,7 +137,7 @@ def test_server_credentials_never_return_to_client_or_project(client, tmp_path):
     assert stat.S_IMODE((tmp_path / "agent-config.json").stat().st_mode) == 0o600
     client.put("/api/v1/agent/config", json={"temperature": 0.3})
     assert client.get("/api/v1/agent/config").json()["api_key_configured"]
-    project = client.post("/api/v1/projects", json={}).json()
+    project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
     assert secret not in client.get(f"/api/v1/projects/{project['id']}/export/json?version=1").text
 
 
@@ -175,6 +183,8 @@ def test_provider_tool_calls_execute_same_validated_service(monkeypatch, tmp_pat
     assert result["project"]["current_version"] == 2
     assert result["project"]["features"][0]["parameters"]["wall_thickness"] == 2.5
     assert len(requests) == 3
+    system_prompt = requests[0]["messages"][0]["content"]
+    assert "通用机械产品设计" in system_prompt and "snap_fit" in system_prompt
     write_result = json.loads(requests[2]["messages"][-1]["content"])
     assert write_result["checks"]
     assert {check["design_version"] for check in write_result["checks"]} == {2}
@@ -353,7 +363,7 @@ def test_agent_stops_after_three_failed_repair_attempts(monkeypatch, tmp_path):
 def test_http_batch_changes_recompute_and_commit_one_real_cad_version(tmp_path):
     with TestClient(create_app(tmp_path)) as client:
         authorize(client)
-        original = client.post("/api/v1/projects", json={}).json()
+        original = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         body = {
             "tool": "apply_design_changes",
             "expected_version": 1,

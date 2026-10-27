@@ -226,7 +226,26 @@ describe("transactional editor state", () => {
     expect(useDesign.getState().chat.at(-1)?.text).toBe("已从最新版本继续");
   });
 
-  it("creates a blank project with its original request", async () => {
+  it("sends file attachments as multipart data", async () => {
+    const project = projectFixture();
+    mockedRequest.mockImplementation(async (path) => {
+      if (path.endsWith("/agent")) return { task_id: "task-1", status: "queued" };
+      if (path.endsWith("/tasks/task-1/events?after=0")) return [];
+      if (path.endsWith("/tasks/task-1")) return agentTask(project, "completed", "completed", {
+        project, messages: ["已读取附件"], tool_calls: [],
+      });
+      if (path.endsWith("/versions") || path.endsWith("/operations") || path === "/projects") return [];
+      throw new Error(`Unexpected ${path}`);
+    });
+    const file = new File(["length,20,mm"], "part.csv", { type: "text/csv" });
+    expect(await useDesign.getState().agent("根据附件设计", false, [file])).toBe(true);
+    const body = mockedRequest.mock.calls.find(([path]) => String(path).endsWith("/agent"))?.[1]?.body;
+    expect(body).toBeInstanceOf(FormData);
+    expect((body as FormData).get("message")).toBe("根据附件设计");
+    expect(((body as FormData).getAll("attachments")[0] as File).name).toBe("part.csv");
+  });
+
+  it("defaults new projects to blank while preserving their request", async () => {
     const project = blankProject();
     mockedRequest.mockImplementation(async (path, init) => {
       if (path === "/projects" && init?.method === "POST") return project;
@@ -235,7 +254,7 @@ describe("transactional editor state", () => {
         || path.endsWith("/analyses/dynamics") || path.endsWith("/analyses/static")) return [];
       throw new Error(`Unexpected ${path}`);
     });
-    await useDesign.getState().newProject(project.name, "blank", project.design_brief!.request_text);
+    await useDesign.getState().newProject(project.name, undefined, project.design_brief!.request_text);
     const body = JSON.parse(String(mockedRequest.mock.calls.find(([path, init]) => path === "/projects" && init?.method === "POST")?.[1]?.body));
     expect(body).toMatchObject({ template_id: "blank", request_text: "固定传感器" });
     expect(useDesign.getState().project?.geometry).toBeNull();

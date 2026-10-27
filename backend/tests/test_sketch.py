@@ -86,7 +86,7 @@ def test_real_cad_reports_closed_profiles_degrees_of_freedom_and_conflicts(tmp_p
 def test_sketch_tools_commit_same_versioned_project_and_reject_conflicting_constraints(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         saved = client.post(url + "/tools", json={
             "tool": "create_sketch", "expected_version": 1, "arguments": {"sketch": rectangle_with_arc()},

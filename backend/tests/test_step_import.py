@@ -2268,7 +2268,7 @@ def test_appending_step_creates_one_revision_and_bad_input_keeps_current_version
     source = _assembly_file(tmp_path / "append.step")
     with TestClient(create_app(tmp_path / "data", build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         store = client.app.state.service.store
         previous_step = (store.artifact_dir(project["id"], 1) / "model.step").read_bytes()
 

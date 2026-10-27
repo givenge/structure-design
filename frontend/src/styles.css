@@ -1547,13 +1547,68 @@ button.danger {
 .chat-input:focus-within {
   outline: 1px solid #7ca3bd;
 }
-.chat-input button {
+.chat-input > button[type="submit"] {
   background: #e6eff5;
   color: #618caa;
   width: 27px;
   height: 26px;
   border-radius: 4px;
 }
+.chat-input .chat-file-input { display: none; }
+.chat-input .chat-attachment-trigger {
+  width: 27px;
+  height: 27px;
+  flex: none;
+  border-radius: 4px;
+  color: #718da1;
+  background: transparent;
+}
+.chat-input .chat-attachment-trigger:not(:disabled):hover {
+  color: #3e718f;
+  background: #edf3f7;
+}
+.chat-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 50px;
+  overflow: auto;
+  margin: 0 0 5px;
+}
+.chat-attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 220px;
+  padding: 3px 5px 3px 7px;
+  border: 1px solid #dbe5ec;
+  border-radius: 4px;
+  color: #617b8e;
+  background: #f6f9fb;
+  font-size: 9px;
+}
+.chat-attachment-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-attachment-chip button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  padding: 1px;
+  color: #8295a2;
+  background: transparent;
+}
+.chat-attachment-note,
+.chat-attachment-error {
+  display: block;
+  margin: 0 0 4px 2px;
+  font-size: 9px;
+  color: #91a2ad;
+}
+.chat-attachment-error { color: #b44f46; }
 .chat-line {
   display: flex;
   gap: 10px;

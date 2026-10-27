@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import hashlib
 import io
@@ -16,6 +17,8 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import Field, ValidationError
 
 from .agent import ConfigPatch, load_config, public_config, update_config
+from .attachments import (MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_COUNT, MAX_ATTACHMENT_TOTAL_BYTES,
+                          create_attachment_bundle, remove_attachment_bundle)
 from .auth import AuthService
 from .domain import DrawingAnnotation, FlatPattern, StrictModel
 from .drawing import _same_version_analysis, create_drawing_pdf
@@ -30,8 +33,8 @@ from .store import DesignError, Store
 
 
 class CreateRequest(StrictModel):
-    name: str = Field(default="工业控制器外壳", min_length=1, max_length=100)
-    template_id: Literal["blank", "enclosure"] = "enclosure"
+    name: str = Field(default="新结构设计", min_length=1, max_length=100)
+    template_id: Literal["blank", "enclosure"] = "blank"
     request_text: str = Field(default="", max_length=12000)
 
 
@@ -357,6 +360,8 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
         result = store.control_task(project_id, task_id, action)
         if result["status"] == "queued":
             service.notify_work()
+        elif result["status"] == "cancelled":
+            remove_attachment_bundle(store.directory, result["payload"].get("attachment_bundle_id"))
         return result
 
     @app.post("/api/v1/projects/{project_id}/tasks/{task_id}/pause")
@@ -381,16 +386,90 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
         return await service.restore(project_id, body.expected_version, body.version, actor_user_id=user["id"])
 
     @app.post("/api/v1/projects/{project_id}/agent")
-    async def agent(project_id: str, body: AgentRequest, user: dict = Depends(project_editor)):
+    async def agent(project_id: str, request: Request, user: dict = Depends(project_editor)):
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        bundle_id = None
+        uploads = []
+        if content_type == "multipart/form-data":
+            max_request_bytes = MAX_ATTACHMENT_TOTAL_BYTES + 128 * 1024
+            content_length = request.headers.get("content-length")
+            try:
+                if content_length and int(content_length) > max_request_bytes:
+                    raise DesignError("attachment_too_large", "附件总大小不能超过 20 MiB", 413)
+            except ValueError:
+                raise DesignError("invalid_agent_request", "Content-Length 无效", 400) from None
+            received_bytes = 0
+
+            async def limited_receive():
+                nonlocal received_bytes
+                message = await request.receive()
+                received_bytes += len(message.get("body", b""))
+                if received_bytes > max_request_bytes:
+                    raise DesignError("attachment_too_large", "附件总大小不能超过 20 MiB", 413)
+                return message
+
+            bounded_request = Request(request.scope, receive=limited_receive)
+            async with bounded_request.form(max_files=MAX_ATTACHMENT_COUNT, max_fields=3, max_part_size=12_000) as form:
+                if set(form.keys()) - {"expected_version", "message", "resume", "attachments"}:
+                    raise DesignError("invalid_agent_request", "附件请求包含不支持的字段", 422)
+                try:
+                    expected_version = int(form.get("expected_version", ""))
+                    resume_value = form.get("resume", "false")
+                    if resume_value not in ("true", "false"):
+                        raise ValueError
+                    body = AgentRequest.model_validate({
+                        "expected_version": expected_version,
+                        "message": form.get("message", ""),
+                        "resume": resume_value == "true",
+                    })
+                except (ValueError, ValidationError) as exc:
+                    errors = exc.errors() if isinstance(exc, ValidationError) else [{"loc": ("body",), "msg": "Invalid multipart agent request", "type": "value_error"}]
+                    raise RequestValidationError(errors) from None
+                files = form.getlist("attachments")
+                if len(files) > MAX_ATTACHMENT_COUNT:
+                    raise DesignError("invalid_attachment_count", f"一次最多上传 {MAX_ATTACHMENT_COUNT} 个附件", 422)
+                total_size = 0
+                for uploaded in files:
+                    if not hasattr(uploaded, "read") or not isinstance(getattr(uploaded, "filename", None), str):
+                        raise DesignError("invalid_attachment", "附件请求格式无效", 422)
+                    content = await uploaded.read(MAX_ATTACHMENT_BYTES + 1)
+                    if not content or len(content) > MAX_ATTACHMENT_BYTES:
+                        raise DesignError("attachment_too_large", "每个附件必须非空且不能超过 10 MiB", 413)
+                    total_size += len(content)
+                    if total_size > MAX_ATTACHMENT_TOTAL_BYTES:
+                        raise DesignError("attachment_too_large", "附件总大小不能超过 20 MiB", 413)
+                    uploads.append((uploaded.filename, content))
+        elif content_type == "application/json":
+            try:
+                body = AgentRequest.model_validate(await request.json())
+            except (ValueError, ValidationError) as exc:
+                errors = exc.errors() if isinstance(exc, ValidationError) else [{"loc": ("body",), "msg": "Invalid JSON request", "type": "value_error"}]
+                raise RequestValidationError(errors) from None
+        else:
+            raise DesignError("unsupported_media_type", "设计助手请求必须使用 JSON 或 multipart/form-data", 415)
+
         project = store.assert_version(project_id, body.expected_version)
-        if body.resume:
-            project = await service.resume_ai(project_id, body.expected_version, actor_user_id=user["id"])
-        elif project.ai_paused:
+        if uploads and load_config(store.directory).mode != "openai_compatible":
+            raise DesignError("attachments_require_model", "附件需要配置支持文件上下文的远程模型", 409)
+        if project.ai_paused and not body.resume:
             raise DesignError("ai_paused", "人工接管已暂停 AI；请基于当前版本明确恢复后再发送指令", 409)
-        task = store.create_task(project_id, user["id"], project.current_version,
-                                 {"message": body.message, "attempt": 0},
-                                 conversation=store.latest_conversation(project_id, user["id"]))
-        service.notify_work()
+        task_created = False
+        try:
+            if uploads:
+                bundle_id, _ = await asyncio.to_thread(create_attachment_bundle, store.directory, uploads)
+            if body.resume:
+                project = await service.resume_ai(project_id, body.expected_version, actor_user_id=user["id"])
+            payload = {"message": body.message, "attempt": 0}
+            if bundle_id:
+                payload["attachment_bundle_id"] = bundle_id
+            task = store.create_task(project_id, user["id"], project.current_version, payload,
+                                     conversation=store.latest_conversation(project_id, user["id"]))
+            task_created = True
+            service.notify_work()
+        except Exception:
+            if bundle_id and not task_created:
+                remove_attachment_bundle(store.directory, bundle_id)
+            raise
         return JSONResponse({"task_id": task["id"], "status": task["status"]}, status_code=202,
                             headers={"Location": f"/api/v1/projects/{project_id}/tasks/{task['id']}"})
 

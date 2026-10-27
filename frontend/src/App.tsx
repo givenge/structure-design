@@ -2828,14 +2828,18 @@ export default function App() {
     [drawingReceipt, setDrawingReceipt] = useState<{ version: number; toleranceMm?: number; sha256: string } | null>(null),
     [approvedDrawingSha, setApprovedDrawingSha] = useState<string | null>(null),
     [displayOpen, setDisplayOpen] = useState(false),
-    [newName, setNewName] = useState("工业控制器外壳"),
-    [newTemplate, setNewTemplate] = useState<"blank" | "enclosure">("enclosure"),
+    [newName, setNewName] = useState("新结构设计"),
+    [newTemplate, setNewTemplate] = useState<"blank" | "enclosure">("blank"),
     [newRequest, setNewRequest] = useState(""),
     [message, setMessage] = useState(""),
+    [pendingAttachments, setPendingAttachments] = useState<File[]>([]),
+    [attachmentError, setAttachmentError] = useState(""),
     [agentMode, setAgentMode] = useState("local");
+  const attachmentInput = useRef<HTMLInputElement>(null);
   useEffect(() => { void state.init(); }, []);
   useEffect(() => { setDrawingReceipt(null); setApprovedDrawingSha(null); }, [project?.id, project?.current_version]);
   useEffect(() => { setCheckFilter("all"); }, [project?.id]);
+  useEffect(() => { setPendingAttachments([]); setAttachmentError(""); }, [project?.id]);
   useEffect(() => {
     const clampDockHeight = () => setDockHeight((height) => {
       if (height === null) return null;
@@ -2930,10 +2934,34 @@ export default function App() {
   }
   async function send(e: FormEvent) {
     e.preventDefault();
-    if (!message.trim()) return;
-    const value = message;
-    setMessage("");
-    await state.agent(value, !!project?.ai_paused);
+    if (!message.trim() && !pendingAttachments.length) return;
+    const value = message.trim() || "请读取附件中的配件参数，并结合当前设计进行建模；有关键参数不明确时先向我确认。";
+    const files = pendingAttachments;
+    if (await state.agent(value, !!project?.ai_paused, files)) {
+      setMessage("");
+      setPendingAttachments([]);
+      setAttachmentError("");
+    }
+  }
+  function addAttachments(selected: FileList | null) {
+    if (!selected?.length) return;
+    const incoming = Array.from(selected);
+    const next = [...pendingAttachments, ...incoming];
+    const accepted = /\.(png|jpe?g|webp|gif|pdf|docx|pptx|xlsx|csv|json|xml|ya?ml|txt|md|html?)$/i;
+    if (next.length > 5) setAttachmentError("一次最多添加 5 个文件。");
+    else if (incoming.some((file) => !accepted.test(file.name))) setAttachmentError("支持图片、PDF、Word、PowerPoint、Excel、CSV、JSON、XML、YAML、TXT、Markdown 和 HTML。");
+    else if (next.some((file) => !file.size || file.size > 10 * 1024 * 1024)
+      || next.reduce((sum, file) => sum + file.size, 0) > 20 * 1024 * 1024)
+      setAttachmentError("每个文件最大 10 MiB，全部附件合计最大 20 MiB。");
+    else {
+      setPendingAttachments(next);
+      setAttachmentError("");
+    }
+    if (attachmentInput.current) attachmentInput.current.value = "";
+  }
+  function removeAttachment(index: number) {
+    setPendingAttachments((current) => current.filter((_, item) => item !== index));
+    setAttachmentError("");
   }
   const currentRole = state.projects.find((item) => item.id === project?.id)?.role;
   const canManageProject = !!state.user?.is_admin || currentRole === "owner";
@@ -3023,7 +3051,7 @@ export default function App() {
             title="新建项目"
             className="header-button"
             disabled={!!busy || !state.connected}
-            onClick={() => { setNewTemplate("enclosure"); setNewRequest(""); setDialog("new"); }}
+            onClick={() => { setNewTemplate("blank"); setNewRequest(""); setDialog("new"); }}
           >
             <Plus size={15} />
             新建项目
@@ -3686,8 +3714,40 @@ export default function App() {
                   </button>
                 </div>
               )}
+              {pendingAttachments.length > 0 && <div className="chat-attachments" aria-label="待发送附件">
+                {pendingAttachments.map((file, index) => (
+                  <span className="chat-attachment-chip" key={`${file.name}-${index}`} title={`${file.name} · ${(file.size / 1024).toFixed(0)} KB`}>
+                    <FileText size={12} />
+                    <span>{file.name}</span>
+                    <button type="button" aria-label={`移除附件 ${file.name}`} onClick={() => removeAttachment(index)}>
+                      <X size={12} />
+                    </button>
+                  </span>
+                ))}
+              </div>}
+              {attachmentError && <small className="chat-attachment-error" role="alert">{attachmentError}</small>}
+              {pendingAttachments.length > 0 && <small className="chat-attachment-note">附件会解析后发送到当前配置的模型端点；扫描版 PDF 暂不支持 OCR。</small>}
               <form className="chat-input" onSubmit={send}>
                 <MessageSquare size={15} />
+                <input
+                  ref={attachmentInput}
+                  className="chat-file-input"
+                  type="file"
+                  multiple
+                  accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.pptx,.xlsx,.csv,.json,.xml,.yaml,.yml,.txt,.md,.html,.htm"
+                  aria-label="选择设计附件"
+                  onChange={(event) => addAttachments(event.currentTarget.files)}
+                />
+                <button
+                  className="chat-attachment-trigger"
+                  type="button"
+                  title="添加图片或参数文件"
+                  aria-label="添加图片或参数文件"
+                  disabled={!project || !!busy || !!state.activeTaskId}
+                  onClick={() => attachmentInput.current?.click()}
+                >
+                  <Upload size={15} />
+                </button>
                 <input
                   aria-label="设计助手指令"
                   placeholder={
@@ -3700,9 +3760,10 @@ export default function App() {
                   disabled={!project || !!busy || !!state.activeTaskId}
                 />
                 <button
+                  type="submit"
                   title="执行指令"
                   aria-label="执行设计指令"
-                  disabled={!message.trim() || !project || !!busy || !!state.activeTaskId}
+                  disabled={(!message.trim() && !pendingAttachments.length) || !project || !!busy || !!state.activeTaskId}
                 >
                   {busy ? (
                     <LoaderCircle className="spin" size={16} />

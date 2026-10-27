@@ -37,7 +37,7 @@ def _rectangle(sketch_id, origin, width, height):
 def test_real_sweep_and_loft_details_bind_final_step_and_complete_sources(tmp_path, kind):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         initial_volume = project["geometry"]["exact"]["volume_mm3"]
         if kind == "sweep":

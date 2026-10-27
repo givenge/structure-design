@@ -212,7 +212,7 @@ def test_static_analysis_api_persists_solver_result_and_protected_field(tmp_path
     monkeypatch.setattr("app.service.run_calculix", fake_calculix)
     with TestClient(create_app(tmp_path, build=_analysis_build)) as client:
         user = login(client)
-        project_data = client.post("/api/v1/projects", json={}).json()
+        project_data = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         definition = next(item for item in project_data["part_definitions"] if item["definition_id"] == "shell")
         material = next(item for item in material_catalog() if item.material_id == "cnc-45")
         assigned = client.post(f"/api/v1/projects/{project_data['id']}/tools", json={

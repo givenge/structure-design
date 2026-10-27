@@ -71,7 +71,7 @@ def test_version_bound_analysis_api_persists_real_cad_inputs_and_results(tmp_pat
     monkeypatch.setattr("app.service.run_chrono", fake_chrono)
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}/analyses/dynamics"
         response = client.post(url, json={"expected_version": 1, "duration_s": 0.01, "time_step_s": 0.01})
         assert response.status_code == 202, response.text
@@ -104,7 +104,7 @@ def test_dynamics_analysis_can_be_cancelled_and_is_persisted(tmp_path, monkeypat
     monkeypatch.setattr("app.service.run_chrono", slow_chrono)
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}/analyses/dynamics"
         submitted = client.post(url, json={"expected_version": 1, "duration_s": 0.1, "time_step_s": 0.01})
         assert submitted.status_code == 202, submitted.text
@@ -119,7 +119,7 @@ def test_dynamics_analysis_can_be_cancelled_and_is_persisted(tmp_path, monkeypat
 def test_dynamics_rejects_coincident_linear_spring_anchors(tmp_path):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         for definition, datum_id in (("shell", "shell-point"), ("lid", "lid-point")):
             response = client.post(url + "/tools", json={
@@ -155,7 +155,7 @@ def test_dynamics_solver_failure_and_timeout_are_saved(tmp_path, monkeypatch, fa
     monkeypatch.setattr("app.service.run_chrono", fail_chrono)
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={}).json()
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}/analyses/dynamics"
         submitted = client.post(url, json={"expected_version": 1, "duration_s": 0.01, "time_step_s": 0.01})
         assert submitted.status_code == 202, submitted.text
