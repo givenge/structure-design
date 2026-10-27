@@ -4,6 +4,10 @@
 
 ## 当前接续点
 
+- 本次 UI 改动（2026-10-27）：检查报告的“通过 / 需修改 / 未验证”计数现在可点击筛选，重复点击或“显示全部”可清除筛选；切换项目会重置。摘要计数保持完整报告总数。
+- 本次验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`npm run build` → TypeScript/Vite成功（1.50s，JS 1,072.42 kB / gzip 293.38 kB）；`git diff --check`通过。保留现有 Zod 注释提示和 >500 kB chunk 提醒；未跑后端全量测试或浏览器手动交互。
+- 修改入口：`frontend/src/App.tsx` 添加按检查状态筛选及全部复位，`frontend/src/styles.css` 将三个计数做为可操作的筛选控件。没有改变检查结果或后端规则。
+- 尚未完成/下一步：P7.6 通用 B-rep 面/边定位仍需真实 CAD/历史回归；本轮筛选交互尚未手动浏览器验收。
 - 本次服务器更新（2026-10-27）：Ubuntu `/home/ubuntu/structure-design` 从 `0b9d64e` fast-forward 到 `212e859`；远端 `make build` 成功（4.72s），`structure-design.service` 重启后为 active。127.0.0.1:3017 与 `https://arm.grandy.fun:8096` health 均返回 200；公网首页引用新 JS bundle `index-CSPeDPxt.js`，资源包含聊天区拖动控件。远端工作树干净，项目数据未修改；`production_validated=false` 仍保持。
 - 本次 UI 改动（2026-10-27）：聊天/日志 dock 顶部增加水平拖动分隔条；鼠标和触控可调高度，聚焦后支持上下方向键及 Home/End。桌面调整保留视口最小高度，窄屏按视口高度限幅，浏览器尺寸变化时会重新夹定。设置只保存在当前页面状态，刷新后恢复响应式默认高度。
 - 本次验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；本地 `npm run build` 成功（1.48s，JS 1,071.42 kB / gzip 293.15 kB）；远端构建 4.72s；`git diff --check`通过。构建保留 Zod 注释提示和 >500 kB chunk 提醒；未做浏览器手动拖动验收。

@@ -1258,18 +1258,32 @@ button.danger {
   padding: 21px 17px 10px;
   gap: 14px;
 }
-.checks-summary > div {
+.checks-summary > button {
+  appearance: none;
   display: grid;
   grid-template-columns: 16px 1fr;
   gap: 4px;
   color: #8caaa1;
   flex: 1;
   align-items: center;
+  justify-content: start;
+  min-width: 0;
+  padding: 4px 3px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  text-align: left;
 }
-.checks-summary > div:nth-child(2) {
+.checks-summary > button.active {
+  background: #edf4f7;
+  border-color: #d6e2e9;
+}
+.checks-summary > button:disabled {
+  background: transparent;
+}
+.checks-summary > button:nth-child(2) {
   color: #ba9878;
 }
-.checks-summary > div:nth-child(3) {
+.checks-summary > button:nth-child(3) {
   color: #9cabb5;
 }
 .checks-summary strong {
@@ -1284,9 +1298,23 @@ button.danger {
   color: #91a1ad;
 }
 .check-version {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
   font-size: 9px;
   color: #98a8b4;
   margin: 7px 18px 4px;
+}
+.check-version > span {
+  min-width: 0;
+}
+.check-filter-reset {
+  flex: none;
+  padding: 2px 4px;
+  border-radius: 3px;
+  color: #537e9b;
+  font-size: 9px;
 }
 .inspector-content > .scope-note {
   margin: 15px 18px;

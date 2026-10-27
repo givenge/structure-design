@@ -1806,3 +1806,8 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 远端 `/home/ubuntu/structure-design` 起始于 `0b9d64e`，工作树干净；快进到 `212e859`，未运行 `npm ci`（依赖锁无变化），远端 `make build` 成功（4.72s，JS 1,071.42 kB / gzip 294.79 kB）。保留 Zod Rollup 注释提示和 >500 kB chunk 提醒。
 - 重启 `structure-design.service` 后状态为 active；`http://127.0.0.1:3017/api/v1/health` 与 `https://arm.grandy.fun:8096/api/v1/health` 均返回 200。公网首页引用 `index-CSPeDPxt.js`，下载该资源并确认包含“调整聊天区高度”控件文本；远端 Git 工作树仍干净。
 - 未迁移或写入项目数据库，`DESIGN_DATA_DIR=/home/ubuntu/structure-design-data` 未修改。没有手动在浏览器拖动验收；health 仍报告 `production_validated=false`，本次不改变 P8.1 状态。
+
+## 2026-10-27：检查报告状态筛选
+
+- 检查面板的通过、需修改、未验证三个计数可筛选列表；再次点击当前状态或点“显示全部”可还原。计数始终展示当前版本的全部检查，项目切换时重置筛选。没有更改后端检查逻辑或数据。
+- 本地验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`cd frontend && npm run build` → TypeScript/Vite成功（1.50s，JS 1,072.42 kB / gzip 293.38 kB）；`git diff --check`通过。构建保留既有依赖注释和 >500 kB chunk 提醒；未运行完整 `make test` 或手动浏览器交互。

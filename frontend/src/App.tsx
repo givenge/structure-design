@@ -2815,6 +2815,7 @@ export default function App() {
     [inspector, setInspector] = useState<"parameters" | "checks">("parameters"),
     [dock, setDock] = useState<"assistant" | "logs">("assistant"),
     [transformMode, setTransformMode] = useState<"select" | "translate">("select");
+  const [checkFilter, setCheckFilter] = useState<"all" | Check["status"]>("all");
   const [dockHeight, setDockHeight] = useState<number | null>(null);
   const editorGridRef = useRef<HTMLElement>(null);
   const dockRef = useRef<HTMLElement>(null);
@@ -2834,6 +2835,7 @@ export default function App() {
     [agentMode, setAgentMode] = useState("local");
   useEffect(() => { void state.init(); }, []);
   useEffect(() => { setDrawingReceipt(null); setApprovedDrawingSha(null); }, [project?.id, project?.current_version]);
+  useEffect(() => { setCheckFilter("all"); }, [project?.id]);
   useEffect(() => {
     const clampDockHeight = () => setDockHeight((height) => {
       if (height === null) return null;
@@ -2870,6 +2872,10 @@ export default function App() {
   const defaultDockHeight = windowWidth >= 1600 ? 215 : windowWidth <= 760 ? 195 : windowWidth <= 960 ? 185 : 197;
   const currentDockHeight = dockHeight ?? defaultDockHeight;
   const dockLimits = dockHeightLimits();
+  const visibleChecks = (project?.checks ?? []).filter((check) => checkFilter === "all" || check.status === checkFilter);
+  const checkFilterLabel = checkFilter === "pass" ? "通过"
+    : checkFilter === "fail" ? "需修改"
+      : checkFilter === "not_checked" ? "未验证" : "";
   const weight = project?.geometry && project.spec.material.density_g_cm3 !== null
     ? (project.geometry.exact.volume_mm3 / 1000) *
       project.spec.material.density_g_cm3
@@ -3492,27 +3498,50 @@ export default function App() {
               )
             ) : (
               <>
-                <div className="checks-summary">
-                  <div>
+                <div className="checks-summary" role="group" aria-label="筛选检查报告状态">
+                  <button
+                    type="button"
+                    className={checkFilter === "pass" ? "active" : ""}
+                    aria-label={`只显示通过的检查，${passCount} 项`}
+                    aria-pressed={checkFilter === "pass"}
+                    disabled={passCount === 0}
+                    onClick={() => setCheckFilter((current) => current === "pass" ? "all" : "pass")}
+                  >
                     <CircleCheck size={15} />
                     <strong>{passCount}</strong>
                     <span>通过</span>
-                  </div>
-                  <div>
+                  </button>
+                  <button
+                    type="button"
+                    className={checkFilter === "fail" ? "active" : ""}
+                    aria-label={`只显示需修改的检查，${failCount} 项`}
+                    aria-pressed={checkFilter === "fail"}
+                    disabled={failCount === 0}
+                    onClick={() => setCheckFilter((current) => current === "fail" ? "all" : "fail")}
+                  >
                     <TriangleAlert size={15} />
                     <strong>{failCount}</strong>
                     <span>需修改</span>
-                  </div>
-                  <div>
+                  </button>
+                  <button
+                    type="button"
+                    className={checkFilter === "not_checked" ? "active" : ""}
+                    aria-label={`只显示未验证的检查，${unchecked} 项`}
+                    aria-pressed={checkFilter === "not_checked"}
+                    disabled={unchecked === 0}
+                    onClick={() => setCheckFilter((current) => current === "not_checked" ? "all" : "not_checked")}
+                  >
                     <CircleHelp size={15} />
                     <strong>{unchecked}</strong>
                     <span>未验证</span>
-                  </div>
+                  </button>
                 </div>
                 <p className="check-version">
-                  当前设计 v{project?.current_version ?? "—"} · 几何与经验性 DFM
+                  <span>当前设计 v{project?.current_version ?? "—"} · 几何与经验性 DFM{checkFilterLabel && ` · 仅显示${checkFilterLabel}`}</span>
+                  {checkFilter !== "all" && <button type="button" className="check-filter-reset"
+                    onClick={() => setCheckFilter("all")}>显示全部</button>}
                 </p>
-                <CheckList checks={project?.checks ?? []} />
+                <CheckList checks={visibleChecks} />
                 <p className="scope-note">
                   通过基础检查不代表可以生产。
                   <br />
