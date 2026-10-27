@@ -385,9 +385,10 @@ button.danger {
   color: #885534;
 }
 .editor-grid {
+  --dock-height: 197px;
   display: grid;
   grid-template-columns: 222px minmax(300px, 1fr) 282px;
-  grid-template-rows: minmax(250px, 1fr) 197px;
+  grid-template-rows: minmax(250px, 1fr) var(--dock-height);
   flex: 1;
   min-height: 0;
 }
@@ -1291,6 +1292,8 @@ button.danger {
   margin: 15px 18px;
 }
 .bottom-dock {
+  position: relative;
+  z-index: 1;
   grid-column: 2;
   grid-row: 2;
   min-width: 0;
@@ -1299,6 +1302,36 @@ button.danger {
   border-top: 1px solid #d1dce5;
   display: flex;
   flex-direction: column;
+}
+.dock-resize-handle {
+  position: absolute;
+  z-index: 2;
+  top: -7px;
+  left: 0;
+  right: 0;
+  height: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+}
+.dock-resize-handle span {
+  width: 34px;
+  height: 3px;
+  border-radius: 999px;
+  background: #bdcbd5;
+  transition: width 120ms ease, background 120ms ease;
+}
+.dock-resize-handle:hover span,
+.dock-resize-handle:focus-visible span {
+  width: 48px;
+  background: #7c9fb7;
+}
+.dock-resize-handle:focus-visible {
+  outline: 1px solid #7c9fb7;
+  outline-offset: -2px;
 }
 .dock-header {
   height: 37px;
@@ -2096,8 +2129,9 @@ button.danger {
 }
 @media (min-width: 1600px) {
   .editor-grid {
+    --dock-height: 215px;
     grid-template-columns: 242px minmax(300px, 1fr) 304px;
-    grid-template-rows: minmax(300px, 1fr) 215px;
+    grid-template-rows: minmax(300px, 1fr) var(--dock-height);
   }
   .workbench-label {
     min-width: 224px;
@@ -2280,7 +2314,8 @@ button.danger {
   }
   .editor-grid {
     grid-template-columns: 165px minmax(250px, 1fr) 225px;
-    grid-template-rows: minmax(250px, 1fr) 185px;
+    --dock-height: 185px;
+    grid-template-rows: minmax(250px, 1fr) var(--dock-height);
   }
   .workbench-label {
     min-width: 142px;
@@ -2470,7 +2505,8 @@ button.danger {
   .editor-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    grid-template-rows: 460px auto 195px;
+    --dock-height: 195px;
+    grid-template-rows: 460px auto var(--dock-height);
     flex: none;
   }
   .structure-panel {

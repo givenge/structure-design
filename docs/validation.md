@@ -1793,3 +1793,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 原测试几何的 I/O 与 PCIe 矩形落在同一侧壁且投影重叠；此前规则只分别检查开口是否位于壁段范围内。新增 `opening.overlap`，仅报告同一侧矩形区域的正面积重叠；边界相接与相对侧开口不判重叠。现有 OCCT 干涉检查和侧抽/直抽诊断维持原义。
 - 定向回归：`sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pytest-agent-deletion-overlap-final-real-cad-20261027 backend/tests/test_domain_service.py::test_ai_component_deletion_requires_explicit_current_user_intent backend/tests/test_domain_service.py::test_opening_overlap_rule_checks_same_side_positive_area_only backend/tests/test_domain_service.py::test_delete_requires_confirmation_and_ai_cannot_supply_it backend/tests/test_api.py::test_provider_can_remove_only_component_explicitly_excluded_in_chat backend/tests/test_requirements.py::test_capability_read_lists_only_current_tools_and_features backend/tests/test_api.py::test_provider_tool_calls_execute_same_validated_service backend/tests/test_requirements.py::test_explicit_ai_component_removal_rebuilds_valid_step` → **7 passed /1 Starlette-httpx 弃用提醒**；最后一项通过 `apply_design_changes` 做 CadQuery/OCP 重算并读回 STEP，确认实体有效且已移除电池包络。
 - 未运行完整 `make test`、真实模型端点或部署。没有改动测试对话相关的远端项目和项目数据，`.local-data/` 未访问；没有运行中任务。`git diff --check`通过。
+
+## 2026-10-27：聊天区高度拖动
+
+- `frontend/src/App.tsx` 为底部聊天/日志 dock 加入水平分隔条：鼠标和触控拖动改变 dock 高度；键盘聚焦后可用上下方向键按 16 px 微调，Home/End 跳到边界。滚动/拖动不影响 CAD 状态。
+- `frontend/src/styles.css` 将桌面和窄屏的固定 dock 行高改为 CSS 变量。桌面拖动至少为视口保留 250 px（宽屏 300 px）；窄屏 dock 高度限制在视口高度的 65% 以内。窗口缩放后重新夹定；高度只在当前页面保持，刷新恢复响应式默认值。
+- 验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`cd frontend && npm run build` → TypeScript/Vite成功（1.48s，JS 1,071.42 kB /gzip293.15 kB）；`git diff --check`通过。构建报告依赖包注释提示和既有 >500 kB chunk 提醒；未做浏览器手动拖动验收。
+- 本次只改前端，没有部署到远端；无运行中任务。

@@ -2,7 +2,10 @@ import {
   useEffect,
   useRef,
   useState,
+  type CSSProperties,
   type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
 import {
@@ -2812,6 +2815,10 @@ export default function App() {
     [inspector, setInspector] = useState<"parameters" | "checks">("parameters"),
     [dock, setDock] = useState<"assistant" | "logs">("assistant"),
     [transformMode, setTransformMode] = useState<"select" | "translate">("select");
+  const [dockHeight, setDockHeight] = useState<number | null>(null);
+  const editorGridRef = useRef<HTMLElement>(null);
+  const dockRef = useRef<HTMLElement>(null);
+  const dockDrag = useRef<{ pointerId: number; startY: number; startHeight: number } | null>(null);
   const [dialog, setDialog] = useState<
       "new" | "add" | "step" | "json" | "history" | "candidates" | "spec" | "brief" | "agent" | "access" | "drawing" | null
     >(null),
@@ -2827,6 +2834,15 @@ export default function App() {
     [agentMode, setAgentMode] = useState("local");
   useEffect(() => { void state.init(); }, []);
   useEffect(() => { setDrawingReceipt(null); setApprovedDrawingSha(null); }, [project?.id, project?.current_version]);
+  useEffect(() => {
+    const clampDockHeight = () => setDockHeight((height) => {
+      if (height === null) return null;
+      const { min, max } = dockHeightLimits();
+      return Math.round(Math.min(max, Math.max(min, height)));
+    });
+    window.addEventListener("resize", clampDockHeight);
+    return () => window.removeEventListener("resize", clampDockHeight);
+  }, []);
   useEffect(() => {
     if (!state.user?.is_admin) return;
     void request("/agent/config")
@@ -2850,6 +2866,10 @@ export default function App() {
     passCount = project?.checks.filter((c) => c.status === "pass").length ?? 0,
     unchecked =
       project?.checks.filter((c) => c.status === "not_checked").length ?? 0;
+  const windowWidth = typeof window === "undefined" ? 1280 : window.innerWidth;
+  const defaultDockHeight = windowWidth >= 1600 ? 215 : windowWidth <= 760 ? 195 : windowWidth <= 960 ? 185 : 197;
+  const currentDockHeight = dockHeight ?? defaultDockHeight;
+  const dockLimits = dockHeightLimits();
   const weight = project?.geometry && project.spec.material.density_g_cm3 !== null
     ? (project.geometry.exact.volume_mm3 / 1000) *
       project.spec.material.density_g_cm3
@@ -2858,6 +2878,49 @@ export default function App() {
     key: "grid" | "axes" | "clip" | "explode" | "bbox" | "dimensions",
   ) {
     setView((v) => ({ ...v, [key]: !v[key] }));
+  }
+  function dockHeightLimits() {
+    const min = 140;
+    const width = typeof window === "undefined" ? 1280 : window.innerWidth;
+    const mobile = width <= 760;
+    const windowHeight = typeof window === "undefined" ? 800 : window.innerHeight;
+    const availableHeight = editorGridRef.current?.clientHeight || Math.max(0, windowHeight - 150);
+    const max = mobile
+      ? Math.min(520, Math.max(min, windowHeight * 0.65))
+      : Math.min(560, Math.max(min, availableHeight
+        - (width >= 1600 ? 300 : 250)));
+    return { min, max: Math.max(min, max) };
+  }
+  function resizeDock(height: number) {
+    const { min, max } = dockHeightLimits();
+    setDockHeight(Math.round(Math.min(max, Math.max(min, height))));
+  }
+  function startDockResize(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.preventDefault();
+    dockDrag.current = {
+      pointerId: event.pointerId,
+      startY: event.clientY,
+      startHeight: dockRef.current?.getBoundingClientRect().height ?? dockHeight ?? 197,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+  function moveDockResize(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = dockDrag.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    resizeDock(drag.startHeight + drag.startY - event.clientY);
+  }
+  function endDockResize() {
+    dockDrag.current = null;
+  }
+  function keyDockResize(event: ReactKeyboardEvent<HTMLDivElement>) {
+    const current = dockHeight ?? dockRef.current?.getBoundingClientRect().height ?? 197;
+    if (event.key === "ArrowUp") resizeDock(current + 16);
+    else if (event.key === "ArrowDown") resizeDock(current - 16);
+    else if (event.key === "Home") resizeDock(dockHeightLimits().min);
+    else if (event.key === "End") resizeDock(dockHeightLimits().max);
+    else return;
+    event.preventDefault();
   }
   async function send(e: FormEvent) {
     e.preventDefault();
@@ -3150,7 +3213,11 @@ export default function App() {
           </button>
         </div>
       )}
-      <main className="editor-grid">
+      <main
+        ref={editorGridRef}
+        className="editor-grid"
+        style={dockHeight === null ? undefined : { "--dock-height": `${dockHeight}px` } as CSSProperties}
+      >
         <aside className="structure-panel">
           <div className="panel-title">
             <span>项目结构</span>
@@ -3455,7 +3522,28 @@ export default function App() {
             )}
           </div>
         </aside>
-        <section className="bottom-dock">
+        <section id="assistant-dock" className="bottom-dock" ref={dockRef}>
+          <div
+            className="dock-resize-handle"
+            role="separator"
+            aria-label="调整聊天区高度"
+            aria-controls="assistant-dock"
+            aria-orientation="horizontal"
+            aria-valuemin={dockLimits.min}
+            aria-valuemax={dockLimits.max}
+            aria-valuenow={currentDockHeight}
+            aria-valuestep={16}
+            aria-valuetext={`${currentDockHeight} px`}
+            tabIndex={0}
+            title="拖动调整聊天区高度，也可使用上下方向键"
+            onPointerDown={startDockResize}
+            onPointerMove={moveDockResize}
+            onPointerUp={endDockResize}
+            onPointerCancel={endDockResize}
+            onKeyDown={keyDockResize}
+          >
+            <span aria-hidden="true" />
+          </div>
           <div className="dock-header">
             <div>
               <button
