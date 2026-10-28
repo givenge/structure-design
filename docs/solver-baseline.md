@@ -16,7 +16,8 @@
 - 真实力/力矩基线：2 kg 刚体受6 N、1 N·m作用1 s；粗/细步长的位移相对解析误差0.10%/0.05%，速度/加速度及角速度/角加速度误差低于 `2e-12`，步长减半的位移变化0.050%。四连杆/曲柄滑块末端位置误差分别 `1.4814e-7 m`、`4.3595e-8 m`；粗细步长变化 `1.2640e-5`、`4.9581e-6`。过约束机构与奇异 toggle 均被约束残差诊断拒绝。脚本入口为 `chrono_baseline.py` 和 `chrono_mechanism_baseline.py`。
 - 同一 runtime 前缀的无显示 Gmsh 4.15.2→CalculiX 2.23 拉杆样例通过：1011 nodes /444 C3D10，最小 scaled Jacobian `0.9999999999998902`；伸长误差 `4.99999999e-8`，应力误差 `5.1630e-14`，反力平衡误差 `9.99999983e-9`。入口为 `gmsh_calculix_baseline.py`。
 - 应用层隔离 TestClient 使用真实 CAD、同一修订及真实子进程完成两种分析：CNC 100×60×20 mm 毛坯设计版本4的 Chrono 动力 API 完成11 samples /0.05 s；同版 CalculiX API 完成2644 nodes /1361 elements，力平衡误差 `1.0353e-8`，下载保护 field 81,188 bytes，SHA-256 `f628dcfcb0d9cb9fc39fc8a08acde9c96d55d5b417b5f06cac7af9668174862a`。账号、项目、CAD文件、分析结果均在临时目录，TestClient 关闭后目录删除。以带1°拔模的模板外壳直接选取侧壁时，面映射/薄壁网格检查如实失败；该失败不计为求解器错误或通过。
-- 这些结果证明隔离源码 runtime 和实际应用 API 可在 Neoverse-N1 上工作；尚未证明 systemd 正式服务已切换到该前缀，也没有主机独立数据卷、数据盘备份恢复或完整部署验收。P8.1 继续未勾选。
+- `structure-design.service` 现通过 `/etc/systemd/system/structure-design.service.d/solver-runtime.conf` 使用该锁定前缀；当前进程环境已核实 Chrono/静力 Python、CalculiX、模块/原生库路径、线程上限及 `DISPLAY` 移除设置，既有 HTTPS 来源白名单保留。以 `ubuntu` 用户和同一环境从正式 checkout 跑隔离 API：Chrono 同版分析6个时点，CalculiX 完成1,480 nodes /747 C3D10，保护 field 下载46,660 bytes。公开 health/HTTPS 与允许来源返回200，外部来源403。项目数据目录为0700、模型配置为0600。
+- 公开项目库备份由当前脚本再次校验并恢复到新目录，SQLite `integrity_check=ok`，恢复副本与正式库的 project/user/version 记录数相同；备份及正式数据都位于根卷 `/dev/sda1`。该主机仍没有独立挂载的数据卷，因此 P8.1 继续未勾选，health `production_validated=false`。
 
 ## 2026-10-19 实际环境与完成证据
 
