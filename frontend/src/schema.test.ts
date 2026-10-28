@@ -15,6 +15,19 @@ describe("versioned CAD response boundary", () => {
     project.drawing_annotations[0].feature_id = "missing";
     expect(() => parseProject(project)).toThrow("引用不存在的目标");
   });
+  it("accepts B-rep position tolerances only for a unique current-revision reference", () => {
+    const project = projectFixture(), part = project.geometry!.parts[0];
+    part.topology_refs = [{ reference_id: `brep_${"a".repeat(64)}`, fingerprint: "b".repeat(64),
+      design_version: 1, kind: "face", geometry_type: "PLANE", point_mm: [4, 5, 6], normal: [0, 0, 1],
+      area_mm2: 20, selectable: true }];
+    project.drawing_annotations = [{ annotation_id: "face-position", brep_part_id: part.part_id,
+      brep_reference_id: part.topology_refs[0].reference_id, brep_design_version: 1,
+      kind: "linear", value: 0.1, symbol: null, datum_ids: [], source_kind: "user_instruction",
+      source_reference: "用户明确指定" }];
+    expect(parseProject(project).drawing_annotations[0].brep_part_id).toBe(part.part_id);
+    part.topology_refs[0].selectable = false;
+    expect(() => parseProject(project)).toThrow("引用不存在的目标");
+  });
   it("accepts a linear tolerance tied to one sketch constraint", () => {
     const annotation = drawingAnnotationSchema.parse({
       annotation_id: "profile-width", sketch_id: "cut-profile", constraint_id: "width",
@@ -207,6 +220,26 @@ describe("versioned CAD response boundary", () => {
   });
   it("accepts matching design, mesh and rule versions", () =>
     expect(parseProject(projectFixture()).geometry?.design_version).toBe(1));
+  it("maps displayed triangles and lines to typed B-rep references", () => {
+    const project = projectFixture(), part = project.geometry!.parts[0];
+    part.topology_refs = [
+      { reference_id: `brep_${"a".repeat(64)}`, kind: "face", geometry_type: "PLANE",
+        fingerprint: "c".repeat(64), design_version: 1,
+        point_mm: [0, 0, 0], normal: [0, 0, 1], area_mm2: 10, selectable: true },
+      { reference_id: `brep_${"b".repeat(64)}`, kind: "edge", geometry_type: "LINE",
+        fingerprint: "d".repeat(64), design_version: 1,
+        point_mm: [5, 0, 0], length_mm: 10, selectable: true },
+    ];
+    part.mesh.triangle_reference_indices = Array(part.mesh.triangles.length / 3).fill(0);
+    part.mesh.edge_segments = [0, 0, 0, 10, 0, 0];
+    part.mesh.edge_reference_indices = [1];
+    expect(parseProject(project).geometry?.parts[0].topology_refs[1].kind).toBe("edge");
+    part.mesh.triangle_reference_indices[0] = 1;
+    expect(() => parseProject(project)).toThrow("三角面必须引用本零件的 B-rep 面");
+    part.mesh.triangle_reference_indices[0] = 0;
+    part.topology_refs[0].design_version = 2;
+    expect(() => parseProject(project)).toThrow("B-rep 面/边引用与当前设计版本不同");
+  });
   it("parses the exact per-part center of mass and inertia tensor", () => {
     const project = projectFixture();
     project.geometry!.parts[0].mass_properties = {
@@ -432,7 +465,9 @@ describe("versioned CAD response boundary", () => {
       part_id: "part-instance", feature_ids: ["part-instance", "cut"], name: "Part", kind: "purchased",
       bbox: { min: [0, 0, 0], max: [10, 10, 10] }, volume_mm3: 900, solid_count: 1,
       mass_properties: null,
-      mesh: { vertices: [0, 0, 0, 1, 0, 0, 0, 1, 0], triangles: [0, 1, 2] },
+      topology_refs: [],
+      mesh: { vertices: [0, 0, 0, 1, 0, 0, 0, 1, 0], triangles: [0, 1, 2],
+        triangle_reference_indices: [], edge_segments: [], edge_reference_indices: [] },
     }];
     project.geometry!.exact.volume_mm3 = 900;
     project.geometry!.exact.solid_count = 1;

@@ -10,7 +10,8 @@ import struct
 import cadquery as cq
 import pytest
 
-from app.cad import _SHAPES, _bbox, _check_trajectory, build_geometry
+from app.cad import _SHAPES, _bbox, _check_trajectory, _part, build_geometry
+from app.domain import GeometryPart
 
 
 @pytest.fixture
@@ -73,6 +74,29 @@ def test_exact_step_roundtrip_and_real_preview(enclosure, tmp_path):
     stl = (tmp_path / "model.stl").read_bytes()
     triangle_count = struct.unpack("<I", stl[80:84])[0]
     assert triangle_count > 0 and len(stl) == 84 + 50 * triangle_count
+
+
+def test_brep_references_bind_to_revision_and_ambiguous_faces_are_not_selectable():
+    box = cq.Workplane("XY").box(10, 20, 30).val()
+    first = GeometryPart.model_validate(_part(box.copy(), "box", "Box", "manufactured", ["box"], 7))
+    replay = GeometryPart.model_validate(_part(box.copy(), "box", "Box", "manufactured", ["box"], 7))
+    next_version = GeometryPart.model_validate(_part(box.copy(), "box", "Box", "manufactured", ["box"], 8))
+    first_ids = {item.reference_id for item in first.topology_refs}
+
+    assert first_ids == {item.reference_id for item in replay.topology_refs}
+    assert first_ids.isdisjoint(item.reference_id for item in next_version.topology_refs)
+    assert sum(item.kind == "face" for item in first.topology_refs) == 6
+    assert sum(item.kind == "edge" for item in first.topology_refs) == 12
+    assert all(item.selectable for item in first.topology_refs)
+    assert len(first.mesh.triangle_reference_indices) == len(first.mesh.triangles) // 3
+    assert all(first.topology_refs[index].kind == "face" for index in first.mesh.triangle_reference_indices)
+    assert len(first.mesh.edge_reference_indices) == len(first.mesh.edge_segments) // 6
+    assert all(first.topology_refs[index].kind == "edge" for index in first.mesh.edge_reference_indices)
+
+    duplicate = cq.Compound.makeCompound([box.copy(), box.copy()])
+    ambiguous = GeometryPart.model_validate(_part(duplicate, "duplicate", "Duplicate", "manufactured",
+                                                   ["duplicate"], 7))
+    assert ambiguous.topology_refs and all(not item.selectable for item in ambiguous.topology_refs)
 
 
 def test_static_mesh_source_is_the_selected_current_exact_manufactured_part(enclosure, tmp_path):

@@ -26,6 +26,7 @@ from OCP.TCollection import TCollection_ExtendedString
 from OCP.TDocStd import TDocStd_Document
 from OCP.gp import gp_Quaternion, gp_Trsf, gp_Vec
 
+from .domain import brep_reference_id
 from .sketch_solver import solve_sketch
 
 
@@ -876,13 +877,150 @@ def _bbox(shape: cq.Shape) -> dict:
     return {"min": list(values[:3]), "max": list(values[3:])}
 
 
-def _part(shape: cq.Shape, fid: str, name: str, kind: str, feature_ids: list[str]) -> dict:
+# shortcut: six-decimal geometric signatures are revision-local; keep duplicate signatures unselectable and upgrade to canonical OCCT subshape serialization before cross-revision rebinding.
+def _topology_coordinates(values) -> list[float]:
+    return [0.0 if abs(value) < 5e-7 else round(float(value), 6) for value in values]
+
+
+def _topology_point(point) -> list[float]:
+    return _topology_coordinates(point.toTuple())
+
+
+def _edge_topology_signature(edge) -> tuple[str, dict]:
+    length = float(edge.Length())
+    try:
+        samples = [_topology_point(edge.positionAt(length * ratio, mode="length"))
+                   for ratio in (0, 0.25, 0.5, 0.75, 1)]
+    except Exception:
+        point = _topology_point(edge.Center())
+        samples = [point, point, point, point, point]
+    canonical = min(samples, list(reversed(samples)))
+    bounds = _bbox(edge)
+    descriptor = {
+        "geometry_type": edge.geomType(), "length_mm": round(length, 6),
+        "points": canonical,
+        "bbox": {key: _topology_coordinates(value) for key, value in bounds.items()},
+    }
+    signature = json.dumps(descriptor, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return signature, descriptor
+
+
+def _face_topology_signature(face) -> tuple[str, dict]:
+    bounds = _bbox(face)
+    try:
+        normal = _topology_point(face.normalAt())
+    except Exception:
+        normal = None
+    descriptor = {
+        "geometry_type": face.geomType(), "area_mm2": round(float(face.Area()), 6),
+        "point_mm": _topology_point(face.Center()), "normal": normal,
+        "bbox": {key: _topology_coordinates(values) for key, values in bounds.items()},
+        "edges": sorted(_edge_topology_signature(edge)[0] for edge in face.Edges()),
+    }
+    signature = json.dumps(descriptor, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return signature, descriptor
+
+
+def _topology_preview(shape: cq.Shape, fid: str, design_version: int) -> tuple[dict, list[dict]]:
+    edges = shape.Edges()
+    edge_records = []
+    for edge in edges:
+        signature, descriptor = _edge_topology_signature(edge)
+        try:
+            points, _ = edge.sample(0.15)
+        except Exception as exc:
+            raise GeometryFailure("tessellation_failure: OCCT edge sampling did not finish", fid) from exc
+        polyline = [_topology_point(point) for point in points]
+        if len(polyline) < 2:
+            polyline = [_topology_point(edge.startPoint()), _topology_point(edge.endPoint())]
+        segments = list(zip(polyline, polyline[1:]))
+        if edge.IsClosed() and len(polyline) > 2:
+            segments.append((polyline[-1], polyline[0]))
+        edge_records.append((edge, signature, descriptor, segments))
+
+    edge_counts: dict[str, int] = {}
+    for _, signature, _, _ in edge_records:
+        edge_counts[signature] = edge_counts.get(signature, 0) + 1
+    edge_fingerprints = {signature: sha256(signature.encode()).hexdigest() for signature in edge_counts}
+    edge_ids = {signature: brep_reference_id(design_version, fid, "edge", edge_fingerprints[signature])
+                for signature in edge_counts}
+    edge_reference = {}
+    for edge, signature, descriptor, _ in edge_records:
+        if signature in edge_reference:
+            continue
+        try:
+            point = _topology_point(edge.positionAt(edge.Length() / 2, mode="length"))
+        except Exception:
+            point = _topology_point(edge.Center())
+        edge_reference[signature] = {
+            "reference_id": edge_ids[signature], "fingerprint": edge_fingerprints[signature],
+            "design_version": design_version, "kind": "edge",
+            "geometry_type": descriptor["geometry_type"],
+            "point_mm": point,
+            "normal": None, "area_mm2": None, "length_mm": descriptor["length_mm"],
+            "selectable": edge_counts[signature] == 1,
+        }
+
+    faces = shape.Faces()
+    face_records = []
+    for face in faces:
+        signature, descriptor = _face_topology_signature(face)
+        face_records.append((face, signature, descriptor))
+    face_counts: dict[str, int] = {}
+    for _, signature, _ in face_records:
+        face_counts[signature] = face_counts.get(signature, 0) + 1
+    face_fingerprints = {signature: sha256(signature.encode()).hexdigest() for signature in face_counts}
+    face_ids = {signature: brep_reference_id(design_version, fid, "face", face_fingerprints[signature])
+                for signature in face_counts}
+    face_reference = {}
+    for _, signature, descriptor in face_records:
+        face_reference.setdefault(signature, {
+            "reference_id": face_ids[signature], "fingerprint": face_fingerprints[signature],
+            "design_version": design_version, "kind": "face",
+            "geometry_type": descriptor["geometry_type"],
+            "point_mm": descriptor["point_mm"], "normal": descriptor["normal"],
+            "area_mm2": descriptor["area_mm2"], "length_mm": None,
+            "selectable": face_counts[signature] == 1,
+        })
+
+    reference_keys = [("edge", signature) for signature in edge_counts]
+    reference_keys.extend(("face", signature) for signature in face_counts)
+    reference_keys.sort(key=lambda key: (edge_ids if key[0] == "edge" else face_ids)[key[1]])
+    reference_indices = {key: index for index, key in enumerate(reference_keys)}
+    references = [(edge_reference if kind == "edge" else face_reference)[signature]
+                  for kind, signature in reference_keys]
+
+    vertices: list[float] = []
+    triangles: list[int] = []
+    triangle_reference_indices: list[int] = []
     mesher = BRepMesh_IncrementalMesh(shape.wrapped, 0.15, False, 0.15, False)
     if not mesher.IsDone():
         raise GeometryFailure("tessellation_failure: OCCT meshing did not finish", fid)
-    vertices, triangles = shape.tessellate(0.15, 0.15)
+    for face, signature, _ in face_records:
+        face_vertices, face_triangles = face.tessellate(0.15, 0.15)
+        if not face_vertices or not face_triangles:
+            raise GeometryFailure("tessellation_failure: exact face produced no preview triangles", fid)
+        offset = len(vertices) // 3
+        vertices.extend(coordinate for vertex in face_vertices for coordinate in vertex.toTuple())
+        triangles.extend(offset + index for triangle in face_triangles for index in triangle)
+        triangle_reference_indices.extend([reference_indices[("face", signature)]] * len(face_triangles))
+
+    edge_segments: list[float] = []
+    edge_reference_indices: list[int] = []
+    for _, signature, _, segments in edge_records:
+        index = reference_indices[("edge", signature)]
+        for start, end in segments:
+            edge_segments.extend((*start, *end))
+            edge_reference_indices.append(index)
     if not vertices or not triangles:
         raise GeometryFailure("tessellation_failure: exact shape produced no preview triangles", fid)
+    return ({"vertices": vertices, "triangles": triangles,
+             "triangle_reference_indices": triangle_reference_indices,
+             "edge_segments": edge_segments, "edge_reference_indices": edge_reference_indices}, references)
+
+
+def _part(shape: cq.Shape, fid: str, name: str, kind: str, feature_ids: list[str], design_version: int) -> dict:
+    mesh, topology_refs = _topology_preview(shape, fid, design_version)
     center = shape.Center().toTuple()
     inertia = cq.Shape.matrixOfInertia(shape)
     if not shape.Volume() > EPS or any(not math.isfinite(value) for value in center + tuple(value for row in inertia for value in row)):
@@ -892,7 +1030,7 @@ def _part(shape: cq.Shape, fid: str, name: str, kind: str, feature_ids: list[str
         "bbox": _bbox(shape), "volume_mm3": shape.Volume(),
         "solid_count": len(shape.Solids()),
         "mass_properties": {"center_of_mass_mm": list(center), "inertia_tensor_mm5": inertia},
-        "mesh": {"vertices": [c for vertex in vertices for c in vertex.toTuple()], "triangles": [i for triangle in triangles for i in triangle]},
+        "mesh": mesh, "topology_refs": topology_refs,
     }
 
 
@@ -1806,7 +1944,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 rendered_faces += len(placed.Faces())
                 if rendered_faces > _STEP_MAX_FACES:
                     raise GeometryFailure("assembly_resource_limit: preview geometry exceeds 100,000 faces")
-                record = _part(placed, instance["instance_id"], instance["name"], part_kind, source_features)
+                record = _part(placed, instance["instance_id"], instance["name"], part_kind, source_features,
+                               project["current_version"])
                 record["local_bbox"] = _bbox(source_shape)
                 parts.append(record)
                 part_shapes.append(placed)
@@ -1822,7 +1961,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 if rendered_faces > _STEP_MAX_FACES:
                     raise GeometryFailure("assembly_resource_limit: preview geometry exceeds 100,000 faces")
                 source_features = [active_id] + [feature["feature_id"] for feature in targeted_features.get(definition_id, [])]
-                record = _part(placed, active_id, instance["name"], part_kind, source_features)
+                record = _part(placed, active_id, instance["name"], part_kind, source_features,
+                               project["current_version"])
                 record["local_bbox"] = _bbox(source_shape)
                 parts.append(record)
                 part_shapes.append(placed)
@@ -1954,7 +2094,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
         result.update({
             "status": "success", "parts": parts, "bounding_box": _bbox(exact),
             "exact": {"format": "B-rep", "valid": True, "solid_count": len(exact.Solids()), "volume_mm3": exact.Volume()},
-            "topology": {"face_count": len(exact.Faces()), "edge_count": len(exact.Edges()), "semantic_references": "feature_id; no persisted face/edge indices"},
+            "topology": {"face_count": len(exact.Faces()), "edge_count": len(exact.Edges()),
+                         "semantic_references": "version-bound geometric B-rep references; ambiguous matches are nonselectable"},
             "interferences": interferences, "clearances": clearances,
             "imported_nodes": step_sources["nodes"], "imported_files": step_sources["files"],
             "diagnostics": [diagnostic], "flat_pattern": flat_pattern, "part_fdm_exports": part_fdm_exports,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+import hashlib
 import textwrap
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -391,9 +392,21 @@ def _drawing_annotation_rows(project, projection_status=None):
     symbol_labels = {"flatness": "平面度", "parallelism": "平行度",
                      "perpendicularity": "垂直度", "position": "位置度"}
     projection_status = projection_status or {}
+    parts = {item["part_id"]: item for item in (project.get("geometry") or {}).get("parts", [])}
     rows = []
     for item in project.get("drawing_annotations", []):
-        if item.get("feature_id"):
+        if item.get("brep_reference_id"):
+            part = parts.get(item.get("brep_part_id"), {})
+            reference = next((entry for entry in part.get("topology_refs", [])
+                              if entry.get("reference_id") == item["brep_reference_id"]), {})
+            owner = part.get("name", item.get("brep_part_id", "B-rep"))
+            if reference and item.get("brep_design_version") == (project.get("geometry") or {}).get("design_version"):
+                target = (f"B-rep {'面' if reference.get('kind') == 'face' else '边'}定位 · "
+                          f"X {reference['point_mm'][0]:g}, Y {reference['point_mm'][1]:g}, "
+                          f"Z {reference['point_mm'][2]:g} mm")
+            else:
+                target = f"B-rep 定位 · 旧修订 v{item.get('brep_design_version')}"
+        elif item.get("feature_id"):
             feature = features[item["feature_id"]]
             owner_names = owners.get(item["feature_id"], [])
             owner = owner_names[0] if owner_names else definitions.get(feature.get("target_definition_id"), {}).get("name", "项目特征")
@@ -428,6 +441,128 @@ def _drawing_annotation_rows(project, projection_status=None):
         rows.append([f"{owner} · {target}", value, datums, source,
                      projection_status.get(item["annotation_id"], "仅参数索引")])
     return rows
+
+
+def _brep_annotation_projection(shape, reference):
+    if reference["kind"] == "edge":
+        length = shape.Length()
+        start = shape.positionAt(length * 0.49, mode="length")
+        end = shape.positionAt(length * 0.51, mode="length")
+        direction = (end - start).toTuple()
+    edges = shape.Edges() if reference["kind"] == "face" else [shape]
+    samples = []
+    for edge in edges:
+        points, _ = edge.sample(0.15)
+        world = [point.toTuple() for point in points]
+        samples.append((world, edge.IsClosed()))
+    point = reference["point_mm"]
+    # shortcut: choose among principal, diagonal and face-normal views; add arbitrary camera fitting only if these collapse a valid patch.
+    candidates = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1), (1, -1, 1),
+                  (-1, 1, 1), (1, 1, -1)]
+    if reference["kind"] == "face":
+        candidates.insert(0, shape.normalAt().toTuple())
+    else:
+        candidates.append(direction)
+    best = None
+    for direction in candidates:
+        size = math.sqrt(sum(value * value for value in direction))
+        if size <= 1e-12:
+            continue
+        direction = tuple(value / size for value in direction)
+        screen_up = (0, 1, 0) if abs(direction[2]) > 0.98 else (0, 0, 1)
+        right = (screen_up[1] * direction[2] - screen_up[2] * direction[1],
+                 screen_up[2] * direction[0] - screen_up[0] * direction[2],
+                 screen_up[0] * direction[1] - screen_up[1] * direction[0])
+        right_length = math.sqrt(sum(value * value for value in right))
+        right = tuple(value / right_length for value in right)
+        up = (direction[1] * right[2] - direction[2] * right[1],
+              direction[2] * right[0] - direction[0] * right[2],
+              direction[0] * right[1] - direction[1] * right[0])
+        paths = []
+        for world, closed in samples:
+            projected = [tuple(sum(value * axis for value, axis in zip(point, basis))
+                               for basis in (right, up)) for point in world]
+            if len(projected) >= 2:
+                if closed and math.dist(projected[0], projected[-1]) > 1e-8:
+                    projected.append(projected[0])
+                paths.append(projected)
+        xs = [point[0] for path in paths for point in path]
+        ys = [point[1] for path in paths for point in path]
+        if not xs or not ys:
+            continue
+        span_x, span_y = max(xs) - min(xs), max(ys) - min(ys)
+        score = (span_x * span_y if reference["kind"] == "face" else span_x + span_y)
+        if best is None or score > best[0]:
+            target = tuple(sum(value * axis for value, axis in zip(point, basis)) for basis in (right, up))
+            best = (score, paths, target, direction)
+    if best is None or best[0] <= 1e-9:
+        return None
+    return best[1:]
+
+
+def _step_brep_annotation_pages(project, step_shape):
+    from .cad import _edge_topology_signature, _face_topology_signature
+
+    geometry = project.get("geometry") or {}
+    parts = {item["part_id"]: item for item in geometry.get("parts", [])}
+    pages, statuses = [], {}
+    requested = {}
+    for annotation in project.get("drawing_annotations", []):
+        if annotation.get("brep_reference_id") and annotation.get("brep_design_version") == project.get("current_version"):
+            part = parts.get(annotation["brep_part_id"])
+            reference = next((item for item in part.get("topology_refs", [])
+                              if item.get("reference_id") == annotation["brep_reference_id"]), None) if part else None
+            if reference is not None and reference.get("selectable"):
+                requested.setdefault((reference["kind"], reference["fingerprint"]), [])
+    remaining = {kind for kind, _ in requested}
+    for kind, shapes, signature_fn in (
+        ("face", step_shape.Faces(), _face_topology_signature),
+        ("edge", step_shape.Edges(), _edge_topology_signature),
+    ):
+        if kind not in remaining:
+            continue
+        for subshape in shapes:
+            signature, _ = signature_fn(subshape)
+            key = (kind, hashlib.sha256(signature.encode()).hexdigest())
+            if key not in requested:
+                continue
+            requested[key].append(subshape)
+            if len(requested[key]) >= 2:
+                remaining.discard(kind)
+                if not any(requested_key[0] == kind and len(matches) < 2
+                           for requested_key, matches in requested.items()):
+                    break
+    for annotation in project.get("drawing_annotations", []):
+        if not annotation.get("brep_reference_id"):
+            continue
+        annotation_id = annotation["annotation_id"]
+        if annotation["brep_design_version"] != project.get("current_version"):
+            statuses[annotation_id] = (
+                f"仅来源索引：B-rep 定位来自旧修订 v{annotation['brep_design_version']}，需重新选择")
+            continue
+        part = parts.get(annotation["brep_part_id"])
+        reference = next((item for item in part.get("topology_refs", [])
+                          if item.get("reference_id") == annotation["brep_reference_id"]), None) if part else None
+        if reference is None or not reference.get("selectable"):
+            statuses[annotation_id] = "仅来源索引：当前修订没有唯一可选的 B-rep 面/边"
+            continue
+        matches = requested.get((reference["kind"], reference["fingerprint"]), [])
+        if len(matches) != 1:
+            statuses[annotation_id] = ("仅来源索引：同版 STEP 未找到该 B-rep 面/边" if not matches
+                                       else "仅来源索引：同版 STEP 中有多个相同 B-rep 面/边")
+            continue
+        try:
+            projection = _brep_annotation_projection(matches[0], reference)
+        except Exception:
+            projection = None
+        if projection is None:
+            statuses[annotation_id] = "仅来源索引：无法为该 B-rep 面/边生成稳定投影"
+            continue
+        paths, target, direction = projection
+        statuses[annotation_id] = "同版 STEP 唯一映射，已生成位置引线"
+        pages.append({"annotation": annotation, "part": part, "reference": reference,
+                      "paths": paths, "target": target, "direction": direction})
+    return pages, statuses
 
 
 _STEP_SPAN_PARAMETERS = {
@@ -2579,8 +2714,10 @@ def _step_dimension_annotations(project, step_shape):
     sketches = {item["sketch_id"]: item for item in project.get("sketches", [])}
     parts = (project.get("geometry") or {}).get("parts", [])
     solids = step_shape.Solids()
-    pages, statuses = [], {}
+    pages, statuses = _step_brep_annotation_pages(project, step_shape)
     for annotation in project.get("drawing_annotations", []):
+        if annotation.get("brep_reference_id"):
+            continue
         projection_annotation = annotation
         sketch_constraint = None
         if annotation.get("feature_id"):
@@ -4225,6 +4362,55 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     return fig
 
 
+def _draw_brep_position_page(detail, font, project, step_sha256):
+    annotation, part, reference = detail["annotation"], detail["part"], detail["reference"]
+    source_kinds = {"user_instruction": "用户明确要求", "standard": "标准", "document": "来源文件"}
+    symbol_labels = {"flatness": "平面度", "parallelism": "平行度",
+                     "perpendicularity": "垂直度", "position": "位置度"}
+    if annotation["kind"] == "geometric":
+        value = f"{symbol_labels[annotation['symbol']]} {annotation['value']:g} mm"
+        if annotation.get("datum_ids"):
+            value += " · 基准 " + " / ".join(annotation["datum_ids"])
+    else:
+        value = f"±{annotation['value']:g}{'°' if annotation['kind'] == 'angular' else ' mm'}"
+    fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
+    part_label = "面" if reference["kind"] == "face" else "边"
+    title = f"{part['name']} · B-rep {part_label}位置标注"
+    fig.text(0.055, 0.97, title, va="top", fontsize=18, fontproperties=font,
+             weight="bold", color="#233c4c")
+    fig.text(0.945, 0.945, f"修订 v{project['current_version']}", ha="right",
+             fontsize=13, fontproperties=font, color="#233c4c")
+    fig.text(0.055, 0.91,
+             f"零件 {part['part_id']} · {reference['geometry_type']} · 同版 STEP SHA-256 {step_sha256}",
+             fontsize=8, fontproperties=font, color="#668093")
+    ax = fig.add_axes([0.10, 0.17, 0.80, 0.68])
+    for path in detail["paths"]:
+        ax.plot([point[0] for point in path], [point[1] for point in path],
+                color="#263f4f", linewidth=0.85)
+    xs = [point[0] for path in detail["paths"] for point in path]
+    ys = [point[1] for path in detail["paths"] for point in path]
+    span = max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
+    margin = span * 0.15
+    ax.set_xlim(min(xs) - margin, max(xs) + margin)
+    ax.set_ylim(min(ys) - margin, max(ys) + margin)
+    ax.set_aspect("equal", adjustable="box")
+    ax.axis("off")
+    ax.scatter([detail["target"][0]], [detail["target"][1]], color="#bd573d", s=18, zorder=4)
+    ax.annotate(value, xy=detail["target"], xycoords="data", xytext=(0.76, 0.88),
+                textcoords="axes fraction", ha="center", va="bottom", fontproperties=font,
+                fontsize=11, color="#9b452e",
+                arrowprops={"arrowstyle": "-|>", "color": "#bd573d", "linewidth": 0.8,
+                            "connectionstyle": "angle3,angleA=0,angleB=90"})
+    point = reference["point_mm"]
+    fig.text(0.055, 0.11,
+             f"目标参考坐标：X {point[0]:.3f}, Y {point[1]:.3f}, Z {point[2]:.3f} mm · 引用 {reference['reference_id']}",
+             fontsize=8, fontproperties=font, color="#334b5b")
+    fig.text(0.055, 0.075,
+             f"来源：{source_kinds[annotation['source_kind']]}：{annotation['source_reference']} · 引线绑定当前修订唯一 STEP 子形状；不代表公差验算。",
+             fontsize=8, fontproperties=font, color="#875b43")
+    return fig
+
+
 def _same_version_analysis(store, project_id, version, analysis_type):
     return store.get_latest_completed_analysis_run(project_id, version, analysis_type)
 
@@ -4439,7 +4625,7 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
         else:
             lines.append(f"含 {len(annotation_rows)} 项用户记录的局部公差/GD&T；来源列出在后页，不代表几何验算通过。")
             if step_dimension_pages:
-                lines.append(f"其中 {len(step_dimension_pages)} 个参数标注已唯一映射到 STEP 子形状并生成实投影。")
+                lines.append(f"其中 {len(step_dimension_pages)} 项局部尺寸/位置标注已唯一映射到 STEP 子形状并生成实投影。")
         if tolerance_mm is None:
             lines.append("未指定一般线性尺寸公差。")
         lines.append("工程图供方案审阅；求解器完成或规则通过不代表设计强度/生产放行。")
@@ -4464,7 +4650,9 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
             page_number += 1
 
         for detail in step_dimension_pages:
-            fig = _draw_step_dimension_page(detail, font, project, step_sha256)
+            fig = (_draw_brep_position_page(detail, font, project, step_sha256)
+                   if "reference" in detail else
+                   _draw_step_dimension_page(detail, font, project, step_sha256))
             fig.text(0.945, 0.045, f"第 {page_number}/{page_count} 页", ha="right",
                      fontsize=6.5, fontproperties=font, color="#71899a")
             pdf.savefig(fig)

@@ -1840,3 +1840,27 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 提交 `3d98f67` 已推送到 `origin/main`。Ubuntu `/home/ubuntu/structure-design` 从 `2894ebc` 快进到 `3d98f67`；使用现有 `.venv` 安装锁定依赖，新增的 `et-xmlfile`、`lxml`、`openpyxl`、`pypdf`、`python-docx`、`python-multipart`、`python-pptx`、`xlsxwriter` 安装成功。
 - 远端 `make build` 成功（4.86s；保留既有 Zod Rollup 注释和 >500 kB chunk 提醒），重启 `structure-design.service` 后为 active。`http://127.0.0.1:3017/api/v1/health` 与 `https://arm.grandy.fun:8096/api/v1/health` 都返回200、`status=ok`；公网主页加载 `assets/index-DW74h2o3.js`，bundle 中附件入口和上传说明存在。远端隔离临时目录的 CSV 解析冒烟通过；部署后 Git 工作树干净。
 - 项目库和模型配置目录未迁移或改写；未对真实在线模型发送附件。`production_validated=false` 保持，P8.1 仍需独立验收。
+
+## 2026-10-28：P7.6 首个 B-rep 面/边引用与视口选取切片
+
+- CAD worker 对每个零件的精确 B-rep 面/边生成几何指纹引用，引用 ID 同时绑定 `design_version`、`part_id`、子形状类型和指纹。面三角与边预览线段分别携带当前 GeometryPart 内的临时索引映射；这些 mesh 序号不作为拓扑身份或跨修订引用。六位小数几何描述发生重复时该引用标为 `selectable=false`，视口会说明无法安全唯一定位。
+- 显式“面/边定位”模式通过三维射线命中临时映射，显示当前修订、零件、B-rep 子形状类型、精确 CAD 参考点、面面积/边长度和引用 ID。CAD 不重算但保存了新设计修订时，服务用同一指纹重签 ID；Project/前端拒绝引用修订与几何不一致的快照。已有旧几何无引用目录时禁用选取，下一次真实 CAD 重建后提供目录，不自动改写历史数据。
+- 真实 CadQuery 盒体回归验证 6 个面、12 条边，验证同修订重算的标识一致、修订变化时 ID 更新、面/边显示映射类型正确；包含两个重合盒体的歧义样例，所有重复拓扑签名均不可唯一选取。真实外壳 CAD/STEP 重建和图纸标注非重算提交回归覆盖 v1→v2→v3 引用重签及历史快照 ID 保持。
+- 验证：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_cad.py::test_brep_references_bind_to_revision_and_ambiguous_faces_are_not_selectable backend/tests/test_cad.py::test_exact_step_roundtrip_and_real_preview backend/tests/test_drawing.py::test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf` → **3 passed /1 Starlette-httpx 弃用提醒 /22.48s**；`cd frontend && npm test -- --run` → **155 passed /6 files**；`cd frontend && npm run build` → TypeScript/Vite 成功（1.49s，JS 1,082.61 kB / gzip 296.95 kB，保留既有 Zod 注释和 >500 kB chunk 提醒）；`git diff --check` 通过。
+- 当时尚未验收的范围：未手动在真实浏览器点击不同曲面/棱；指纹只用于当前设计修订选择，不用于跨修订自动重绑定；可保存的 B-rep 位置标注、PDF 引线/坐标及修改后失效回归在下一节完成，因此该首个子项记录结尾时 P7.6 仍为 `[ ]`。本次未运行完整 `make test`、未部署或启动常驻服务；`.local-data/` 未访问/修改，根目录 `.codegraph/` 仅查询未写入。
+
+## 2026-10-28：编辑器改为手动保存设计版本
+
+- 前端的参数/特征/草图/装配/工艺/基准与关节/图纸标注编辑先写入当前页面的待保存队列。顶部“保存版本”将整批提交给现有 `apply_design_changes`，一个版本 CAS 统一保存；批次内几何类修改至多触发一次 CAD 重建，元数据类修改复用同版实体。错误批次不改变已保存版本且保留草稿。
+- 版本冲突会重新读取当前 Project 和版本列表，保留草稿并让界面识别基准版本已过期，避免继续以旧版本重复提交。待保存期间导出、分析、候选搜索和制造检查被拦截。加载/切换项目、导入、历史恢复和退出会提示放弃草稿；浏览器关闭/刷新也会警告。草稿只在页面内存中，浏览器崩溃仍可能丢失。
+- AI 持久任务继续按每个通过验证的写入步骤建立版本，以保留暂停、崩溃恢复和幂等回执语义；STEP/JSON 导入、历史恢复和候选应用也仍为独立显式事务。没有改变数据库 schema、版本文件格式或 HTTP 路由。
+- 后端真实 CAD/服务验证：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing_gdt.py::test_manual_save_batches_geometry_and_drawing_changes_into_one_revision backend/tests/test_domain_service.py::test_batch_design_changes_commit_once_and_idempotent_retry_does_not_recompute backend/tests/test_domain_service.py::test_failed_batch_preserves_version_and_artifacts` → **3 passed /1 Starlette-httpx 弃用提醒 /11.42s**。前端 `cd frontend && npm test -- --run` → **159 passed /6 files**。生产构建 `cd frontend && npm run build` 成功（1.50s，JS 1,089.34 kB / gzip 298.69 kB）；保留依赖注释和 >500 kB chunk 提醒。`git diff --check` 通过。
+- 未手动完成浏览器点击验收：本地首次运行进入管理员初始化，需要人工设置账户凭据；未在自动化浏览器输入。启动期间使用隔离临时 `DESIGN_DATA_DIR`，随后关闭服务并删除临时目录；没有访问 `.local-data/`。未部署、未运行完整 `make test`，当前没有运行中的服务或任务。
+
+## 2026-10-28：P7.6 B-rep 位置标注与 STEP 引线闭环
+
+- 图纸位置标注新增三元目标 `brep_part_id / brep_reference_id / brep_design_version`，服务端只接受当前修订中唯一、可选且属于指定零件的 B-rep 面/边。视口选中面/边后可打开标注入口；标注先按手动保存规则暂存，点击“保存版本”时与其它草稿一起进入原子批次。有效几何公差若引用基准，还要属于该零件定义并处于有效状态。
+- 元数据修订重签面/边 ID 时，关联的当前 B-rep 标注同步更新到新引用；几何重算不会猜测新拓扑身份，旧标注保留原设计修订和来源信息，并在 PDF 索引提示重新选择。历史快照及其 STEP 仍使用原引用。
+- 工程图从指定修订的 STEP 按 B-rep 指纹查找目标。唯一匹配后为该面/边生成代表性参考点坐标和位置引线；匹配不到、签名重复或引用来自旧修订时，只列来源索引，不生成伪造引线。扫描子形状签名按引用类型批量计算并缓存，降低多条标注的重复匹配成本。
+- 回归：`sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pytest-p76-brep-final-20261028 backend/tests/test_cad.py::test_brep_references_bind_to_revision_and_ambiguous_faces_are_not_selectable backend/tests/test_drawing_gdt.py::test_brep_position_annotation_projects_same_revision_and_goes_stale_after_recompute backend/tests/test_drawing_gdt.py::test_manual_save_batches_geometry_and_drawing_changes_into_one_revision backend/tests/test_drawing.py::test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf backend/tests/test_drawing.py::test_duplicate_step_solids_refuse_to_select_an_annotation_target` → **5 passed /1 Starlette-httpx 弃用提醒 /32.76s**；完整 GD&T/标注回归 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing_gdt.py backend/tests/test_drawing.py::test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf` → **7 passed /1 warning /54.01s**；PDF/历史专项 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pytest-brep-position-pdf-20261028 backend/tests/test_drawing_gdt.py::test_brep_position_annotation_projects_same_revision_and_goes_stale_after_recompute` → **1 passed /1 warning /11.44s**。专项真实 PDF 以 Poppler 提取目标坐标与重签后的引用 ID，并用 `pdftoppm` 100 dpi 渲染检查位置引线。`cd frontend && npm test -- --run` → **160 passed /6 files**；`cd frontend && npm run build` → 成功（1.71s，JS 1,092.59 kB / gzip 299.50 kB）；`git diff --check` 通过。
+- 测试 PDF 临时存放于 `.artifacts/` 并在验证后清理；未访问 `.local-data/`，未部署。未手动浏览器点选面/边：本地首次会话要求设置管理员凭据，未在自动化浏览器输入；P7.6 已由服务、CAD/PDF、schema、历史与 UI 构建回归验收。

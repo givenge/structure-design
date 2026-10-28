@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from hashlib import sha256
+import json
 import math
 import re
 from typing import Annotated, Any, Literal, Union
@@ -12,6 +14,11 @@ from .base import StrictModel
 from .materials import ManufacturingSettings, SheetMetalBendData
 
 MAX_STEP_IMPORT_BYTES = 50 * 1024 * 1024
+
+
+def brep_reference_id(design_version: int, part_id: str, kind: str, fingerprint: str) -> str:
+    source = json.dumps([design_version, part_id, kind, fingerprint], separators=(",", ":"))
+    return f"brep_{sha256(source.encode()).hexdigest()}"
 
 
 def now() -> str:
@@ -143,6 +150,9 @@ class BoundingBox(StrictModel):
 class PreviewMesh(StrictModel):
     vertices: list[float] = Field(min_length=9)
     triangles: list[int] = Field(min_length=3)
+    triangle_reference_indices: list[int] = Field(default_factory=list)
+    edge_segments: list[float] = Field(default_factory=list)
+    edge_reference_indices: list[int] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def indexed_triangles(self):
@@ -150,6 +160,10 @@ class PreviewMesh(StrictModel):
             raise ValueError("Preview mesh requires XYZ vertices and triangle index triples")
         if any(index < 0 or index >= len(self.vertices) // 3 for index in self.triangles):
             raise ValueError("Preview mesh contains an invalid vertex reference")
+        if self.triangle_reference_indices and len(self.triangle_reference_indices) != len(self.triangles) // 3:
+            raise ValueError("Preview mesh triangle references must match its triangles")
+        if len(self.edge_segments) % 6 or len(self.edge_reference_indices) != len(self.edge_segments) // 6:
+            raise ValueError("Preview mesh edge references must match its line segments")
         return self
 
 
@@ -174,6 +188,19 @@ class MassProperties(StrictModel):
         return self
 
 
+class BrepReference(StrictModel):
+    reference_id: str = Field(min_length=69, max_length=69, pattern=r"^brep_[a-f0-9]{64}$")
+    fingerprint: str = Field(min_length=64, max_length=64, pattern=r"^[a-f0-9]{64}$")
+    design_version: int = Field(ge=1)
+    kind: Literal["face", "edge"]
+    geometry_type: str = Field(min_length=1, max_length=32)
+    point_mm: list[float] = Field(min_length=3, max_length=3)
+    normal: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    area_mm2: float | None = Field(default=None, ge=0)
+    length_mm: float | None = Field(default=None, ge=0)
+    selectable: bool
+
+
 class GeometryPart(StrictModel):
     part_id: str
     feature_ids: list[str]
@@ -181,10 +208,30 @@ class GeometryPart(StrictModel):
     kind: Literal["manufactured", "purchased", "envelope"]
     bbox: BoundingBox
     mesh: PreviewMesh
+    topology_refs: list[BrepReference] = Field(default_factory=list, max_length=200_000)
     volume_mm3: float = Field(ge=0)
     solid_count: int = Field(default=1, ge=0)
     mass_properties: MassProperties | None = None
     local_bbox: BoundingBox | None = None
+
+    @model_validator(mode="after")
+    def valid_topology_references(self):
+        references = self.topology_refs
+        if len({item.reference_id for item in references}) != len(references):
+            raise ValueError("B-rep reference IDs must be unique within a part")
+        if any(item.reference_id != brep_reference_id(item.design_version, self.part_id, item.kind, item.fingerprint)
+               for item in references):
+            raise ValueError("B-rep reference ID does not match its version-bound fingerprint")
+        if references:
+            if any(index >= len(references) or references[index].kind != "face"
+                   for index in self.mesh.triangle_reference_indices):
+                raise ValueError("Preview triangles must reference a face in the same part")
+            if any(index >= len(references) or references[index].kind != "edge"
+                   for index in self.mesh.edge_reference_indices):
+                raise ValueError("Preview edges must reference an edge in the same part")
+        elif self.mesh.triangle_reference_indices or self.mesh.edge_reference_indices:
+            raise ValueError("Preview topology maps require B-rep references")
+        return self
 
 
 class ExactGeometry(StrictModel):
@@ -966,6 +1013,9 @@ class DrawingAnnotation(StrictModel):
     parameter: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_]+$")
     sketch_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     constraint_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    brep_part_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    brep_reference_id: str | None = Field(default=None, min_length=69, max_length=69, pattern=r"^brep_[a-f0-9]{64}$")
+    brep_design_version: int | None = Field(default=None, ge=1)
     kind: Literal["linear", "angular", "geometric"]
     value: float = Field(gt=0, le=1000)
     symbol: Literal["flatness", "parallelism", "perpendicularity", "position"] | None = None
@@ -978,10 +1028,14 @@ class DrawingAnnotation(StrictModel):
         self.source_reference = self.source_reference.strip()
         feature_target = self.feature_id is not None and self.parameter is not None
         sketch_target = self.sketch_id is not None and self.constraint_id is not None
-        if (feature_target == sketch_target
+        brep_target = (self.brep_part_id is not None and self.brep_reference_id is not None
+                       and self.brep_design_version is not None)
+        if (sum((feature_target, sketch_target, brep_target)) != 1
                 or (self.feature_id is None) != (self.parameter is None)
-                or (self.sketch_id is None) != (self.constraint_id is None)):
-            raise ValueError("A drawing annotation requires one feature parameter or sketch constraint target")
+                or (self.sketch_id is None) != (self.constraint_id is None)
+                or (self.brep_part_id is None) != (self.brep_reference_id is None)
+                or (self.brep_part_id is None) != (self.brep_design_version is None)):
+            raise ValueError("A drawing annotation requires one feature parameter, sketch constraint or B-rep target")
         if (not self.source_reference or any(ord(char) < 32 or ord(char) == 127 for char in self.source_reference)
                 or len(set(self.datum_ids)) != len(self.datum_ids)):
             raise ValueError("Drawing annotations require a source and unique datum references")
@@ -1094,13 +1148,28 @@ class Project(StrictModel):
             raise ValueError("Drawing annotation IDs must be unique")
         annotation_targets = [(("feature", item.feature_id, item.parameter)
                                if item.feature_id is not None else
-                               ("sketch", item.sketch_id, item.constraint_id),
+                               ("sketch", item.sketch_id, item.constraint_id)
+                               if item.sketch_id is not None else
+                               ("brep", item.brep_part_id, item.brep_reference_id),
                                item.kind, item.symbol, tuple(item.datum_ids))
                               for item in self.drawing_annotations]
         if len(set(annotation_targets)) != len(annotation_targets):
             raise ValueError("A drawing target cannot have duplicate tolerance annotations")
         for annotation in self.drawing_annotations:
-            if annotation.feature_id is not None:
+            if annotation.brep_reference_id is not None:
+                if annotation.brep_design_version > self.current_version:
+                    raise ValueError("B-rep annotation cannot target a future design revision")
+                if annotation.brep_design_version == self.current_version and self.geometry is not None:
+                    part = next((item for item in (self.geometry or {}).get("parts", [])
+                                 if item.get("part_id") == annotation.brep_part_id), None)
+                    reference = next((item for item in part.get("topology_refs", [])
+                                      if item.get("reference_id") == annotation.brep_reference_id), None) if part else None
+                    if (self.geometry is None or self.geometry.get("design_version") != self.current_version
+                            or reference is None or reference.get("design_version") != self.current_version
+                            or not reference.get("selectable")):
+                        raise ValueError("B-rep drawing annotation requires a unique selectable current-revision reference")
+                is_angle = annotation.kind == "angular"
+            elif annotation.feature_id is not None:
                 feature = next((item for item in self.features if item.feature_id == annotation.feature_id), None)
                 target = feature.parameters.get(annotation.parameter) if feature else None
                 if feature is None or type(target) is not float:
@@ -1208,6 +1277,14 @@ class Project(StrictModel):
                 valid_datums = {datum.datum_id for datum in definition.datums if datum.status == "valid"} if definition else set()
                 if not set(annotation.datum_ids) <= valid_datums:
                     raise ValueError("Geometric annotation must reference valid datums on its target definition")
+            if (annotation.kind == "geometric" and annotation.brep_reference_id is not None
+                    and annotation.datum_ids and annotation.brep_design_version == self.current_version):
+                instance = next((item for item in self.instances if item.instance_id == annotation.brep_part_id), None)
+                definition = definitions.get(instance.definition_id) if instance else next(
+                    (item for item in self.part_definitions if item.source_part_id == annotation.brep_part_id), None)
+                valid_datums = {datum.datum_id for datum in definition.datums if datum.status == "valid"} if definition else set()
+                if not set(annotation.datum_ids) <= valid_datums:
+                    raise ValueError("Geometric annotation must reference valid datums on its target part")
         stocks = [feature for feature in self.features if feature.type == "stock"]
         if len(definitions) != len(self.part_definitions):
             raise ValueError("Part definition IDs must be unique")
@@ -1270,6 +1347,14 @@ class Project(StrictModel):
             raise ValueError("Locked parameters must uniquely reference current feature parameters")
         if self.geometry and self.geometry.get("design_version") != self.current_version:
             raise ValueError("Geometry belongs to another design version")
+        if self.geometry and any(
+                reference.get("design_version") != self.current_version
+                or reference.get("reference_id") != brep_reference_id(
+                    reference.get("design_version"), part.get("part_id"), reference.get("kind"),
+                    reference.get("fingerprint"))
+                for part in self.geometry.get("parts", [])
+                for reference in part.get("topology_refs", [])):
+            raise ValueError("B-rep references belong to another design version or part")
         if self.geometry and any(
                 isinstance(self.geometry.get(key), dict)
                 and self.geometry[key].get("design_version") != self.current_version

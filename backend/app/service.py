@@ -21,7 +21,7 @@ from pydantic import Field, ValidationError, model_validator
 
 from .artifact_files import file_record
 from .dynamics import AnalysisRun, DynamicsRequest, TrajectoryCheck, prepare_dynamics, run_chrono
-from .domain import MAX_STEP_IMPORT_BYTES, PARAMETERS, Datum, DesignBrief, DrawingAnnotation, ExtractedRequirement, Feature, GeometryResult, Joint, ManufacturingRuleSet, ManufacturingSettings, Material, PartDefinition, PartInstance, Pose, Project, SheetMetalBendData, Sketch, Specification, StepImport, StrictModel, analyze_design_brief, default_project, invalidated_features, joint_topology, now
+from .domain import MAX_STEP_IMPORT_BYTES, PARAMETERS, Datum, DesignBrief, DrawingAnnotation, ExtractedRequirement, Feature, GeometryResult, Joint, ManufacturingRuleSet, ManufacturingSettings, Material, PartDefinition, PartInstance, Pose, Project, SheetMetalBendData, Sketch, Specification, StepImport, StrictModel, analyze_design_brief, brep_reference_id, default_project, invalidated_features, joint_topology, now
 from .materials import material_catalog
 from .project_document import MAX_PROJECT_DOCUMENT_BYTES, ProjectDocument
 from .rules import hard_failures, run_checks
@@ -103,9 +103,11 @@ class ExportArguments(StrictModel):
 
 
 class DesignChange(StrictModel):
-    tool: Literal["update_design_spec", "update_design_brief", "create_sketch", "create_feature", "update_feature_parameters", "delete_feature", "recompute_model",
+    tool: Literal["update_design_spec", "update_design_brief", "create_sketch", "update_sketch", "create_feature", "update_feature_parameters", "delete_feature", "recompute_model",
                   "create_part_instance", "update_part_instance_pose", "delete_part_instance",
-                  "create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint"]
+                  "update_part_manufacturing", "set_parameter_locks",
+                  "create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint",
+                  "add_drawing_annotation", "delete_drawing_annotation"]
     arguments: dict
 
 
@@ -147,6 +149,14 @@ class UpdatePartManufacturingArguments(StrictModel):
     sheet_metal_bend_data: SheetMetalBendData | None = None
 
 
+class AddDrawingAnnotationArguments(StrictModel):
+    annotation: DrawingAnnotation
+
+
+class DeleteDrawingAnnotationArguments(StrictModel):
+    annotation_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+
+
 class DeletePartInstanceArguments(StrictModel):
     instance_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     confirm: Literal[True]
@@ -173,6 +183,8 @@ class DeleteJointArguments(StrictModel):
 
 
 MECHANISM_WRITES = {"create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint"}
+NO_RECOMPUTE_WRITES = MECHANISM_WRITES | {"set_parameter_locks", "update_design_brief",
+                                         "add_drawing_annotation", "delete_drawing_annotation"}
 
 
 TOOL_ARGUMENTS = {
@@ -191,6 +203,8 @@ TOOL_ARGUMENTS = {
     "delete_part_instance": DeletePartInstanceArguments,
     "create_datum": DatumArguments, "update_datum": DatumArguments, "delete_datum": DeleteDatumArguments,
     "create_joint": JointArguments, "update_joint": JointArguments, "delete_joint": DeleteJointArguments,
+    "add_drawing_annotation": AddDrawingAnnotationArguments,
+    "delete_drawing_annotation": DeleteDrawingAnnotationArguments,
     "generate_candidate": CandidateArguments,
     "compare_candidates": CompareArguments, "apply_candidate": ApplyCandidateArguments,
     "export_model": ExportArguments,
@@ -839,6 +853,19 @@ class DesignService:
                 directory.mkdir()
             else:
                 project.geometry["design_version"] = project.current_version
+                references = {}
+                for part in project.geometry.get("parts", []):
+                    for reference in part.get("topology_refs", []):
+                        old_reference_id = reference["reference_id"]
+                        reference["design_version"] = project.current_version
+                        reference["reference_id"] = brep_reference_id(
+                            project.current_version, part["part_id"], reference["kind"], reference["fingerprint"])
+                        references[(part["part_id"], old_reference_id)] = reference["reference_id"]
+                for annotation in project.drawing_annotations:
+                    key = (annotation.brep_part_id, annotation.brep_reference_id)
+                    if annotation.brep_design_version == expected_version and key in references:
+                        annotation.brep_design_version = project.current_version
+                        annotation.brep_reference_id = references[key]
                 if isinstance(project.geometry.get("flat_pattern"), dict):
                     project.geometry["flat_pattern"]["design_version"] = project.current_version
                 if isinstance(project.geometry.get("fdm_print"), dict):
@@ -908,6 +935,52 @@ class DesignService:
             if any(sketch.sketch_id == args.sketch.sketch_id for sketch in project.sketches):
                 raise DesignError("sketch_exists", "草图标识已存在", 409)
             project.sketches.append(args.sketch)
+        elif tool == "update_sketch":
+            index = next((i for i, sketch in enumerate(project.sketches)
+                          if sketch.sketch_id == args.sketch.sketch_id), None)
+            if index is None:
+                raise DesignError("sketch_not_found", "指定草图不存在", 404)
+            project.sketches[index] = args.sketch.model_copy(update={"modified_at": now()})
+        elif tool == "set_parameter_locks":
+            if actor != "user":
+                raise DesignError("confirmation_required", "只有用户可以锁定或解锁参数", 403)
+            feature = next((item for item in project.features if item.feature_id == args.feature_id), None)
+            if feature is None:
+                raise DesignError("feature_not_found", "指定特征不存在", 404)
+            if len(set(args.parameters)) != len(args.parameters) or any(name not in feature.parameters for name in args.parameters):
+                raise DesignError("invalid_parameter_path", "锁定项必须是该特征当前存在的参数", 422)
+            paths = {f"{feature.feature_id}.{name}" for name in args.parameters}
+            current = set(project.locked_parameters)
+            project.locked_parameters = sorted(current | paths if args.locked else current - paths)
+        elif tool == "update_part_manufacturing":
+            if actor != "user":
+                raise DesignError("confirmation_required", "零件工艺和材料由用户在目录中选择", 403)
+            self._apply_part_manufacturing(project, args)
+        elif tool == "add_drawing_annotation":
+            if actor != "user":
+                raise DesignError("confirmation_required", "图纸标注只能由用户明确提供", 403)
+            if (args.annotation.brep_reference_id is not None
+                    and args.annotation.brep_design_version != project.current_version):
+                raise DesignError("stale_brep_reference", "添加图纸定位标注必须使用当前设计修订中的 B-rep 引用", 409)
+            if args.annotation.brep_reference_id is not None:
+                part = next((item for item in (project.geometry or {}).get("parts", [])
+                             if item.get("part_id") == args.annotation.brep_part_id), None)
+                reference = next((item for item in part.get("topology_refs", [])
+                                  if item.get("reference_id") == args.annotation.brep_reference_id), None) if part else None
+                if (reference is None or reference.get("design_version") != project.current_version
+                        or not reference.get("selectable")):
+                    raise DesignError("invalid_brep_reference", "图纸位置标注必须引用唯一可选的当前 B-rep 面/边", 422)
+            if any(item.annotation_id == args.annotation.annotation_id for item in project.drawing_annotations):
+                raise DesignError("annotation_exists", "该图纸标注 ID 已存在", 409)
+            project.drawing_annotations.append(args.annotation)
+        elif tool == "delete_drawing_annotation":
+            if actor != "user":
+                raise DesignError("confirmation_required", "图纸标注只能由用户明确移除", 403)
+            original = len(project.drawing_annotations)
+            project.drawing_annotations = [item for item in project.drawing_annotations
+                                           if item.annotation_id != args.annotation_id]
+            if len(project.drawing_annotations) == original:
+                raise DesignError("annotation_not_found", "图纸标注不存在", 404)
         elif tool == "create_feature":
             feature = Feature.model_validate(args.feature.model_dump(exclude_none=True))
             project.features.append(feature)
@@ -1129,7 +1202,7 @@ class DesignService:
                                                   ai_authorized_component_deletions))
             if actor == "user":
                 project.ai_paused = True
-            recompute = not all(tool in MECHANISM_WRITES for tool, _ in parsed)
+            recompute = not all(tool in NO_RECOMPUTE_WRITES for tool, _ in parsed)
             if recompute:
                 project.geometry = None
             project = Project.model_validate(project.model_dump())
@@ -1187,6 +1260,8 @@ class DesignService:
 
     async def add_drawing_annotation(self, project_id, expected_version, annotation, actor_user_id=None):
         project = self.store.assert_version(project_id, expected_version)
+        if annotation.brep_reference_id is not None and annotation.brep_design_version != expected_version:
+            raise DesignError("stale_brep_reference", "添加图纸定位标注必须使用当前设计修订中的 B-rep 引用", 409)
         if any(item.annotation_id == annotation.annotation_id for item in project.drawing_annotations):
             raise DesignError("annotation_exists", "该图纸标注 ID 已存在", 409)
         project.drawing_annotations.append(annotation)
@@ -1404,7 +1479,8 @@ class DesignService:
         try:
             if tool == "get_capabilities":
                 hidden_tools = {"delete_part_instance", "delete_datum", "delete_joint",
-                                "set_parameter_locks", "update_part_manufacturing"}
+                                "set_parameter_locks", "update_part_manufacturing",
+                                "add_drawing_annotation", "delete_drawing_annotation"}
                 return read_result({"features": {name: parameters.model_json_schema() for name, parameters in sorted(PARAMETERS.items())},
                                     "tools": [name for name in TOOL_ARGUMENTS if name not in hidden_tools and
                                               (name != "delete_feature" or actor == "ai" and ai_authorized_component_deletions)]})
@@ -1503,7 +1579,7 @@ class DesignService:
             result = {"changed_feature_ids": sorted(changed), "version": expected_version + 1}
             commit_context = None if task_context is None else {**task_context, "result": result}
             project = await self.commit(project, expected_version, changed, tool, actor, tool,
-                                        recompute=tool != "update_design_brief",
+                                        recompute=tool not in NO_RECOMPUTE_WRITES,
                                         actor_user_id=actor_user_id, task_context=commit_context)
             return project, result
         except Exception as exc:

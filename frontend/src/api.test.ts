@@ -103,6 +103,15 @@ describe("session and API errors", () => {
       "壳体没有有效内腔\nshell: STEP roundtrip bounds differ",
     );
   });
+  it("keeps version conflicts identifiable so staged edits can reload the current version", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response(
+      JSON.stringify({ detail: { code: "version_conflict", message: "版本已在其他操作中更新" } }),
+      { status: 409 },
+    )));
+    const { request, VersionConflictError } = await import("./api");
+    await expect(request("/projects/p1/tools", { method: "POST", body: "{}" }))
+      .rejects.toBeInstanceOf(VersionConflictError);
+  });
   it("clears an expired session and requires an explicit login", async () => {
     const fetcher = vi
       .fn()

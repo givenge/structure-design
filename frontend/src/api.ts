@@ -6,6 +6,7 @@ const base = "/api/v1";
 let token: string | null | undefined;
 export class ServiceUnavailableError extends Error {}
 export class AuthenticationError extends Error {}
+export class VersionConflictError extends Error {}
 export function setSessionToken(value: string | null) {
   token = value;
   if (typeof sessionStorage !== "undefined") {
@@ -61,7 +62,7 @@ export async function request(
     const detail = parsed.success ? parsed.data.detail : "";
     if (response.status === 409 && typeof detail !== "string"
       && !Array.isArray(detail) && detail.code === "version_conflict")
-      throw new Error("版本已在其他操作中更新。请重新加载项目后再修改。");
+      throw new VersionConflictError("版本已在其他操作中更新。请重新加载项目后再修改。");
     if (response.status === 401) setSessionToken(null);
     if (response.status === 401)
       throw new AuthenticationError(

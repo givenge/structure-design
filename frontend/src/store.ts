@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { z } from "zod";
-import { request, download, loadStaticField as fetchStaticField, importStep as uploadStep, importJson as uploadJson, ServiceUnavailableError, AuthenticationError, authStatus, authenticate, currentUser, logout as apiLogout } from "./api";
+import { request, download, loadStaticField as fetchStaticField, importStep as uploadStep, importJson as uploadJson, ServiceUnavailableError, AuthenticationError, VersionConflictError, authStatus, authenticate, currentUser, logout as apiLogout } from "./api";
 import {
   operationSchema,
   type Operation,
@@ -31,6 +31,14 @@ import {
 } from "./schema";
 type Log = { id: number; time: string; text: string; level: "info" | "error" };
 type Chat = { role: "user" | "assistant"; text: string };
+type PendingChange = { tool: string; arguments: Record<string, unknown>; label: string };
+const stagedTools = new Set([
+  "update_design_spec", "update_design_brief", "create_sketch", "update_sketch", "create_feature",
+  "update_feature_parameters", "delete_feature", "recompute_model", "create_part_instance",
+  "update_part_instance_pose", "delete_part_instance", "update_part_manufacturing", "set_parameter_locks",
+  "create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint",
+  "add_drawing_annotation", "delete_drawing_annotation",
+]);
 type Store = {
   operations: Operation[];
   project: Project | null;
@@ -56,6 +64,10 @@ type Store = {
   analysisRun: DynamicsRun | null;
   staticAnalysisRun: StaticAnalysisRun | null;
   staticField: StaticField | null;
+  pendingChanges: PendingChange[];
+  pendingProjectId: string | null;
+  pendingBaseVersion: number | null;
+  pendingIdempotencyKey: string | null;
   undoStack: number[];
   redoStack: number[];
   undo: () => Promise<void>;
@@ -73,6 +85,8 @@ type Store = {
     args?: Record<string, unknown>,
     label?: string,
   ) => Promise<unknown>;
+  savePendingChanges: () => Promise<boolean>;
+  discardPendingChanges: () => Promise<void>;
   restore: (version: number) => Promise<void>;
   export: (format: string, toleranceMm?: number) => Promise<string | null>;
   addDrawingAnnotation: (annotation: DrawingAnnotation) => Promise<boolean>;
@@ -164,6 +178,55 @@ export const useDesign = create<Store>((set, get) => {
       })(),
       hidden: s.hidden.filter((id) => p.features.some((feature) => feature.feature_id === id) || p.instances.some((instance) => instance.instance_id === id)),
     }));
+  const clearPending = () => set({ pendingChanges: [], pendingProjectId: null,
+    pendingBaseVersion: null, pendingIdempotencyKey: null });
+  const confirmDiscardPending = () => {
+    const draft = get();
+    if (!draft.pendingChanges.length) return true;
+    if (typeof window === "undefined" || !window.confirm("有尚未保存的设计修改。继续将放弃这些修改。是否继续？")) return false;
+    clearPending();
+    log("已放弃未保存的设计修改");
+    return true;
+  };
+  const stageChanges = (project: Project, changes: PendingChange[], label: string) => {
+    const current = get();
+    if (current.activeTaskId && ["queued", "running"].includes(current.taskStatus ?? "")) {
+      fail(new Error("设计任务运行期间不能暂存修改，请先暂停或等待任务结束"));
+      return undefined;
+    }
+    if (!changes.length || changes.some((change) => !change.tool || !change.arguments || typeof change.arguments !== "object")) {
+      fail(new Error("待保存修改格式无效"));
+      return undefined;
+    }
+    if (current.pendingChanges.length && (current.pendingProjectId !== project.id
+      || current.pendingBaseVersion !== project.current_version)) {
+      fail(new Error("保存基准版本已变化；请先放弃草稿并加载最新版本"));
+      return undefined;
+    }
+    if (current.pendingChanges.length + changes.length > 50) {
+      fail(new Error("一次最多暂存50项修改；请先保存当前草稿"));
+      return undefined;
+    }
+    const deleteKeys: Record<string, string> = {
+      delete_feature: "feature_id", delete_part_instance: "instance_id", delete_datum: "datum_id",
+      delete_joint: "joint_id", delete_drawing_annotation: "annotation_id",
+    };
+    const newChanges = changes.filter((change) => {
+      const key = deleteKeys[change.tool], value = key ? change.arguments[key] : undefined;
+      return value === undefined || !current.pendingChanges.some((pending) =>
+        pending.tool === change.tool && pending.arguments[key!] === value);
+    });
+    if (!newChanges.length)
+      return { pending: true, count: current.pendingChanges.length };
+    set({
+      pendingChanges: [...current.pendingChanges, ...newChanges],
+      pendingProjectId: project.id,
+      pendingBaseVersion: current.pendingBaseVersion ?? project.current_version,
+      pendingIdempotencyKey: current.pendingIdempotencyKey ?? crypto.randomUUID(),
+    });
+    log(`已暂存${label}；保存版本后统一提交`);
+    return { pending: true, count: current.pendingChanges.length + newChanges.length };
+  };
   const watchTask = async (projectId: string, taskId: string) => {
     if (watchingTaskId === taskId) return;
     watchingTaskId = taskId;
@@ -332,6 +395,10 @@ export const useDesign = create<Store>((set, get) => {
     analysisRun: null,
     staticAnalysisRun: null,
     staticField: null,
+    pendingChanges: [],
+    pendingProjectId: null,
+    pendingBaseVersion: null,
+    pendingIdempotencyKey: null,
     undoStack: [],
     redoStack: [],
     init: async () => {
@@ -380,15 +447,16 @@ export const useDesign = create<Store>((set, get) => {
       }
     },
     logout: async () => {
+      if (!confirmDiscardPending()) return;
       try {
         await apiLogout();
       } catch (e) {
         fail(e);
       }
-      set({ user: null, project: null, projects: [], versions: [], operations: [], selected: null, chat: [], optimization: null, analysisRun: null, staticAnalysisRun: null, staticField: null, undoStack: [], redoStack: [], activeTaskId: null, activeTaskProjectId: null, taskStatus: null, taskStage: null, taskCancelRequested: false, taskPauseRequested: false });
+      set({ user: null, project: null, projects: [], versions: [], operations: [], selected: null, chat: [], optimization: null, analysisRun: null, staticAnalysisRun: null, staticField: null, pendingChanges: [], pendingProjectId: null, pendingBaseVersion: null, pendingIdempotencyKey: null, undoStack: [], redoStack: [], activeTaskId: null, activeTaskProjectId: null, taskStatus: null, taskStage: null, taskCancelRequested: false, taskPauseRequested: false });
     },
     newProject: async (name, templateId = "blank", requestText = "") => {
-      if (get().busy) return;
+      if (get().busy || !confirmDiscardPending()) return;
       set({ busy: templateId === "blank" ? "创建空白项目" : "生成外壳精确实体", error: null });
       try {
         const p = parseProject(
@@ -416,7 +484,7 @@ export const useDesign = create<Store>((set, get) => {
     },
     importStep: async (file, filename, unit, append) => {
       const current = get().project;
-      if (get().busy || (append && !current)) return;
+      if (get().busy || (append && !current) || !confirmDiscardPending()) return;
       if (append && current && !canEdit(current.id)) return fail(new Error("当前项目角色只有查看权限"));
       set({ busy: "导入 STEP 并重建装配", error: null });
       try {
@@ -437,7 +505,7 @@ export const useDesign = create<Store>((set, get) => {
       }
     },
     importJson: async (file) => {
-      if (get().busy) return;
+      if (get().busy || !confirmDiscardPending()) return;
       set({ busy: "导入 JSON 并重建模型", error: null });
       try {
         const project = parseProject(await uploadJson(file));
@@ -455,7 +523,7 @@ export const useDesign = create<Store>((set, get) => {
       }
     },
     load: async (id) => {
-      if (get().busy) return;
+      if (get().busy || !confirmDiscardPending()) return;
       set({ busy: "加载设计", error: null });
       try {
         const p = parseProject(await request(`/projects/${id}`));
@@ -485,52 +553,27 @@ export const useDesign = create<Store>((set, get) => {
       })),
     dismiss: () => set({ error: null }),
     addDrawingAnnotation: async (annotation) => {
-      const p = get().project;
-      if (!p || get().busy) return false;
-      if (!canEdit(p.id)) {
-        fail(new Error("当前项目角色只有查看权限"));
-        return false;
-      }
-      set({ busy: "保存图纸标注", error: null });
-      try {
-        const next = parseProject(await request(`/projects/${p.id}/drawing-annotations`, {
-          method: "POST",
-          body: JSON.stringify({ expected_version: p.current_version, annotation }),
-        }));
-        accept(next);
-        await refresh(next);
-        log(`已保存图纸标注 · v${next.current_version}`);
-        return true;
-      } catch (e) {
-        fail(e);
-        return false;
-      } finally {
-        set({ busy: null });
-      }
+      return (await get().tool("add_drawing_annotation", { annotation }, "添加图纸标注")) !== undefined;
     },
     deleteDrawingAnnotation: async (annotationId) => {
-      const p = get().project;
-      if (!p || get().busy) return;
-      if (!canEdit(p.id)) return fail(new Error("当前项目角色只有查看权限"));
-      set({ busy: "删除图纸标注", error: null });
-      try {
-        const next = parseProject(await request(
-          `/projects/${p.id}/drawing-annotations/${encodeURIComponent(annotationId)}?expected_version=${p.current_version}`,
-          { method: "DELETE" },
-        ));
-        accept(next);
-        await refresh(next);
-        log(`已删除图纸标注 · v${next.current_version}`);
-      } catch (e) {
-        fail(e);
-      } finally {
-        set({ busy: null });
-      }
+      await get().tool("delete_drawing_annotation", { annotation_id: annotationId }, "移除图纸标注");
     },
     tool: async (tool, args = {}, label = "计算设计") => {
       const p = get().project;
       if (!p || get().busy) return;
       if (!canEdit(p.id)) return fail(new Error("当前项目角色只有查看权限"));
+      if (get().pendingChanges.length && ["generate_candidate", "compare_candidates", "apply_candidate", "run_manufacturing_checks"].includes(tool))
+        return fail(new Error("请先保存或放弃待保存修改，再运行方案搜索或检查"));
+      if (tool === "apply_design_changes") {
+        const changes = args.changes;
+        if (!Array.isArray(changes)) return fail(new Error("批量修改格式无效"));
+        return stageChanges(p, changes.map((change) => {
+          const item = change as { tool?: unknown; arguments?: unknown };
+          return { tool: String(item.tool ?? ""), arguments: item.arguments as Record<string, unknown>, label };
+        }), label);
+      }
+      if (stagedTools.has(tool))
+        return stageChanges(p, [{ tool, arguments: args, label }], label);
       set({ busy: label, error: null });
       try {
         const result = toolResponseSchema.parse(
@@ -559,9 +602,82 @@ export const useDesign = create<Store>((set, get) => {
         set({ busy: null });
       }
     },
+    savePendingChanges: async () => {
+      const state = get(), p = state.project;
+      if (!p || !state.pendingChanges.length || get().busy) return false;
+      if (!canEdit(p.id)) {
+        fail(new Error("当前项目角色只有查看权限"));
+        return false;
+      }
+      if (state.pendingProjectId !== p.id || state.pendingBaseVersion !== p.current_version) {
+        fail(new Error("项目版本已变化；请放弃草稿并加载最新版本后重做修改"));
+        return false;
+      }
+      if (get().activeTaskId && ["queued", "running"].includes(get().taskStatus ?? "")) {
+        fail(new Error("设计任务运行期间不能保存草稿"));
+        return false;
+      }
+      const count = state.pendingChanges.length;
+      set({ busy: "保存设计版本", error: null });
+      try {
+        const result = toolResponseSchema.parse(await request(`/projects/${p.id}/tools`, {
+          method: "POST",
+          body: JSON.stringify({
+            tool: "apply_design_changes",
+            expected_version: state.pendingBaseVersion,
+            arguments: {
+              idempotency_key: state.pendingIdempotencyKey,
+              changes: state.pendingChanges.map(({ tool, arguments: changeArguments }) => ({
+                tool, arguments: changeArguments,
+              })),
+            },
+          }),
+        }));
+        accept(result.project);
+        clearPending();
+        await refresh(result.project);
+        log(`已保存 ${count} 项修改 · v${result.project.current_version}`);
+        return true;
+      } catch (error) {
+        if (error instanceof VersionConflictError) {
+          try {
+            const latest = parseProject(await request(`/projects/${p.id}`));
+            accept(latest);
+            await refresh(latest);
+          } catch (refreshError) {
+            fail(refreshError);
+            return false;
+          }
+        }
+        fail(error);
+        return false;
+      } finally {
+        set({ busy: null });
+      }
+    },
+    discardPendingChanges: async () => {
+      const { project, pendingChanges, pendingProjectId } = get();
+      if (!pendingChanges.length) return;
+      clearPending();
+      set({ busy: "放弃未保存修改", error: null });
+      if (project && project.id === pendingProjectId) {
+        try {
+          const saved = parseProject(await request(`/projects/${project.id}`));
+          accept(saved);
+          await refresh(saved);
+        } catch (error) {
+          fail(error);
+        } finally {
+          set({ busy: null });
+        }
+      } else {
+        set({ busy: null });
+      }
+      log("已放弃未保存的设计修改");
+    },
     restore: async (version) => {
       const p = get().project;
-      if (!p || get().busy) return;
+      if (!p || get().busy || !confirmDiscardPending()) return;
       if (!canEdit(p.id)) return fail(new Error("当前项目角色只有查看权限"));
       set({ busy: `恢复 v${version}`, error: null });
       try {
@@ -608,6 +724,10 @@ export const useDesign = create<Store>((set, get) => {
     export: async (format, toleranceMm) => {
       const p = get().project;
       if (!p || get().busy) return null;
+      if (get().pendingChanges.length) {
+        fail(new Error("请先保存或放弃待保存修改，再导出当前设计版本"));
+        return null;
+      }
       set({ busy: `导出 ${format.toUpperCase()}`, error: null });
       try {
         const drawingSha256 = await download(p.id, p.current_version, format, undefined, toleranceMm);
@@ -623,6 +743,10 @@ export const useDesign = create<Store>((set, get) => {
     approveDrawing: async (drawingSha256, toleranceMm) => {
       const p = get().project;
       if (!p || get().busy) return false;
+      if (get().pendingChanges.length) {
+        fail(new Error("请先保存或放弃待保存修改，再批准当前版本图纸"));
+        return false;
+      }
       if (!canEdit(p.id)) {
         fail(new Error("当前项目角色只有查看权限"));
         return false;
@@ -648,6 +772,7 @@ export const useDesign = create<Store>((set, get) => {
     exportPartFdm: async (instanceId) => {
       const p = get().project;
       if (!p || get().busy) return;
+      if (get().pendingChanges.length) return fail(new Error("请先保存或放弃待保存修改，再导出当前设计版本"));
       set({ busy: "导出零件 FDM STL", error: null });
       try {
         await download(p.id, p.current_version, "part-fdm-stl", instanceId);
@@ -661,6 +786,7 @@ export const useDesign = create<Store>((set, get) => {
     exportPartCnc: async (instanceId) => {
       const p = get().project;
       if (!p || get().busy) return;
+      if (get().pendingChanges.length) return fail(new Error("请先保存或放弃待保存修改，再导出当前设计版本"));
       set({ busy: "导出零件 CNC STEP", error: null });
       try {
         await download(p.id, p.current_version, "part-cnc-step", instanceId);
@@ -674,6 +800,7 @@ export const useDesign = create<Store>((set, get) => {
     exportPartSheet: async (instanceId) => {
       const p = get().project;
       if (!p || get().busy) return;
+      if (get().pendingChanges.length) return fail(new Error("请先保存或放弃待保存修改，再导出当前设计版本"));
       set({ busy: "导出钣金零件 DXF", error: null });
       try {
         await download(p.id, p.current_version, "part-sheet-dxf", instanceId);
@@ -687,6 +814,10 @@ export const useDesign = create<Store>((set, get) => {
     agent: async (message, resume = false, attachments = []) => {
       const p = get().project;
       if (!p || get().busy || get().activeTaskId) return false;
+      if (get().pendingChanges.length) {
+        fail(new Error("请先保存或放弃待保存修改，再启动 AI 设计任务"));
+        return false;
+      }
       if (!canEdit(p.id)) {
         fail(new Error("当前项目角色只有查看权限"));
         return false;
@@ -730,6 +861,7 @@ export const useDesign = create<Store>((set, get) => {
     runDynamics: async (options) => {
       const project = get().project;
       if (!project || get().busy || get().activeTaskId) return;
+      if (get().pendingChanges.length) return fail(new Error("请先保存或放弃待保存修改，再运行分析"));
       set({ busy: "运行 Chrono 动力学分析", error: null });
       try {
         const result = dynamicsRunSchema.parse(await request(`/projects/${project.id}/analyses/dynamics`, {
@@ -751,6 +883,7 @@ export const useDesign = create<Store>((set, get) => {
     runStaticAnalysis: async (options) => {
       const project = get().project;
       if (!project || get().busy || get().activeTaskId) return;
+      if (get().pendingChanges.length) return fail(new Error("请先保存或放弃待保存修改，再运行分析"));
       set({ busy: "运行线弹性静力分析", staticField: null, error: null });
       try {
         const result = staticAnalysisRunSchema.parse(await request(`/projects/${project.id}/analyses/static`, {
@@ -804,6 +937,10 @@ export const useDesign = create<Store>((set, get) => {
     resumeAgent: async () => {
       const { activeTaskId, activeTaskProjectId } = get();
       if (!activeTaskId || !activeTaskProjectId || get().busy) return;
+      if (get().pendingChanges.length) {
+        fail(new Error("请先保存或放弃待保存修改，再恢复 AI 任务"));
+        return;
+      }
       set({ busy: "恢复设计任务" });
       try {
         const task = taskSchema.parse(await request(`/projects/${activeTaskProjectId}/tasks/${activeTaskId}/resume`, { method: "POST" }));

@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -32,6 +33,7 @@ import {
   Plus,
   RotateCcw,
   ScanLine,
+  Save,
   Send,
   Settings2,
   ShieldCheck,
@@ -48,7 +50,7 @@ import {
   X,
 } from "lucide-react";
 import { z } from "zod";
-import Viewport, { initialView, type ViewOptions } from "./Viewport";
+import Viewport, { initialView, type TopologySelection, type ViewOptions } from "./Viewport";
 import { useDesign } from "./store";
 import { loadMaterialCatalog, loadProcessCatalog, request } from "./api";
 import { sheetMetalBendDataSchema, type MaterialSnapshot, type ProcessCatalogEntry } from "./materials";
@@ -207,26 +209,39 @@ function ParameterInputs({
   );
 }
 function FeatureEditor({ feature }: { feature: Feature }) {
-  const [draft, setDraft] = useState<Record<string, number | string | boolean | string[]>>(feature.parameters);
+  const pendingChanges = useDesign((s) => s.pendingChanges);
+  const pendingParameters = pendingChanges.filter((change) => change.tool === "update_feature_parameters"
+    && change.arguments.feature_id === feature.feature_id);
+  const pendingKey = JSON.stringify(pendingParameters.map((change) => change.arguments.parameters));
+  const stagedParameters = useMemo(() => {
+    const parameters = { ...feature.parameters };
+    for (const change of pendingParameters)
+      Object.assign(parameters, change.arguments.parameters);
+    return parameters;
+  }, [feature, pendingKey]);
+  const [draft, setDraft] = useState<Record<string, number | string | boolean | string[]>>(stagedParameters);
   const [confirm, setConfirm] = useState(false);
+  const [queued, setQueued] = useState(false);
   const busy = useDesign((s) => s.busy),
     tool = useDesign((s) => s.tool),
     project = useDesign((s) => s.project);
   useEffect(() => {
-    setDraft(feature.parameters);
+    setDraft(stagedParameters);
     setConfirm(false);
-  }, [feature]);
+    setQueued(false);
+  }, [feature, stagedParameters]);
   const dirty = JSON.stringify(draft) !== JSON.stringify(feature.parameters);
   const parameterNames = Object.keys(feature.parameters);
   const lockedCount = parameterNames.filter((name) => project?.locked_parameters.includes(`${feature.feature_id}.${name}`)).length;
   const fullyLocked = parameterNames.length > 0 && lockedCount === parameterNames.length;
   async function submit(e: FormEvent) {
     e.preventDefault();
-    await tool(
+    const result = await tool(
       "update_feature_parameters",
       { feature_id: feature.feature_id, parameters: draft },
-      `重算 ${feature.name}`,
+      `修改 ${feature.name}`,
     );
+    if (result && typeof result === "object" && "pending" in result) setQueued(true);
   }
   const dependents =
     project?.features.filter((f) =>
@@ -257,12 +272,12 @@ function FeatureEditor({ feature }: { feature: Feature }) {
         <ParameterInputs
           descriptors={descriptors}
           values={draft}
-          onChange={(k, v) => setDraft((d) => ({ ...d, [k]: v }))}
+          onChange={(k, v) => { setQueued(false); setDraft((d) => ({ ...d, [k]: v })); }}
         />
         <div className="parameter-action">
-          <button className="primary" disabled={!dirty || !!busy}>
+          <button className="primary" disabled={!dirty || !!busy || queued}>
             <RotateCcw size={14} />
-            应用并重算
+            {queued ? "已加入待保存修改" : "暂存参数修改"}
           </button>
           {dirty && (
             <button
@@ -339,7 +354,7 @@ function FeatureEditor({ feature }: { feature: Feature }) {
         <div className="delete-feature">
           {confirm ? (
             <>
-              <p>删除「{feature.name}」将创建一个新版本。</p>
+              <p>删除会加入待保存修改；保存版本后才会生效。</p>
               <button
                 className="danger"
                 disabled={!!busy}
@@ -558,7 +573,7 @@ function SpecDialog({ onClose }: { onClose: () => void }) {
       >
         <div className="modal-content">
           <p className="muted small">
-            约束修改会生成新版本，并重新执行几何和经验规则检查。
+            约束修改先暂存；保存版本时统一重建几何并重新检查。
           </p>
           <label className="stacked-label">
             制造工艺
@@ -683,7 +698,7 @@ function SpecDialog({ onClose }: { onClose: () => void }) {
             取消
           </button>
           <button className="primary" disabled={!!busy}>
-            保存约束并检查
+            暂存约束修改
           </button>
         </footer>
       </form>
@@ -740,11 +755,11 @@ function BriefDialog({ onClose }: { onClose: () => void }) {
               </div>)}
             </section>}
           </> : <p className="muted small">此项目还没有需求记录；保存后会生成可回答的关键澄清项。</p>}
-          <p className="muted small">保存会生成一个项目版本，不重算已有 CAD 几何。只有勾选的假设会记为用户已确认。</p>
+          <p className="muted small">需求与回答会先暂存；保存版本时统一提交，不重算已有 CAD 几何。只有勾选的假设会记为用户已确认。</p>
         </div>
         <footer>
           <button type="button" className="secondary" onClick={onClose}>取消</button>
-          <button className="primary" disabled={!!busy || !canWrite}>保存需求与回答</button>
+          <button className="primary" disabled={!!busy || !canWrite}>暂存需求与回答</button>
         </footer>
       </form>
     </Modal>
@@ -922,11 +937,11 @@ function AddFeature({ onClose }: { onClose: () => void }) {
           {!targetSketchFeature && <ParameterInputs descriptors={fields[type] || []} values={params}
             onChange={(k, v) => setParams((p) => ({ ...p, [k]: v }))} />}
           <p className="muted small">
-            {targetSketchFeature ? "草图按所选零件的局部 XY 坐标创建；草图与特征在同一项目修订中验证提交。"
+            {targetSketchFeature ? "草图按所选零件的局部 XY 坐标创建；草图与特征会一起暂存，并在保存版本时验证提交。"
               : targetCncFeature ? "CNC 坐标以零件包围盒最小 X/Y 和最高 Z 为基准，从 +Z 顶面加工。"
                 : targetSheetFeature && type === "sheet_blank" ? "此特征会用显式输入的平板长、宽、厚度重建选中零件的实体；原始 STEP 文件仍保留为来源记录。"
                   : targetSheetFeature ? "折弯与孔槽按显式定义的平板局部坐标重建；DXF 需要匹配的折弯资料。"
-                : "坐标原点为外壳左前下角。新增特征必须通过精确几何计算；失败时保留当前版本。"}
+                : "坐标原点为外壳左前下角。新增特征先暂存；保存版本时统一进行精确几何计算。失败时保留当前已保存版本。"}
           </p>
         </div>
         <footer>
@@ -935,7 +950,7 @@ function AddFeature({ onClose }: { onClose: () => void }) {
           </button>
           <button className="primary" disabled={!!busy}>
             <Plus size={14} />
-            创建并计算
+            暂存特征
           </button>
         </footer>
       </form>
@@ -1064,8 +1079,8 @@ function MechanismEditor({ instance, definition }: { instance: PartInstance; def
           {(["X", "Y", "Z"] as const).map((axis, index) => field(`基准旋转 ${axis}`, datumRotation[index], (value) =>
             setDatumRotation((current) => current.map((item, i) => i === index ? value : item) as typeof datumRotation), "°"))}
         </div>
-        <p className="muted small">坐标和方向相对零件定义局部坐标；轴与平面分别使用局部 +Z 和 XY。</p>
-        <button className="secondary" disabled={!!busy || readOnly}>{editingDatumId ? "保存基准" : "添加基准"}</button>
+        <p className="muted small">坐标和方向相对零件定义局部坐标；轴与平面分别使用局部 +Z 和 XY。基准先暂存，保存版本后生效。</p>
+        <button className="secondary" disabled={!!busy || readOnly}>{editingDatumId ? "暂存基准修改" : "暂存基准"}</button>
         {editingDatumId && <button className="secondary" type="button" disabled={!!busy}
           onClick={() => setEditingDatumId(null)}>取消编辑</button>}
       </form>
@@ -1134,7 +1149,7 @@ function MechanismEditor({ instance, definition }: { instance: PartInstance; def
         </>}
         {!parentDatums.length || !childDatums.length
           ? <p className="muted small">两零件需先各自创建有效的坐标系；运动关节也可用轴基准。</p>
-          : <button className="secondary" disabled={!!busy || readOnly || !child}>{editingJointId ? "保存关节" : "创建关节"}</button>}
+          : <button className="secondary" disabled={!!busy || readOnly || !child}>{editingJointId ? "暂存关节修改" : "暂存关节"}</button>}
         {editingJointId && <button className="secondary" type="button" disabled={!!busy}
           onClick={() => setEditingJointId(null)}>取消编辑</button>}
       </form> : <p className="muted small">装配中还没有其他实体零件可连接。</p>}
@@ -1560,7 +1575,7 @@ function PartInstanceEditor({ instance, definition }: { instance: PartInstance; 
           definition_id: definition.definition_id, material_id: materialId || null,
           sheet_metal_bend_data: savedBend,
         }, `设置 ${instance.name} 的制造工艺和材料`)}>
-        {materialId ? "保存制造设置" : "清除制造设置"}
+        {materialId ? "暂存制造设置" : "暂存清除操作"}
       </button>
       {definition.manufacturing?.process === "fdm" && (fdmExport ? <>
         <p className="muted small">独立 STL：{fdmExport.orientation}，包围盒 {fdmBuildSize.map((value) => value.toFixed(2)).join(" × ")} mm。</p>
@@ -1736,8 +1751,8 @@ function PartInstanceEditor({ instance, definition }: { instance: PartInstance; 
           {(["X", "Y", "Z"] as const).map((axis, index) =>
             field(`旋转 ${axis}`, angles[index], (value) => setAngles(index, value), "°"))}
         </div>
-        <p className="muted small">角度按 XYZ 欧拉角输入，保存时转为单位四元数。拖动视口中的选中零件可预览平移。</p>
-        <button className="primary" disabled={!dirty || !!busy}>应用位姿并重建</button>
+        <p className="muted small">角度按 XYZ 欧拉角输入，保存版本时转为单位四元数。拖动视口中的选中零件可预览平移。</p>
+        <button className="primary" disabled={!dirty || !!busy}>暂存位姿</button>
       </form>
     </div>
     {definition.import_id && <div className="inspector-section">
@@ -1857,7 +1872,7 @@ function HistoryDialog({ onClose }: { onClose: () => void }) {
       <div className="modal-content history-content">
         <div>
           <p className="muted small">
-            每次有效修改自动保存。恢复历史会创建新版本，现有记录始终保留。
+            编辑修改先暂存；点击顶部“保存版本”后会统一生成一个修订。恢复历史会创建新版本，现有记录始终保留。
           </p>
           <div className="version-list">
             {[...versions]
@@ -2273,7 +2288,7 @@ function Candidates({ onClose }: { onClose: () => void }) {
         )}
       </div>
       <footer>
-        <span className="muted small">应用后重新计算并保存为新版本</span>
+        <span className="muted small">应用候选会立即作为一次明确的版本提交</span>
         <button
           className="primary"
           disabled={!selected?.feasible || !selectedChangesDesign || stale || !!busy}
@@ -2575,9 +2590,13 @@ function AccessManager({ onClose }: { onClose: () => void }) {
     </Modal>
   );
 }
-function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onClose: () => void }) {
+function DrawingAnnotationsDialog({ project, topologySelection, onClose }: {
+  project: Project; topologySelection: TopologySelection | null; onClose: () => void;
+}) {
   const state = useDesign();
-  const [targetMode, setTargetMode] = useState<"feature_parameter" | "sketch_constraint">("feature_parameter"),
+  const [targetMode, setTargetMode] = useState<"feature_parameter" | "sketch_constraint" | "brep_reference">(
+    topologySelection ? "brep_reference" : "feature_parameter",
+  ),
     [featureId, setFeatureId] = useState(project.features[0]?.feature_id ?? ""),
     [parameter, setParameter] = useState(""),
     [sketchId, setSketchId] = useState(""),
@@ -2683,26 +2702,37 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
     selectedSketchTarget = sketchConstraints.find((item) => item.constraint.constraint_id === constraintId)
       ?? sketchConstraints[0],
     targetFeature = targetMode === "sketch_constraint" ? selectedSketchTarget?.feature : feature,
-    definition = project.part_definitions.find((item) => item.definition_id === targetFeature?.target_definition_id),
+    topologyInstance = topologySelection && project.instances.find((item) => item.instance_id === topologySelection.partId),
+    definition = targetMode === "brep_reference"
+      ? project.part_definitions.find((item) => item.definition_id === topologyInstance?.definition_id
+        || item.source_part_id === topologySelection?.partId)
+      : project.part_definitions.find((item) => item.definition_id === targetFeature?.target_definition_id),
     datums = definition?.datums.filter((item) => item.status === "valid") ?? [],
     annotationKind = targetMode === "sketch_constraint"
       ? selectedSketchTarget?.constraint.kind === "angle" || selectedSketchTarget?.constraint.kind === "arc_angle"
         || selectedSketchTarget?.constraint.kind === "orientation"
         ? "angular" : "linear" : kind,
-    requiresDatum = annotationKind === "geometric" && symbol !== "flatness";
+    requiresDatum = annotationKind === "geometric" && symbol !== "flatness",
+    topologyReference = topologySelection?.reference;
 
   return (
     <Modal title="图纸公差与 GD&T" onClose={onClose}>
       <div className="modal-content">
-        <p className="drawing-annotation-note">记录你明确提供的值与来源；尺寸可引用特征参数或 CNC 草图线长/定位间距/夹角/方向角/圆弧角/圆与圆弧半径约束，几何公差可引用已定义基准；不自动推断或验算制造要求。</p>
+        <p className="drawing-annotation-note">记录你明确提供的值与来源；可引用特征参数、CNC 草图尺寸约束或当前修订中唯一可选的 B-rep 面/边。不自动推断或验算制造要求。</p>
         <form onSubmit={async (event) => {
           event.preventDefault();
           if (targetMode === "feature_parameter" && !selectedParameter) return;
           if (targetMode === "sketch_constraint" && !selectedSketchTarget) return;
+          if (targetMode === "brep_reference" && (!topologySelection || !topologyReference?.selectable
+            || topologySelection.designVersion !== project.current_version)) return;
           const target = targetMode === "feature_parameter"
             ? { feature_id: featureId, parameter: selectedParameter }
-            : { sketch_id: selectedSketchTarget!.sketch.sketch_id,
-                constraint_id: selectedSketchTarget!.constraint.constraint_id };
+            : targetMode === "sketch_constraint"
+              ? { sketch_id: selectedSketchTarget!.sketch.sketch_id,
+                  constraint_id: selectedSketchTarget!.constraint.constraint_id }
+              : { brep_part_id: topologySelection!.partId,
+                  brep_reference_id: topologyReference!.reference_id,
+                  brep_design_version: topologySelection!.designVersion };
           const annotation: DrawingAnnotation = {
             annotation_id: `drawing-${crypto.randomUUID().replaceAll("-", "")}`,
             ...target, kind: annotationKind, value: Number(value),
@@ -2716,6 +2746,7 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
             标注目标
             <select value={targetMode} onChange={(event) => setTargetMode(event.target.value as typeof targetMode)}>
               <option value="feature_parameter">特征参数</option><option value="sketch_constraint">CNC 草图尺寸约束</option>
+              <option value="brep_reference" disabled={!topologySelection}>B-rep 面/边定位</option>
             </select>
           </label>
           {targetMode === "feature_parameter" ? <>
@@ -2726,33 +2757,18 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
             </select>
           </label>
           <label className="stacked-label">
-            标注类型
-            <select value={kind} onChange={(event) => setKind(event.target.value as DrawingAnnotation["kind"])}>
-              <option value="linear">线性公差（mm）</option><option value="angular">角度公差（°）</option><option value="geometric">几何公差（mm）</option>
-            </select>
-          </label>
-          <label className="stacked-label">
             目标参数
             <select value={selectedParameter} onChange={(event) => setParameter(event.target.value)} disabled={!parameters.length}>
               {parameters.map(([name]) => <option key={name} value={name}>{name}</option>)}
             </select>
           </label>
-          {kind === "geometric" && <>
-            <label className="stacked-label">
-              几何特征
-              <select value={symbol} onChange={(event) => setSymbol(event.target.value as NonNullable<DrawingAnnotation["symbol"]>)}>
-                <option value="flatness">平面度</option><option value="parallelism">平行度</option>
-                <option value="perpendicularity">垂直度</option><option value="position">位置度</option>
-              </select>
-            </label>
-            {requiresDatum && <label className="stacked-label">
-              参考基准
-              <select required value={datumId} onChange={(event) => setDatumId(event.target.value)}>
-                <option value="">选择已定义的有效基准</option>
-                {datums.map((item) => <option key={item.datum_id} value={item.datum_id}>{item.name} · {item.datum_id}</option>)}
-              </select>
-            </label>}
-          </>}
+          </> : targetMode === "brep_reference" ? <>
+            {topologySelection && topologyReference ? <div className="assumptions">
+              <strong>{topologySelection.partName} · {topologyReference.kind === "face" ? "面" : "边"} · {topologyReference.geometry_type}</strong>
+              <p>参考点：{topologyReference.point_mm.map((value) => value.toFixed(3)).join(", ")} mm</p>
+              <p>当前修订：v{topologySelection.designVersion} · {topologyReference.reference_id}</p>
+              {!topologyReference.selectable && <p className="warning-text">该几何引用不唯一，不能添加位置标注。</p>}
+            </div> : <p className="muted small">先关闭对话框，在视口中选中唯一的 B-rep 面或边。</p>}
           </> : <>
             <label className="stacked-label">
               草图
@@ -2775,6 +2791,28 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
               </select>
             </label>
           </>}
+          {targetMode !== "sketch_constraint" && <label className="stacked-label">
+            标注类型
+            <select value={kind} onChange={(event) => setKind(event.target.value as DrawingAnnotation["kind"])}>
+              <option value="linear">线性公差（mm）</option><option value="angular">角度公差（°）</option><option value="geometric">几何公差（mm）</option>
+            </select>
+          </label>}
+          {targetMode !== "sketch_constraint" && kind === "geometric" && <>
+            <label className="stacked-label">
+              几何特征
+              <select value={symbol} onChange={(event) => setSymbol(event.target.value as NonNullable<DrawingAnnotation["symbol"]>)}>
+                <option value="flatness">平面度</option><option value="parallelism">平行度</option>
+                <option value="perpendicularity">垂直度</option><option value="position">位置度</option>
+              </select>
+            </label>
+            {requiresDatum && <label className="stacked-label">
+              参考基准
+              <select required value={datumId} onChange={(event) => setDatumId(event.target.value)}>
+                <option value="">选择已定义的有效基准</option>
+                {datums.map((item) => <option key={item.datum_id} value={item.datum_id}>{item.name} · {item.datum_id}</option>)}
+              </select>
+            </label>}
+          </>}
           <label className="stacked-label">
             公差值（{annotationKind === "angular" ? "°" : "mm"}）
             <input required type="number" min="0.000001" max="1000" step="any" value={value} onChange={(event) => setValue(event.target.value)} />
@@ -2790,20 +2828,25 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
             <input required maxLength={120} value={sourceReference} onChange={(event) => setSourceReference(event.target.value)} placeholder="例如：用户指定；标准号、版本与条款；文件名与页码" />
           </label>
           <button className="primary" disabled={!!state.busy
-            || (targetMode === "feature_parameter" ? !selectedParameter : !selectedSketchTarget)
+            || (targetMode === "feature_parameter" ? !selectedParameter
+              : targetMode === "sketch_constraint" ? !selectedSketchTarget
+                : !topologySelection || !topologyReference?.selectable || topologySelection.designVersion !== project.current_version)
             || !sourceReference.trim() || (requiresDatum && (!datumId || !datums.length))}>
-            保存到新设计修订
+            暂存标注
           </button>
         </form>
         {project.drawing_annotations.length > 0 && <ul className="drawing-annotation-list">
           {project.drawing_annotations.map((item) => <li key={item.annotation_id}>
-            <span><strong>{item.feature_id ? `${item.feature_id}.${item.parameter}` : `${item.sketch_id}.${item.constraint_id}`}</strong><small>{item.kind === "geometric" ? `${item.symbol} ${item.value} mm` : `±${item.value}${item.kind === "angular" ? "°" : " mm"}`} · {item.source_reference}</small></span>
+            <span><strong>{item.brep_reference_id ? `B-rep · ${item.brep_part_id} · v${item.brep_design_version}`
+              : item.feature_id ? `${item.feature_id}.${item.parameter}` : `${item.sketch_id}.${item.constraint_id}`}</strong><small>{item.brep_reference_id && item.brep_design_version !== project.current_version
+                ? "旧修订位置引用 · 需重新选择" : item.kind === "geometric" ? `${item.symbol} ${item.value} mm`
+                  : `±${item.value}${item.kind === "angular" ? "°" : " mm"}`} · {item.source_reference}</small></span>
             <button className="text-button" disabled={!!state.busy} onClick={() => void state.deleteDrawingAnnotation(item.annotation_id)}>移除</button>
           </li>)}
         </ul>}
         {state.error && <p className="warning-text" role="alert">{state.error}</p>}
       </div>
-      <footer><span>图纸标注独立于 CAD 几何，但会产生可回退的设计修订。</span><button className="secondary" onClick={onClose}>完成</button></footer>
+        <footer><span>标注先暂存；保存版本后写入项目并生成可回退修订。</span><button className="secondary" onClick={onClose}>完成</button></footer>
     </Modal>
   );
 }
@@ -2811,10 +2854,15 @@ function DrawingAnnotationsDialog({ project, onClose }: { project: Project; onCl
 export default function App() {
   const state = useDesign();
   const { project, busy, selected, hidden } = state;
+  const pendingCount = state.pendingChanges.length;
+  const pendingConflict = pendingCount > 0 && (state.pendingProjectId !== project?.id
+    || state.pendingBaseVersion !== project?.current_version);
   const [view, setView] = useState<ViewOptions>(initialView),
     [inspector, setInspector] = useState<"parameters" | "checks">("parameters"),
     [dock, setDock] = useState<"assistant" | "logs">("assistant"),
-    [transformMode, setTransformMode] = useState<"select" | "translate">("select");
+    [transformMode, setTransformMode] = useState<"select" | "translate">("select"),
+    [topologySelectionMode, setTopologySelectionMode] = useState(false);
+  const [selectedTopology, setSelectedTopology] = useState<TopologySelection | null>(null);
   const [checkFilter, setCheckFilter] = useState<"all" | Check["status"]>("all");
   const [dockHeight, setDockHeight] = useState<number | null>(null);
   const editorGridRef = useRef<HTMLElement>(null);
@@ -2837,7 +2885,17 @@ export default function App() {
     [agentMode, setAgentMode] = useState("local");
   const attachmentInput = useRef<HTMLInputElement>(null);
   useEffect(() => { void state.init(); }, []);
-  useEffect(() => { setDrawingReceipt(null); setApprovedDrawingSha(null); }, [project?.id, project?.current_version]);
+  useEffect(() => {
+    if (!pendingCount) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [pendingCount]);
+  useEffect(() => {
+    setDrawingReceipt(null);
+    setApprovedDrawingSha(null);
+    setSelectedTopology(null);
+  }, [project?.id, project?.current_version]);
   useEffect(() => { setCheckFilter("all"); }, [project?.id]);
   useEffect(() => { setPendingAttachments([]); setAttachmentError(""); }, [project?.id]);
   useEffect(() => {
@@ -3037,15 +3095,31 @@ export default function App() {
         </div>
         <div className="header-actions">
           <span className="save-state">
-            <span className={busy ? "status-dot idle" : "status-dot"} />
+            <span className={busy || pendingCount ? "status-dot idle" : "status-dot"} />
             {busy
               ? "计算中"
+              : pendingCount
+                ? pendingConflict ? "草稿基准已变化" : `${pendingCount} 项待保存`
               : project
-                ? currentRole === "viewer" && !state.user.is_admin ? "只读查看" : "已自动保存"
+                ? currentRole === "viewer" && !state.user.is_admin ? "只读查看" : `已保存 v${project.current_version}`
                 : state.connected
                   ? "服务已连接"
                   : "服务离线"}
           </span>
+          {pendingCount > 0 && <>
+            <button className="header-button save-version" aria-label={`保存${pendingCount}项修改为新版本`}
+              title={pendingConflict ? "项目版本已变化，请放弃草稿并重新加载" : `保存${pendingCount}项修改为一个新版本`}
+              disabled={!!busy || pendingConflict || !canEditProject}
+              onClick={() => void state.savePendingChanges()}>
+              <Save size={15} /><span>保存版本</span>
+            </button>
+            <button className="header-button discard-version" aria-label="放弃未保存修改"
+              title="放弃所有待保存修改"
+              disabled={!!busy}
+              onClick={() => window.confirm("放弃所有尚未保存的设计修改？") && void state.discardPendingChanges()}>
+              <X size={15} /><span>放弃</span>
+            </button>
+          </>}
           <button
             aria-label="新建项目"
             title="新建项目"
@@ -3078,7 +3152,7 @@ export default function App() {
               aria-label="导出设计文件"
               title="导出设计文件"
               className="header-export"
-              disabled={!project || !!busy}
+            disabled={!project || !!busy || pendingCount > 0}
               onClick={() => setExportOpen(!exportOpen)}
             >
               <Download size={14} />
@@ -3175,7 +3249,7 @@ export default function App() {
           </button>
           <i />
           <button
-            disabled={!project || !!busy}
+            disabled={!project || !!busy || pendingCount > 0}
             onClick={() => {
               setInspector("checks");
               void state.tool("run_manufacturing_checks", {}, "执行结构检查");
@@ -3394,8 +3468,27 @@ export default function App() {
               <button aria-label="切换零件拖动" title="选择零件后拖动预览平移"
                 disabled={!selectedInstance || !!busy || (currentRole === "viewer" && !state.user.is_admin)}
                 className={transformMode === "translate" ? "active" : ""}
-                onClick={() => setTransformMode((mode) => mode === "translate" ? "select" : "translate")}>
+                onClick={() => {
+                  setTopologySelectionMode(false);
+                  setTransformMode((mode) => mode === "translate" ? "select" : "translate");
+                }}>
                 <Move3D size={15} /><span>拖动定位</span>
+              </button>
+              <button aria-label="切换 B-rep 面边定位" title="选择当前设计修订中的精确 B-rep 面或边"
+                aria-pressed={topologySelectionMode}
+                disabled={!project?.geometry?.parts.some((part) => part.topology_refs.length > 0)}
+                className={topologySelectionMode ? "active" : ""}
+                onClick={() => {
+                  setTopologySelectionMode((mode) => !mode);
+                  setTransformMode("select");
+                }}>
+                <span>面/边定位</span>
+              </button>
+              <button aria-label="标注选中的 B-rep 面或边" title="将已选中的当前修订 B-rep 面/边用于图纸位置标注"
+                disabled={!selectedTopology?.reference.selectable || selectedTopology.designVersion !== project?.current_version
+                  || !canEditProject || pendingCount > 0}
+                onClick={() => { setTopologySelectionMode(false); setDialog("drawing"); }}>
+                <span>标注面/边</span>
               </button>
               <button
                 aria-label="切换剖切视图"
@@ -3492,7 +3585,8 @@ export default function App() {
               </div>
             </div>
           </div>
-          <Viewport view={view} transformMode={transformMode} />
+          <Viewport view={view} transformMode={transformMode} topologySelectionMode={topologySelectionMode}
+            onTopologySelect={setSelectedTopology} />
         </section>
         <aside className="inspector-panel">
           <div className="panel-tabs">
@@ -3916,7 +4010,8 @@ export default function App() {
         <AgentConfig onClose={() => setDialog(null)} onMode={setAgentMode} />
       )}
       {dialog === "access" && <AccessManager onClose={() => setDialog(null)} />}
-      {dialog === "drawing" && project && <DrawingAnnotationsDialog project={project} onClose={() => setDialog(null)} />}
+      {dialog === "drawing" && project && <DrawingAnnotationsDialog project={project} topologySelection={selectedTopology}
+        onClose={() => setDialog(null)} />}
     </div>
   );
 }

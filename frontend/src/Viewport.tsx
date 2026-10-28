@@ -3,7 +3,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { Box, Layers3, MousePointer2, Plus, RotateCcw } from "lucide-react";
 import { useDesign } from "./store";
-import type { Feature, Geometry, Pose, StaticField } from "./schema";
+import type { BrepReference, Feature, Geometry, Pose, StaticField } from "./schema";
 import { createSectionCap } from "./section-cap";
 const emptyIds: string[] = [];
 export type ViewOptions = {
@@ -30,14 +30,24 @@ export const initialView: ViewOptions = {
   bbox: false,
   dimensions: true,
 };
+export type TopologySelection = {
+  designVersion: number;
+  partId: string;
+  partName: string;
+  reference: BrepReference;
+};
 export default function Viewport({
   view,
   preview,
   transformMode = "select",
+  topologySelectionMode = false,
+  onTopologySelect,
 }: {
   view: ViewOptions;
   preview?: { geometry: Geometry; features: Feature[]; name: string };
   transformMode?: "select" | "translate";
+  topologySelectionMode?: boolean;
+  onTopologySelect?: (selection: TopologySelection | null) => void;
 }) {
   const container = useRef<HTMLDivElement>(null);
   const project = useDesign((s) => s.project),
@@ -71,6 +81,11 @@ export default function Viewport({
     view: string;
   } | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const [selectedTopology, setSelectedTopology] = useState<TopologySelection | null>(null);
+  useEffect(() => {
+    setSelectedTopology(null);
+    onTopologySelect?.(null);
+  }, [project?.id, geometry?.design_version]);
   useEffect(() => {
     if (!container.current || !geometry) return;
     const host = container.current;
@@ -159,6 +174,7 @@ export default function Viewport({
       scene.add(axes);
     }
     const meshes: THREE.Mesh[] = [];
+    const topologyEdges: THREE.LineSegments[] = [];
     const selectedPartId = selected;
     const visibleStaticField: StaticField | null = !preview && staticField && staticRun?.status === "completed"
       && staticRun.design_version === geometry.design_version && staticField.design_version === geometry.design_version
@@ -232,7 +248,21 @@ export default function Viewport({
           clippingPlanes: view.clip ? [plane] : [],
         }),
       );
+      edges.visible = !topologySelectionMode;
       mesh.add(edges);
+      if (topologySelectionMode && part.mesh.edge_segments.length) {
+        const edgeGeometry = new THREE.BufferGeometry();
+        edgeGeometry.setAttribute("position", new THREE.Float32BufferAttribute(part.mesh.edge_segments, 3));
+        const edgeOverlay = new THREE.LineSegments(edgeGeometry, new THREE.LineBasicMaterial({
+          color: 0x426d89, transparent: true, opacity: 0.9,
+          clippingPlanes: view.clip ? [plane] : [],
+        }));
+        edgeOverlay.position.z = mesh.position.z;
+        edgeOverlay.userData.partId = part.part_id;
+        edgeOverlay.userData.referenceIndices = part.mesh.edge_reference_indices;
+        scene.add(edgeOverlay);
+        topologyEdges.push(edgeOverlay);
+      }
       if (view.bbox) {
         const box = new THREE.Box3(
           new THREE.Vector3(...part.bbox.min),
@@ -278,10 +308,14 @@ export default function Viewport({
       pointer.set(((event.clientX - rect.left) / rect.width) * 2 - 1,
         (-(event.clientY - rect.top) / rect.height) * 2 + 1);
       raycaster.setFromCamera(pointer, camera);
+      const viewHeight = camera instanceof THREE.OrthographicCamera
+        ? (camera.top - camera.bottom) / camera.zoom
+        : 2 * camera.position.distanceTo(controls.target) * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+      raycaster.params.Line.threshold = Math.max(viewHeight / Math.max(rect.height, 1) * 5, 0.02);
     };
     const pointerDown = (event: PointerEvent) => {
       down = [event.clientX, event.clientY];
-      if (preview || transformMode !== "translate" || !selectedPartId || event.button !== 0) return;
+      if (preview || topologySelectionMode || transformMode !== "translate" || !selectedPartId || event.button !== 0) return;
       const instance = project?.instances.find((item) => item.instance_id === selectedPartId);
       if (!instance) return;
       rayFor(event);
@@ -345,6 +379,34 @@ export default function Viewport({
       )
         return;
       rayFor(event);
+      if (topologySelectionMode) {
+        const visible = (hit: THREE.Intersection) => !view.clip || plane.distanceToPoint(hit.point) >= 0;
+        const edgeHit = raycaster.intersectObjects(topologyEdges, false).find(visible);
+        if (edgeHit) {
+          const edgeObject = edgeHit.object as THREE.LineSegments;
+          const part = geometry.parts.find((item) => item.part_id === edgeObject.userData.partId);
+          const segment = Math.floor((edgeHit.index ?? -1) / 2);
+          const referenceIndex = edgeObject.userData.referenceIndices?.[segment];
+          const reference = part?.topology_refs[referenceIndex];
+          const selection = reference ? {
+            designVersion: geometry.design_version, partId: part.part_id, partName: part.name, reference,
+          } : null;
+          setSelectedTopology(selection);
+          onTopologySelect?.(selection);
+          return;
+        }
+        const faceHit = raycaster.intersectObjects(meshes, false).find(visible);
+        const faceObject = faceHit?.object as THREE.Mesh | undefined;
+        const part = geometry.parts.find((item) => item.part_id === faceObject?.userData.partId);
+        const referenceIndex = part?.mesh.triangle_reference_indices[faceHit?.faceIndex ?? -1];
+        const reference = referenceIndex === undefined ? undefined : part?.topology_refs[referenceIndex];
+        const selection = reference ? {
+          designVersion: geometry.design_version, partId: part!.part_id, partName: part!.name, reference,
+        } : null;
+        setSelectedTopology(selection);
+        onTopologySelect?.(selection);
+        return;
+      }
       const hits = raycaster
         .intersectObjects(meshes, false)
         .filter((h) => !view.clip || plane.distanceToPoint(h.point) >= 0);
@@ -396,7 +458,7 @@ export default function Viewport({
       renderer.domElement.removeEventListener("pointercancel", pointerCancel, true);
       renderer.domElement.remove();
     };
-  }, [geometry, selected, hidden, select, view, features, preview, transformMode, project,
+  }, [geometry, selected, hidden, select, view, features, preview, transformMode, project, topologySelectionMode,
     staticField, staticRun?.status, staticRun?.design_version]);
   const dims = geometry?.bounding_box.max.map(
     (n, i) => n - geometry.bounding_box.min[i],
@@ -426,6 +488,20 @@ export default function Viewport({
         />
         {geometry?.exact.valid ? "精确 B-rep · 内核已验证" : "等待精确几何"}
       </div>
+      {topologySelectionMode && !preview && (
+        <div className="topology-selection-panel" role="status" aria-live="polite">
+          <strong>面 / 边定位 · v{geometry?.design_version ?? "—"}</strong>
+          {selectedTopology ? <>
+            <span>{selectedTopology.partName} · {selectedTopology.reference.kind === "face" ? "面" : "边"} · {selectedTopology.reference.geometry_type}</span>
+            <span>参考点：{selectedTopology.reference.point_mm.map((value) => value.toFixed(3)).join(", ")} mm</span>
+            {selectedTopology.reference.area_mm2 != null && <span>面积：{selectedTopology.reference.area_mm2.toFixed(3)} mm²</span>}
+            {selectedTopology.reference.length_mm != null && <span>长度：{selectedTopology.reference.length_mm.toFixed(3)} mm</span>}
+            <code>{selectedTopology.reference.reference_id}</code>
+            {!selectedTopology.reference.selectable && <small>该签名对应多个 B-rep 子形状，不能安全地唯一引用。</small>}
+          </> : <span>点击实体面或边以查看当前修订的 B-rep 引用。</span>}
+          <small>引用绑定 v{geometry?.design_version ?? "—"}；设计修订变化后必须重新选取。</small>
+        </div>
+      )}
       {!geometry && !busy && (
         <div className="viewport-empty">
           <div className="empty-symbol">
@@ -478,7 +554,7 @@ export default function Viewport({
         </div>
       </div>
       <div className="viewport-hint">
-        <MousePointer2 size={12} /> 左键旋转 / 选择 <span>·</span> 右键平移{" "}
+        <MousePointer2 size={12} /> {topologySelectionMode ? "左键选取精确 B-rep 面 / 边" : "左键旋转 / 选择"} <span>·</span> 右键平移{" "}
         <span>·</span> 滚轮缩放
       </div>
       {busy && !preview && (

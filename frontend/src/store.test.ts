@@ -5,7 +5,7 @@ vi.mock("./api", async (original) => ({
   download: vi.fn(),
   importJson: vi.fn(),
 }));
-import { request, importJson } from "./api";
+import { request, importJson, VersionConflictError } from "./api";
 import { useDesign } from "./store";
 import { projectFixture } from "./schema.fixture";
 import type { Project } from "./schema";
@@ -57,6 +57,10 @@ beforeEach(() => {
     optimization: null,
     undoStack: [],
     redoStack: [],
+    pendingChanges: [],
+    pendingProjectId: null,
+    pendingBaseVersion: null,
+    pendingIdempotencyKey: null,
   });
 });
 describe("transactional editor state", () => {
@@ -127,19 +131,24 @@ describe("transactional editor state", () => {
       drawing_sha256: drawingSha256, tolerance_mm: 0.2, confirmed: true,
     });
   });
-  it("keeps the last valid design when a geometry modification fails", async () => {
+  it("stages an edit without advancing the saved version and keeps it after a failed save", async () => {
     mockedRequest.mockRejectedValue(new Error("几何失败：实体无效"));
-    await useDesign.getState().tool("update_feature_parameters", {
+    const staged = await useDesign.getState().tool("update_feature_parameters", {
       feature_id: "shell",
       parameters: { wall_thickness: 99 },
     });
+    expect(staged).toMatchObject({ pending: true, count: 1 });
+    expect(mockedRequest).not.toHaveBeenCalled();
     expect(useDesign.getState().project?.current_version).toBe(1);
     expect(
       useDesign.getState().project?.features[0].parameters.wall_thickness,
     ).toBe(2);
     expect(useDesign.getState().busy).toBeNull();
     expect(useDesign.getState().undoStack).toEqual([]);
+    expect(useDesign.getState().error).toBeNull();
+    await useDesign.getState().savePendingChanges();
     expect(useDesign.getState().error).toContain("实体无效");
+    expect(useDesign.getState().pendingChanges).toHaveLength(1);
   });
   it("rejects a successful HTTP response containing an old mesh", async () => {
     const invalid = version(2, 2.4);
@@ -149,8 +158,64 @@ describe("transactional editor state", () => {
       feature_id: "shell",
       parameters: { wall_thickness: 2.4 },
     });
+    await useDesign.getState().savePendingChanges();
     expect(useDesign.getState().project?.current_version).toBe(1);
     expect(useDesign.getState().error).toContain("几何结果与设计版本不同");
+    expect(useDesign.getState().pendingChanges).toHaveLength(1);
+  });
+  it("commits several staged editor changes as one version", async () => {
+    const committed = version(2, 2.4);
+    mockedRequest.mockImplementation(async (path) => {
+      if (path.endsWith("/versions")) return [{ version: 2, created_at: committed.created_at, message: "手动保存" }];
+      if (path.endsWith("/operations")) return [];
+      if (path === "/projects") return [{ id: committed.id, name: committed.name, current_version: 2, role: "owner" }];
+      if (path.endsWith("/tools")) return { project: committed, result: { version: 2, replayed: false } };
+      throw new Error(`Unexpected ${path}`);
+    });
+    await useDesign.getState().tool("update_feature_parameters", {
+      feature_id: "shell", parameters: { wall_thickness: 2.4 },
+    });
+    await useDesign.getState().tool("update_design_brief", { request_text: "增加安装孔" });
+    expect(useDesign.getState().project?.current_version).toBe(1);
+    expect(useDesign.getState().pendingChanges).toHaveLength(2);
+
+    await expect(useDesign.getState().savePendingChanges()).resolves.toBe(true);
+    const call = mockedRequest.mock.calls.find(([path]) => path.endsWith("/tools"));
+    const body = JSON.parse(String(call?.[1]?.body));
+    expect(body.tool).toBe("apply_design_changes");
+    expect(body.expected_version).toBe(1);
+    expect(body.arguments.changes).toEqual([
+      { tool: "update_feature_parameters", arguments: { feature_id: "shell", parameters: { wall_thickness: 2.4 } } },
+      { tool: "update_design_brief", arguments: { request_text: "增加安装孔" } },
+    ]);
+    expect(useDesign.getState().project?.current_version).toBe(2);
+    expect(useDesign.getState().pendingChanges).toEqual([]);
+  });
+  it("loads the new base version after a save conflict while keeping the draft", async () => {
+    const latest = version(2, 2.1);
+    mockedRequest.mockImplementation(async (path) => {
+      if (path.endsWith("/tools")) throw new VersionConflictError("版本已在其他操作中更新");
+      if (path === `/projects/${latest.id}`) return latest;
+      if (path.endsWith("/versions")) return [{ version: 2, created_at: latest.created_at, message: "另一位编辑者的修改" }];
+      if (path.endsWith("/operations")) return [];
+      if (path === "/projects") return [{ id: latest.id, name: latest.name, current_version: 2, role: "owner" }];
+      throw new Error(`Unexpected ${path}`);
+    });
+    await useDesign.getState().tool("update_design_brief", { request_text: "增加安装孔" });
+
+    await expect(useDesign.getState().savePendingChanges()).resolves.toBe(false);
+    expect(useDesign.getState().project?.current_version).toBe(2);
+    expect(useDesign.getState().pendingBaseVersion).toBe(1);
+    expect(useDesign.getState().pendingChanges).toHaveLength(1);
+    expect(useDesign.getState().error).toContain("版本已在其他操作中更新");
+  });
+  it("does not run saved-version checks while editor changes are pending", async () => {
+    await useDesign.getState().tool("update_design_brief", { request_text: "增加安装孔" });
+    await useDesign.getState().tool("run_manufacturing_checks");
+
+    expect(mockedRequest).not.toHaveBeenCalled();
+    expect(useDesign.getState().pendingChanges).toHaveLength(1);
+    expect(useDesign.getState().error).toContain("运行方案搜索或检查");
   });
   it("undoes and redoes by restoring snapshots using the latest expected version", async () => {
     const writes: Record<string, unknown>[] = [];
@@ -185,6 +250,7 @@ describe("transactional editor state", () => {
       feature_id: "shell",
       parameters: { wall_thickness: 2.4 },
     });
+    await useDesign.getState().savePendingChanges();
     expect(useDesign.getState().undoStack).toEqual([1]);
     await useDesign.getState().undo();
     expect(

@@ -2631,6 +2631,10 @@ def test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf(tmp_pa
     with TestClient(create_app(tmp_path)) as client:
         login(client)
         project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
+        version_one_refs = {part["part_id"]: {item["reference_id"] for item in part["topology_refs"]}
+                            for part in project["geometry"]["parts"]}
+        assert all(item["design_version"] == 1 for part in project["geometry"]["parts"]
+                   for item in part["topology_refs"])
         shell = next(item for item in project["features"] if item["type"] == "shell")
         source_reference = "引用依据" * 30
         assert len(source_reference) == 120
@@ -2647,6 +2651,15 @@ def test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf(tmp_pa
         project = response.json()
         assert project["current_version"] == 2
         assert project["geometry"]["design_version"] == 2
+        version_two_refs = {part["part_id"]: {item["reference_id"] for item in part["topology_refs"]}
+                            for part in project["geometry"]["parts"]}
+        assert all(item["design_version"] == 2 for part in project["geometry"]["parts"]
+                   for item in part["topology_refs"])
+        assert all(version_one_refs[part_id].isdisjoint(references)
+                   for part_id, references in version_two_refs.items())
+        historical_refs = {part["part_id"]: {item["reference_id"] for item in part["topology_refs"]}
+                           for part in client.get(f"/api/v1/projects/{project['id']}/versions/1").json()["geometry"]["parts"]}
+        assert historical_refs == version_one_refs
         assert project["schema_version"] == "1.0"
         floor_annotation = {
             "annotation_id": "floor-tolerance", "feature_id": shell["feature_id"],
@@ -2661,9 +2674,17 @@ def test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf(tmp_pa
         project = response.json()
         assert project["current_version"] == 3
         assert project["geometry"]["design_version"] == 3
+        version_three_refs = {part["part_id"]: {item["reference_id"] for item in part["topology_refs"]}
+                              for part in project["geometry"]["parts"]}
+        assert all(item["design_version"] == 3 for part in project["geometry"]["parts"]
+                   for item in part["topology_refs"])
+        assert all(version_two_refs[part_id].isdisjoint(references)
+                   for part_id, references in version_three_refs.items())
         assert project["drawing_annotations"] == [
-            {**annotation, "sketch_id": None, "constraint_id": None},
-            {**floor_annotation, "sketch_id": None, "constraint_id": None},
+            {**annotation, "sketch_id": None, "constraint_id": None,
+             "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None},
+            {**floor_annotation, "sketch_id": None, "constraint_id": None,
+             "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None},
         ]
         store = client.app.state.service.store
         step_path = store.artifact_dir(project["id"], 3) / "model.step"
@@ -2725,7 +2746,10 @@ def test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf(tmp_pa
         assert response.status_code == 200
         assert response.json()["drawing_annotations"] == [{**floor_annotation,
                                                              "sketch_id": None,
-                                                             "constraint_id": None}]
+                                                             "constraint_id": None,
+                                                             "brep_part_id": None,
+                                                             "brep_reference_id": None,
+                                                             "brep_design_version": None}]
         assert response.json()["current_version"] == 4
 
 

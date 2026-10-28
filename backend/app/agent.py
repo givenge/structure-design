@@ -323,7 +323,8 @@ async def run_agent(service, project_id, expected_version, message, resume=False
 只有当用户在对话中明确表示不再需要某个组件、且 delete_feature schema 列出了该组件 ID 时，才可删除该组件；不得删除其他特征、伪造用户确认或绕过工具。最多8轮、16次工具调用。用中文简洁报告修改、检查结果和未解决问题。"""
     tool_schemas = []
     for name, schema in TOOL_ARGUMENTS.items():
-        if name in ("delete_feature", "delete_part_instance", "set_parameter_locks", "update_part_manufacturing"):
+        if name in ("delete_feature", "delete_part_instance", "set_parameter_locks", "update_part_manufacturing",
+                    "add_drawing_annotation", "delete_drawing_annotation"):
             if name != "delete_feature" or not authorized_component_deletions:
                 continue
         parameters = schema.model_json_schema()

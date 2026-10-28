@@ -5,10 +5,11 @@ import subprocess
 
 import cadquery as cq
 import pytest
+from pydantic import ValidationError
 from fastapi.testclient import TestClient
 
-from app.domain import Datum, Project
-from app.drawing import _drawing_annotation_rows, _step_dimension_annotations
+from app.domain import Datum, DrawingAnnotation, Project, brep_reference_id
+from app.drawing import _drawing_annotation_rows, _step_dimension_annotations, create_drawing_pdf
 from app.main import create_app
 from auth_helpers import login
 
@@ -25,7 +26,7 @@ GDT_CASES = (
 def gdt_project(tmp_path):
     with TestClient(create_app(tmp_path)) as client:
         login(client)
-        created = client.post("/api/v1/projects", json={"name": "GD&T acceptance"})
+        created = client.post("/api/v1/projects", json={"name": "GD&T acceptance", "template_id": "enclosure"})
         assert created.status_code == 200, created.text
         project = created.json()
         url = f"/api/v1/projects/{project['id']}"
@@ -40,7 +41,7 @@ def gdt_project(tmp_path):
                 )
             ]},
         })
-        assert response.status_code == 200, (symbol, response.text)
+        assert response.status_code == 200, response.text
         yield client, url, response.json()["project"]
 
 
@@ -60,8 +61,134 @@ def _add_gdt_annotations(client, url, project):
         assert project["current_version"] == project["geometry"]["design_version"] == version + 1
         assert project["drawing_annotations"][-1] == {
             **annotation, "source_reference": source_reference, "sketch_id": None, "constraint_id": None,
+            "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None,
         }
     return project
+
+
+def test_manual_save_batches_geometry_and_drawing_changes_into_one_revision(tmp_path):
+    with TestClient(create_app(tmp_path)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
+        url = f"/api/v1/projects/{project['id']}"
+        response = client.post(f"{url}/tools", json={
+            "tool": "apply_design_changes", "expected_version": 1,
+            "arguments": {"idempotency_key": "manual-save-once", "changes": [
+                {"tool": "update_feature_parameters", "arguments": {
+                    "feature_id": "shell", "parameters": {"wall_thickness": 2.4},
+                }},
+                {"tool": "add_drawing_annotation", "arguments": {"annotation": {
+                    "annotation_id": "manual-wall-tolerance", "feature_id": "shell",
+                    "parameter": "wall_thickness", "kind": "linear", "value": 0.1,
+                    "symbol": None, "datum_ids": [], "source_kind": "user_instruction",
+                    "source_reference": "用户手动输入",
+                }}},
+            ]},
+        })
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        assert project["current_version"] == project["geometry"]["design_version"] == 2
+        assert project["features"][0]["parameters"]["wall_thickness"] == 2.4
+        assert [item["annotation_id"] for item in project["drawing_annotations"]] == ["manual-wall-tolerance"]
+        assert {item["version"] for item in client.get(f"{url}/versions").json()} == {1, 2}
+        assert client.get(f"{url}/versions/1").json()["drawing_annotations"] == []
+        step_path = client.app.state.service.store.artifact_dir(project["id"], 2) / "model.step"
+        shape = cq.importers.importStep(str(step_path)).val()
+        assert shape.isValid() and shape.Volume() == pytest.approx(project["geometry"]["exact"]["volume_mm3"])
+        response = client.post(f"{url}/tools", json={
+            "tool": "apply_design_changes", "expected_version": 2,
+            "arguments": {"idempotency_key": "manual-save-metadata", "changes": [
+                {"tool": "set_parameter_locks", "arguments": {
+                    "feature_id": "shell", "parameters": ["wall_thickness"], "locked": True,
+                }},
+                {"tool": "delete_drawing_annotation", "arguments": {"annotation_id": "manual-wall-tolerance"}},
+            ]},
+        })
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        assert project["current_version"] == project["geometry"]["design_version"] == 3
+        assert project["locked_parameters"] == ["shell.wall_thickness"]
+        assert project["drawing_annotations"] == []
+        assert project["geometry"]["exact"]["volume_mm3"] == pytest.approx(shape.Volume())
+
+
+def test_brep_position_annotation_projects_same_revision_and_goes_stale_after_recompute(tmp_path):
+    with TestClient(create_app(tmp_path)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
+        url = f"/api/v1/projects/{project['id']}"
+        part = next(item for item in project["geometry"]["parts"]
+                    if item["kind"] == "manufactured" and any(ref["kind"] == "face" and ref["selectable"]
+                                                                  for ref in item["topology_refs"]))
+        reference = next(item for item in part["topology_refs"] if item["kind"] == "face" and item["selectable"])
+        annotation = {
+            "annotation_id": "brep-position", "brep_part_id": part["part_id"],
+            "brep_reference_id": reference["reference_id"], "brep_design_version": 1,
+            "kind": "linear", "value": 0.1, "symbol": None, "datum_ids": [],
+            "source_kind": "user_instruction", "source_reference": "用户指定的面位置公差",
+        }
+        ambiguous = Project.model_validate(project).model_copy(deep=True)
+        ambiguous_part = next(item for item in ambiguous.geometry["parts"] if item["part_id"] == part["part_id"])
+        ambiguous_reference = next(item for item in ambiguous_part["topology_refs"]
+                                    if item["reference_id"] == reference["reference_id"])
+        ambiguous_reference["selectable"] = False
+        ambiguous.drawing_annotations.append(DrawingAnnotation.model_validate(annotation))
+        with pytest.raises(ValidationError, match="unique selectable current-revision reference"):
+            Project.model_validate(ambiguous.model_dump())
+        candidate = Project.model_validate(project).model_copy(deep=True)
+        candidate.drawing_annotations.append(DrawingAnnotation.model_validate(annotation))
+        Project.model_validate(candidate.model_dump())
+        response = client.post(f"{url}/tools", json={
+            "tool": "apply_design_changes", "expected_version": 1,
+            "arguments": {"idempotency_key": "brep-annotation-save", "changes": [
+                {"tool": "add_drawing_annotation", "arguments": {"annotation": annotation}},
+            ]},
+        })
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        saved_annotation = project["drawing_annotations"][0]
+        saved_part = next(item for item in project["geometry"]["parts"] if item["part_id"] == part["part_id"])
+        saved_reference = next(item for item in saved_part["topology_refs"]
+                               if item["reference_id"] == saved_annotation["brep_reference_id"])
+        assert project["current_version"] == saved_annotation["brep_design_version"] == saved_reference["design_version"] == 2
+        assert saved_annotation["brep_reference_id"] != reference["reference_id"]
+
+        step_path = client.app.state.service.store.artifact_dir(project["id"], 2) / "model.step"
+        step = cq.importers.importStep(str(step_path)).val()
+        pages, statuses = _step_dimension_annotations(project, step)
+        assert len(pages) == 1
+        assert statuses["brep-position"] == "同版 STEP 唯一映射，已生成位置引线"
+        pdf = create_drawing_pdf(project, step_path, hashlib.sha256(step_path.read_bytes()).hexdigest(), None, None, None)
+        assert pdf.startswith(b"%PDF")
+        pdf_path = tmp_path / "brep-position.pdf"
+        pdf_path.write_bytes(pdf)
+        if shutil.which("pdftotext"):
+            pdf_text = subprocess.run([shutil.which("pdftotext"), "-layout", str(pdf_path), "-"],
+                                      capture_output=True, text=True, check=True).stdout
+            assert "目标参考坐标" in pdf_text and saved_annotation["brep_reference_id"] in pdf_text
+
+        response = client.post(f"{url}/tools", json={
+            "tool": "apply_design_changes", "expected_version": 2,
+            "arguments": {"idempotency_key": "brep-annotation-geometry-change", "changes": [
+                {"tool": "update_feature_parameters", "arguments": {
+                    "feature_id": "shell", "parameters": {"wall_thickness": 2.4},
+                }},
+            ]},
+        })
+        assert response.status_code == 200, response.text
+        changed = response.json()["project"]
+        assert changed["current_version"] == 3
+        assert changed["drawing_annotations"][0]["brep_design_version"] == 2
+        changed_step_path = client.app.state.service.store.artifact_dir(project["id"], 3) / "model.step"
+        changed_step = cq.importers.importStep(str(changed_step_path)).val()
+        stale_pages, stale_statuses = _step_dimension_annotations(changed, changed_step)
+        assert stale_pages == []
+        assert "旧修订 v2" in stale_statuses["brep-position"]
+        historical = client.app.state.service.store.load(project["id"], 2).model_dump(mode="json")
+        historical_step_path = client.app.state.service.store.artifact_dir(project["id"], 2) / "model.step"
+        historical_step = cq.importers.importStep(str(historical_step_path)).val()
+        historical_pages, _ = _step_dimension_annotations(historical, historical_step)
+        assert len(historical_pages) == 1
 
 
 def test_four_gdt_symbols_preserve_named_datum_order_sources_and_real_step(gdt_project):
@@ -100,6 +227,11 @@ def test_gdt_rejects_bad_units_sources_and_datum_references_without_committing(g
                              status="invalid", invalid_reason="验收模拟：来源已失效"))
     snapshot.current_version += 1
     snapshot.geometry["design_version"] = snapshot.current_version
+    for part in snapshot.geometry["parts"]:
+        for reference in part["topology_refs"]:
+            reference["design_version"] = snapshot.current_version
+            reference["reference_id"] = brep_reference_id(
+                snapshot.current_version, part["part_id"], reference["kind"], reference["fingerprint"])
     for check in snapshot.checks:
         check["design_version"] = snapshot.current_version
     snapshot = Project.model_validate(snapshot.model_dump())

@@ -118,6 +118,9 @@ const meshSchema = z
   .object({
     vertices: z.array(number).min(9),
     triangles: z.array(z.number().int().nonnegative()).min(3),
+    triangle_reference_indices: z.array(z.number().int().nonnegative()).default([]),
+    edge_segments: z.array(number).default([]),
+    edge_reference_indices: z.array(z.number().int().nonnegative()).default([]),
   })
   .superRefine((mesh, ctx) => {
     if (
@@ -129,7 +132,30 @@ const meshSchema = z
         code: z.ZodIssueCode.custom,
         message: "CAD 网格索引或坐标无效",
       });
+    if (mesh.triangle_reference_indices.length
+      && mesh.triangle_reference_indices.length !== mesh.triangles.length / 3)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["triangle_reference_indices"], message: "面引用数必须与三角面数量一致" });
+    if (mesh.edge_segments.length % 6 || mesh.edge_reference_indices.length !== mesh.edge_segments.length / 6)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["edge_reference_indices"], message: "边引用数必须与线段数量一致" });
   });
+export const brepReferenceSchema = z.object({
+  reference_id: z.string().regex(/^brep_[a-f0-9]{64}$/),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  design_version: z.number().int().positive(),
+  kind: z.enum(["face", "edge"]),
+  geometry_type: z.string().min(1).max(32),
+  point_mm: point,
+  normal: point.nullable().optional(),
+  area_mm2: number.nonnegative().nullable().optional(),
+  length_mm: number.nonnegative().nullable().optional(),
+  selectable: z.boolean(),
+}).strict().superRefine((reference, ctx) => {
+  if (reference.kind === "face" && (reference.area_mm2 == null || reference.length_mm != null))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "面引用必须包含面积" });
+  if (reference.kind === "edge" && (reference.length_mm == null || reference.area_mm2 != null || reference.normal != null))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "边引用必须包含长度" });
+});
+export type BrepReference = z.infer<typeof brepReferenceSchema>;
 export const partSchema = z.object({
   part_id: z.string(),
   feature_ids: z.array(z.string()),
@@ -138,9 +164,20 @@ export const partSchema = z.object({
   bbox: box,
   local_bbox: box.nullable().optional(),
   mesh: meshSchema,
+  topology_refs: z.array(brepReferenceSchema).max(200_000).default([]),
   volume_mm3: number.optional(),
   solid_count: z.number().int().nonnegative().default(1),
   mass_properties: massPropertiesSchema.nullable().default(null),
+}).superRefine((part, ctx) => {
+  const ids = new Set(part.topology_refs.map((reference) => reference.reference_id));
+  if (ids.size !== part.topology_refs.length)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["topology_refs"], message: "B-rep 引用标识不能重复" });
+  const validReference = (index: number, kind: "face" | "edge") =>
+    part.topology_refs[index]?.kind === kind;
+  if (part.mesh.triangle_reference_indices.some((index) => !validReference(index, "face")))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["mesh", "triangle_reference_indices"], message: "三角面必须引用本零件的 B-rep 面" });
+  if (part.mesh.edge_reference_indices.some((index) => !validReference(index, "edge")))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["mesh", "edge_reference_indices"], message: "显示边必须引用本零件的 B-rep 边" });
 });
 export type Part = z.infer<typeof partSchema>;
 export const geometrySchema = z.object({
@@ -374,6 +411,9 @@ export const drawingAnnotationSchema = z.object({
   parameter: z.string().min(1).max(100).regex(/^[A-Za-z0-9_]+$/).nullable().optional(),
   sketch_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/).nullable().optional(),
   constraint_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/).nullable().optional(),
+  brep_part_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/).nullable().optional(),
+  brep_reference_id: z.string().regex(/^brep_[a-f0-9]{64}$/).nullable().optional(),
+  brep_design_version: z.number().int().positive().nullable().optional(),
   kind: z.enum(["linear", "angular", "geometric"]),
   value: number.positive().max(1000),
   symbol: z.enum(["flatness", "parallelism", "perpendicularity", "position"]).nullable(),
@@ -383,9 +423,13 @@ export const drawingAnnotationSchema = z.object({
 }).strict().superRefine((annotation, ctx) => {
   const featureTarget = !!annotation.feature_id && !!annotation.parameter;
   const sketchTarget = !!annotation.sketch_id && !!annotation.constraint_id;
-  if (featureTarget === sketchTarget || (!!annotation.feature_id !== !!annotation.parameter)
-    || (!!annotation.sketch_id !== !!annotation.constraint_id))
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "必须且只能引用一个特征参数或草图约束" });
+  const brepTarget = !!annotation.brep_part_id && !!annotation.brep_reference_id && !!annotation.brep_design_version;
+  if (Number(featureTarget) + Number(sketchTarget) + Number(brepTarget) !== 1
+    || (!!annotation.feature_id !== !!annotation.parameter)
+    || (!!annotation.sketch_id !== !!annotation.constraint_id)
+    || (!!annotation.brep_part_id !== !!annotation.brep_reference_id)
+    || (!!annotation.brep_part_id !== !!annotation.brep_design_version))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "必须且只能引用一个特征参数、草图约束或 B-rep 面/边" });
   if (sketchTarget && ((annotation.kind !== "linear" && annotation.kind !== "angular")
     || annotation.symbol !== null || annotation.datum_ids.length > 0))
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "草图尺寸约束只支持线性或角度公差" });
@@ -449,6 +493,10 @@ export const projectSchema = z
         path: ["geometry", "design_version"],
         message: "几何结果与设计版本不同，已拒绝显示过期模型",
       });
+    if (project.geometry?.parts.some((part) => part.topology_refs.some(
+      (reference) => reference.design_version !== project.current_version,
+    )))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["geometry", "parts"], message: "B-rep 面/边引用与当前设计版本不同" });
     if (project.geometry && [project.geometry.flat_pattern, project.geometry.fdm_print].some(
       (output) => output !== undefined && output.design_version !== project.current_version,
     ))
@@ -494,12 +542,27 @@ export const projectSchema = z
     if (new Set(ids).size !== ids.length)
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "重复的特征标识" });
     const annotationTargets = project.drawing_annotations.map((item) =>
-      JSON.stringify([item.feature_id ? "feature" : "sketch", item.feature_id ?? item.sketch_id,
-        item.parameter ?? item.constraint_id, item.kind, item.symbol, item.datum_ids]));
+      JSON.stringify([item.brep_reference_id ? "brep" : item.feature_id ? "feature" : "sketch",
+        item.brep_part_id ?? item.feature_id ?? item.sketch_id,
+        item.brep_reference_id ?? item.parameter ?? item.constraint_id, item.kind, item.symbol, item.datum_ids]));
     const sketchIds = new Set(project.sketches.map((item) => item.sketch_id));
     const featureSketchReferences = new Map(project.features.flatMap((feature) =>
       typeof feature.parameters.sketch_id === "string" ? [[feature.parameters.sketch_id, feature.feature_id] as const] : []));
     const invalidAnnotationTarget = project.drawing_annotations.some((item) => {
+      if (item.brep_reference_id) {
+        if (!item.brep_part_id || !item.brep_design_version || item.brep_design_version > project.current_version) return true;
+        if (item.kind === "geometric" && item.datum_ids.length) {
+          const instance = project.instances.find((entry) => entry.instance_id === item.brep_part_id);
+          const definition = project.part_definitions.find((entry) => entry.definition_id === instance?.definition_id
+            || entry.source_part_id === item.brep_part_id);
+          if (!definition || !item.datum_ids.every((datumId) => definition.datums.some((datum) =>
+            datum.datum_id === datumId && datum.status === "valid"))) return true;
+        }
+        if (item.brep_design_version < project.current_version) return false;
+        const reference = project.geometry?.parts.find((part) => part.part_id === item.brep_part_id)
+          ?.topology_refs.find((entry) => entry.reference_id === item.brep_reference_id);
+        return !reference || reference.design_version !== project.current_version || !reference.selectable;
+      }
       if (item.feature_id) return !ids.includes(item.feature_id);
       const sketch = project.sketches.find((entry) => entry.sketch_id === item.sketch_id);
       const constraint = sketch?.constraints.find((entry) => entry.constraint_id === item.constraint_id);
@@ -568,7 +631,8 @@ export const projectSchema = z
     if (new Set(project.drawing_annotations.map((item) => item.annotation_id)).size !== project.drawing_annotations.length
       || new Set(annotationTargets).size !== annotationTargets.length
       || invalidAnnotationTarget
-      || project.drawing_annotations.some((item) => !item.feature_id && (!item.sketch_id || !sketchIds.has(item.sketch_id)
+      || project.drawing_annotations.some((item) => !item.feature_id && !item.brep_reference_id
+        && (!item.sketch_id || !sketchIds.has(item.sketch_id)
         || !featureSketchReferences.has(item.sketch_id))))
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["drawing_annotations"], message: "图纸标注标识重复或引用不存在的目标" });
     const definitions = new Map(project.part_definitions.map((part) => [part.definition_id, part]));

@@ -297,6 +297,26 @@ button.danger {
   background: transparent;
   color: #fff;
 }
+.header-button.save-version {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid #7699ae;
+  border-radius: 4px;
+  color: #244a62;
+  background: #d4e5ed;
+}
+.header-button.save-version:not(:disabled):hover {
+  color: #183b52;
+  background: #e6f0f4;
+}
+.header-button.discard-version {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: #bdc9d2;
+}
 .header-export {
   color: #eef5fa;
   background: #365b75;
@@ -722,6 +742,39 @@ button.danger {
   font-size: 9px;
   color: #758c99;
   pointer-events: none;
+}
+.topology-selection-panel {
+  position: absolute;
+  top: 76px;
+  right: 23px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: min(390px, calc(100% - 46px));
+  max-height: 42%;
+  overflow: auto;
+  padding: 10px 12px;
+  color: #607889;
+  background: #f1f5f7e8;
+  border: 1px solid #d3dfe6;
+  border-radius: 5px;
+  font-size: 10px;
+  line-height: 1.5;
+  pointer-events: auto;
+}
+.topology-selection-panel strong {
+  color: #426b86;
+  font-size: 11px;
+  font-weight: 600;
+}
+.topology-selection-panel code {
+  overflow-wrap: anywhere;
+  font: 8px "IBM Plex Mono", monospace;
+  color: #8195a2;
+}
+.topology-selection-panel small {
+  color: #92a1ab;
+  font-size: 8px;
 }
 .viewport-bottom {
   position: absolute;
