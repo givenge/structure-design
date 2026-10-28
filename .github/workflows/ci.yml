@@ -33,3 +33,7 @@ jobs:
         run: make test
       - name: Build frontend
         run: make build
+      - name: Install Chromium for browser smoke
+        run: cd frontend && npx playwright install --with-deps chromium
+      - name: Run browser critical flow
+        run: npm run test:e2e --prefix frontend
