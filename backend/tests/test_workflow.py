@@ -26,7 +26,7 @@ def test_real_edit_check_rollback_export_restore_and_agent(tmp_path):
     data = tmp_path / "project-store"
     with TestClient(create_app(data)) as client:
         login(client)
-        response = client.post("/api/v1/projects", json={"name": "工程闭环回归"})
+        response = client.post("/api/v1/projects", json={"name": "工程闭环回归", "template_id": "enclosure"})
         assert response.status_code == 200, response.text
         project = response.json()
         project_id = project["id"]

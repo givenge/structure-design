@@ -63,7 +63,7 @@ def test_expired_session_is_deleted_and_rejected(client):
 
 def test_projects_roles_apply_to_current_project_resources(client):
     admin = login(client)
-    project = client.post("/api/v1/projects", json={"name": "权限测试工程"}).json()
+    project = client.post("/api/v1/projects", json={"name": "权限测试工程", "template_id": "enclosure"}).json()
     project_url = f"/api/v1/projects/{project['id']}"
     editor = create_account(client, "editor")
     viewer = create_account(client, "viewer")

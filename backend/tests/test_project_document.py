@@ -113,7 +113,7 @@ def _assert_bom(client, source_bom, imported):
 def test_parametric_json_roundtrip_rebuilds_selected_revision_without_changing_source(tmp_path, version):
     with TestClient(create_app(tmp_path / "data", build=build_geometry)) as client:
         login(client)
-        created = client.post("/api/v1/projects", json={"name": "JSON 参数项目"})
+        created = client.post("/api/v1/projects", json={"name": "JSON 参数项目", "template_id": "enclosure"})
         assert created.status_code == 200, created.text
         original = created.json()
         changed = _tool(client, original["id"], "update_feature_parameters", 1,
