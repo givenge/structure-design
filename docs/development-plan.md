@@ -5,14 +5,14 @@
 ## 当前接续点
 
 - 最新接续（2026-10-28）：编辑器现用手动保存：参数/特征/草图/装配/工艺/基准与关节/图纸标注先暂存，顶部“保存版本”用一次 `apply_design_changes` 统一校验并提交一个修订，几何编辑最多真实 CAD 重算一次。失败保留草稿；版本冲突会加载最新项目并保留草稿，提示先放弃再按新基准重做。待保存期间禁用导出、分析、候选搜索和结构检查。AI 持久任务按通过验证的写入步骤提交；导入、历史恢复和候选应用仍是明确事务。P7.6 已完成并勾选：唯一当前修订 B-rep 面/边可保存为图纸位置标注；PDF 仅在同版 STEP 唯一匹配时显示参考坐标引线；元数据修订会重签引用，几何变化后保留旧修订来源索引并需重选，历史版本保持原目标。
-- 尚未完成：P8.1–P8.4 均未通过最终验收，health 继续返回 `production_validated=false`。x86_64 测试机锁定求解器、静力 API、隔离库备份恢复和 `/dev/sda2` ext4 独立卷迁移已通过；`structure-design-chrono-test` active，根卷旧目录和迁移前备份保留回滚，`/dev/sda3` 未改动。公开 Ubuntu ARM64 主部署仍使用根卷且无适配求解器。P8.2 的五任务/双真实 Chrono、取消/超时/崩溃、断线/重启状态与防重复已有实测证据，清单仍待审计。P8.3 GitHub Actions 第三轮 `40641469244` 已通过（467 passed、1 skipped、1 warning；18 solver baselines；160 frontend；生产构建成功）；新增 Playwright 首次管理员登录→创建实体项目→下载 STEP/PDF 浏览器流程本机 **1 passed**，带新 E2E 的完整云端 CI 待推送后确认。P8.4 同版综合流程已完成：四工艺、铰链机构和静力调用真实 CAD/Chrono/CalculiX，STEP/BOM/STL/DXF/PDF/JSON及 field 下载与摘要校验通过；报告真实保留 `molding.direct_pull=fail`、轨迹 `near`，不能视为产品工程合格。现有5任务资源样本偏简单，完整综合任务的5项目并发资源/排队曲线仍待测。入口/React/Zod初始 JS 共564.05 kB / gzip约164.91 kB，Three.js chunk 508.45 kB 延迟加载。B-rep 六位小数指纹仍仅在当前修订内有效。
+- 尚未完成：P8.1 与 P8.3 未通过最终验收，health 继续返回 `production_validated=false`。x86_64 测试机锁定求解器、静力 API、隔离库备份恢复和独立卷均有实测；本次按用户授权重建 `/dev/sda2` ext4 并挂回原路径，服务 active，但其测试库已清空、`setup_required=true`，回滚归档放在根卷 evidence；`/dev/sda3` 未改动。P8.2 五个真实 Chrono 任务、双槽、取消/超时/崩溃、断线/重启与防重复证据齐全，已验收。P8.3 的 `40646991315` 成功：467 backend passed、1 skipped、1 warning；18 solver baselines、160 frontend、生产构建和 Playwright 浏览器流程均通过；唯一跳过是因 runner 缺 `pdftotext` 而未执行的 GD&T PDF 文本读回。CI 已补装 `poppler-utils`，需等新一轮通过后验收。P8.4 同版四工艺/机构/静力交付与 1/2/5 个综合项目资源曲线已完成，已验收；模型结果仍如实包含 `molding.direct_pull=fail`、轨迹 `near` 和未验证项，不构成产品工程合格。剩余 P8.1 阻塞是公开 Ubuntu ARM64 主部署仍使用根卷，且尚未安装并验证 ARM64 求解器。入口/React/Zod 初始 JS 共564.05 kB / gzip约164.91 kB，Three.js chunk 508.45 kB 延迟加载。B-rep 六位小数指纹仍仅在当前修订内有效。
 - 本次 Chrono 部署与验证（2026-10-28）：Debian 12 x86_64 测试主机按 Linux-64 锁安装 PyChrono 10.0.0 `py312h98ab86c_0`；力/力矩、四连杆、曲柄滑块、过约束与奇异机构基线通过。隔离 `TestClient` 项目用真实 `run_chrono` 子进程完成版本绑定和结果持久化。后端 systemd 服务已启用，监听 `127.0.0.1:3017`；测试数据目录为0700。详细结果见 `docs/validation.md`；此项不代表 P8.1 或完整 P8 验收通过。
 - 本次前端部署与管理员验证（2026-10-28）：同一 systemd 服务通过 host-only `deploy_app.py` 从 `frontend/dist` 提供 UI，API 使用同源 `/api/v1`。前端生产构建成功；资源和 health 返回200；新建 `admin` 管理员后，在浏览器登录并加载工作台，控制台无错误。未创建项目或其他测试数据，管理员凭据只回报给用户、不写入仓库。
-- 本次 P8 验证（2026-10-28）：新增同一修订上的四工艺混合装配、驱动铰链、真实静力网格/CalculiX/field 文件和工程交付下载链路验证；浏览器关键流程 Playwright 本机通过，更新后 CI 待确认。P8.1 受公开 Ubuntu ARM64 求解器及独立卷限制；P8.4 仍缺完整综合负载的5项目资源/排队曲线。详情见 `docs/validation.md`。
+- 本次 P8 验证（2026-10-28）：GitHub Actions 第四轮的 Playwright 浏览器流程成功；后续检查发现 GD&T PDF 文本读回因 runner 缺 `pdftotext` 而跳过，workflow 已补装 `poppler-utils`，新 CI 待推送。P8.2 任务可靠性和 P8.4 综合项目 1/2/5 并发资源曲线完成验收。用户授权后将 x86_64 测试机 `/dev/sda2` 重新格式化并挂载，旧测试库已外置归档；新库等待管理员初始化。P8.1 仍受公开 Ubuntu ARM64 求解器及独立卷限制。详情见 `docs/validation.md`。
 - 完整 `make test build` → **466 backend passed /1 Starlette-httpx 弃用提醒 /888.44s、18 solver baseline passed、160 frontend passed /6 files**；构建成功（1.47s）：入口 JS **566.36 kB /gzip 164.93 kB**，延迟加载视口 chunk **524.86 kB /gzip 134.60 kB**，CSS **42.29 kB /gzip 9.81 kB**。Rollup 仍提示两个 JS chunk >500 kB。
 - 修改入口：`backend/app/domain.py`/`service.py` 的标注契约、唯一引用验证和元数据修订重签；`backend/app/drawing.py` 的 STEP 指纹唯一映射与 PDF 坐标引线；`frontend/src/schema.ts`、`Viewport.tsx`、`App.tsx` 的选取及暂存入口；`api.ts`/`store.ts` 的手动保存和冲突保护。README、架构、契约、验收矩阵和验证记录同步更新。B-rep PDF 页已用 Poppler 100 dpi 渲染检查。
-- 运行/环境：P7.6 已部署到 Ubuntu；浏览器验收使用临时隔离 `DESIGN_DATA_DIR`，完成 B-rep 面/边点击、标注暂存/保存与 PDF 导出后清理测试项目；`.local-data/` 未访问或修改。Chrono 与前端测试部署在独立 Debian x86_64 主机，systemd 仅监听 loopback；数据目录为0700。当前 `admin` 账户已创建，前端登录成功，项目列表仍为空。P8.1–P8.4 的其他证据与阻塞见验证记录；`production_validated=false` 保持。
-- 下一条可直接执行动作：推送新增 Playwright 浏览器流程并等待对应 GitHub Actions；以已通过的集成工程构建5个隔离项目，测量五个并发综合流程的排队、CPU和RSS曲线；调查公开 ARM64 可锁定求解器与独立数据卷。主部署迁移与求解器架构未验收前，不勾选 P8.1 或将 health 的 `production_validated` 改为 true。
+- 运行/环境：P7.6 已部署到 Ubuntu；浏览器验收使用临时隔离 `DESIGN_DATA_DIR`，完成 B-rep 面/边点击、标注暂存/保存与 PDF 导出后清理测试项目；`.local-data/` 未访问或修改。Chrono 与前端测试部署在独立 Debian x86_64 主机，systemd 仅监听 loopback；其 `/dev/sda2` 已重新格式化为 ext4 并挂载到私有数据卷，服务 active、health 200；数据库为空且 `setup_required=true`，管理员需重新初始化。回滚归档在该机 `/var/lib/structure-design-chrono-test/evidence/data-volume-pre-wipe-20261028.tar.gz`。公开 Ubuntu 上的既有服务与管理员未改。`production_validated=false` 保持。
+- 下一条可直接执行动作：推送 `poppler-utils` CI 依赖并确认 PDF 文本读回未跳过；再在公开 Ubuntu ARM64 主机建立独立求解器环境，验证可复现的 Chrono/Gmsh/CalculiX 锁、真实数值基线及服务 API，并解决独立私有数据卷。P8.1 未验收前不把 health 的 `production_validated` 改为 true。
 
 - 本次文件附件解析（2026-10-27）：设计助手支持 multipart 上传常见参数文档和图片；后端提取 PDF/Word/PowerPoint/Excel/CSV/JSON/YAML/XML/TXT/Markdown/HTML 文本并保留页/表格/单元格等来源，图片作为视觉输入传给配置的远程模型。请求体、文件数/大小、图片像素和 Office 压缩包均有限制；附件按不可信资料处理，临时文件在持久任务暂停时保留、终态清理。扫描 PDF OCR 和旧版 Office 格式未支持，STEP 继续使用专用导入接口。
 - 本次验证：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py backend/tests/test_attachments.py backend/tests/test_tasks.py` → **30 passed /1 Starlette-httpx 弃用提醒**；`cd frontend && npm test -- --run` → **154 passed /6 files**；`cd frontend && npm run build` 成功（保留既有 Zod 注释和 >500 kB chunk 提醒）；`git diff --check` 通过。未运行完整 `make test`。
@@ -253,11 +253,11 @@
 ### P8 私有部署与发布（依赖 P1–P7全部对应功能验收）
 
 - [ ] **P8.1 Linux部署**：TLS、私有卷、秘密配置、固定运行环境、迁移/备份恢复、无显示器CPU运行。
-- [ ] **P8.2 任务可靠性**：5活跃任务/2重计算槽，真实取消/超时、进程崩溃隔离、断网/重启恢复、不重复提交。
-- [ ] **P8.3 自动化全流程**：浏览器关键流程、CI、越权与旧数据迁移、真实几何文件回读。
-- [ ] **P8.4 性能与发布验收**：在声明硬件/样件规模下测排队与资源，优化视口/包体；四工艺+机构+静力完整交付，无成功占位。
+- [x] **P8.2 任务可靠性**：五个真实 Chrono 任务同时提交、双重计算槽；真实取消/超时、进程崩溃隔离、断线/重启状态恢复与重复请求拒绝均有实测，详见 `docs/validation.md`。
+- [ ] **P8.3 自动化全流程**：GitHub Actions 完整测试/构建/Playwright 浏览器关键流程已通过；runner 缺少 `pdftotext` 时跳过 GD&T PDF 文本读回，CI 已补装 `poppler-utils`，待新一轮无跳过验证，详见 `docs/validation.md`。
+- [x] **P8.4 性能与发布验收**：同版四工艺+机构+静力完整交付以及 1/2/5 项目并发下的排队和资源曲线完成；报告保留真实失败/未验证状态，未伪报产品工程合格，详见 `docs/validation.md`。
 
-P8 验收进度（2026-10-28）：公开 Ubuntu 24.04 ARM64 的 TLS、loopback、权限和56文件备份恢复已实查；x86_64 测试机锁定求解器、Gmsh→CalculiX 基线、静力 API、隔离库备份恢复及 `/dev/sda2` ext4 独立卷迁移通过。公开 Ubuntu 主部署仍无适用的 Linux-64 Chrono/Gmsh/CalculiX且使用根卷，因此 P8.1 不勾选。P8.2 五项目/五任务双真实 Chrono 槽、取消/超时/崩溃、断线/重启状态与防重复均有证据。P8.3 Actions 第三轮通过；新增浏览器流程本机通过，更新后 CI 未运行。P8.4 同版综合样件实际完成四工艺、驱动铰链、静力求解和实体交付文件导出；geometry 与 STEP 回读5 solids有效，但直抽检查 `fail`、轨迹 `near` 如实保留。简化5任务小样本和综合版本资源曲线尚缺。所有 P8 清单保持 `[ ]`，health 的 `production_validated=false` 保持；详见 `docs/validation.md`。
+P8 验收进度（2026-10-28）：P8.1 仍未完成：x86_64 测试机独立卷、锁定求解器、静力 API 和备份恢复通过；公开 Ubuntu ARM64 主部署尚缺经验证的 ARM64 求解器环境与独立数据卷。本次将测试机 `/dev/sda2` 重建为 ext4 并挂回原路径，测试服务数据库已清空，`setup_required=true`，可从根卷私有归档恢复。P8.2 五个真实 Chrono 分析任务、两个并发槽、取消/超时/崩溃、断线/重启状态及防重复已通过。P8.3 Actions 第四轮 `40646991315` 的 467 backend、18 solver、160 frontend、生产构建及浏览器流程均通过，但一个依赖 Poppler 的 PDF 文本读回测试被跳过；workflow 已增加 `poppler-utils`，新一轮待确认。P8.4 同版四工艺、驱动铰链、静力和交付文件有效；1/2/5 项目资源曲线均完成，且模型 `molding.direct_pull=fail`、轨迹 `near` 和未验证项保持原状。P8.2、P8.4 已勾选；P8.1、P8.3 保持 `[ ]`，health `production_validated=false`；详见 `docs/validation.md`。
 
 ## 4. 统一验收门槛
 
