@@ -18,18 +18,6 @@ export type ViewOptions = {
   bbox: boolean;
   dimensions: boolean;
 };
-export const initialView: ViewOptions = {
-  projection: "orthographic",
-  preset: "iso",
-  reset: 0,
-  grid: true,
-  axes: true,
-  clip: false,
-  explode: true,
-  opacity: 1,
-  bbox: false,
-  dimensions: true,
-};
 export type TopologySelection = {
   designVersion: number;
   partId: string;

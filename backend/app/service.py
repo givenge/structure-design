@@ -264,12 +264,12 @@ class DesignService:
     def __init__(self, store: Store, build=None):
         self.store = store
         self.build = build
-        self.executor = None if build else ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
+        self.executor = None if build else ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context("spawn"))
         self.worker_id = str(uuid4())
         self.worker_task = None
         self.work_available = asyncio.Event()
         self.analysis_tasks: dict[str, asyncio.Task] = {}
-        self.analysis_slot = asyncio.Semaphore(1)
+        self.analysis_slot = asyncio.Semaphore(2)
 
     async def close(self):
         runs = list(self.analysis_tasks.items())

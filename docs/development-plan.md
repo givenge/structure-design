@@ -5,13 +5,14 @@
 ## 当前接续点
 
 - 最新接续（2026-10-28）：编辑器现用手动保存：参数/特征/草图/装配/工艺/基准与关节/图纸标注先暂存，顶部“保存版本”用一次 `apply_design_changes` 统一校验并提交一个修订，几何编辑最多真实 CAD 重算一次。失败保留草稿；版本冲突会加载最新项目并保留草稿，提示先放弃再按新基准重做。待保存期间禁用导出、分析、候选搜索和结构检查。AI 持久任务按通过验证的写入步骤提交；导入、历史恢复和候选应用仍是明确事务。P7.6 已完成并勾选：唯一当前修订 B-rep 面/边可保存为图纸位置标注；PDF 仅在同版 STEP 唯一匹配时显示参考坐标引线；元数据修订会重签引用，几何变化后保留旧修订来源索引并需重选，历史版本保持原目标。
-- 尚未完成：P8.1–P8.4 均未通过最终验收，health 继续返回 `production_validated=false`。P8.1 原 Ubuntu ARM64 部署仍没有 Linux-64 Chrono/Gmsh/CalculiX 运行环境或独立数据挂载卷；新增的 Debian 12 x86_64 隔离测试主机已通过锁定 PyChrono 的数值、机构和应用 API 冒烟，但 Gmsh/CalculiX 与独立数据盘备份恢复未验。P8.2 的五项目排队通过隔离冒烟，但两槽并行与真实进程故障注入未验；P8.3 缺 CI 工作流；P8.4 仅有小型壳体 CAD 样本，不能代表发布性能。B-rep 六位小数指纹仍仅用于当前修订，不跨修订自动重绑定；部署前保存的旧几何需重建后才有引用目录。
+- 尚未完成：P8.1–P8.4 均未通过最终验收，health 继续返回 `production_validated=false`。Debian 12 x86_64 测试机的锁定 Gmsh→CalculiX 数值基线、隔离服务库备份恢复和真实静力 HTTP→CAD→Gmsh→CalculiX 流程已通过；数据目录仍在根文件系统，原 Ubuntu ARM64 仍没有适用的 Linux-64 求解器。P8.2 已将共享分析槽与 CAD 进程池扩至2，并通过并发/真实进程取消、超时、崩溃隔离回归，待测试机双真实 Chrono 和服务主进程重启验证。P8.3 已加入 GitHub Actions 工作流，待云端运行成功；P8.4 延迟加载 Three.js 后入口包为566.36 kB（gzip 164.93 kB），仍高于500 kB提醒阈值；发布规模性能/综合样件尚未验收。B-rep 六位小数指纹仍仅用于当前修订，不跨修订自动重绑定；部署前保存的旧几何需重建后才有引用目录。
 - 本次 Chrono 部署与验证（2026-10-28）：Debian 12 x86_64 测试主机按 Linux-64 锁安装 PyChrono 10.0.0 `py312h98ab86c_0`；力/力矩、四连杆、曲柄滑块、过约束与奇异机构基线通过。隔离 `TestClient` 项目用真实 `run_chrono` 子进程完成版本绑定和结果持久化。后端 systemd 服务已启用，监听 `127.0.0.1:3017`；测试数据目录为0700。详细结果见 `docs/validation.md`；此项不代表 P8.1 或完整 P8 验收通过。
 - 本次前端部署与管理员验证（2026-10-28）：同一 systemd 服务通过 host-only `deploy_app.py` 从 `frontend/dist` 提供 UI，API 使用同源 `/api/v1`。前端生产构建成功；资源和 health 返回200；新建 `admin` 管理员后，在浏览器登录并加载工作台，控制台无错误。未创建项目或其他测试数据，管理员凭据只回报给用户、不写入仓库。
-- 本次 P8 验证：修正3个旧测试以显式使用外壳模板后，完整 `make test` → **464 backend passed /1 Starlette-httpx 弃用提醒 /881.73s、18 solver baseline passed、160 frontend passed /6 files**；`cd frontend && npm run build` → 成功（1.53s，JS 1,092.59 kB /gzip 299.50 kB，保留 >500 kB 提醒）。P7.6 定向测试 **9 passed**，Ubuntu headless CAD **1 passed**，远端小样本三次性能/内存测量通过。`git diff --check` 通过。
+- 本次 P8 验证（2026-10-28）：Linux x86_64 无显示器 Gmsh→CalculiX 拉杆基线、真实静力 API、私有备份校验/新目录恢复通过；分析槽扩大为2并新增真实子进程取消/超时/崩溃隔离回归。P8.1 仍受根文件系统数据卷与 Ubuntu ARM64 求解器架构限制；P8.2 待双真实 Chrono 和服务重启验证；P8.3 GitHub Actions 已加入但待云端通过；P8.4 延迟加载视口后入口 JS 减半，仍待发布规模验证。详情见 `docs/validation.md`。
+- 完整 `make test build` → **466 backend passed /1 Starlette-httpx 弃用提醒 /888.44s、18 solver baseline passed、160 frontend passed /6 files**；构建成功（1.47s）：入口 JS **566.36 kB /gzip 164.93 kB**，延迟加载视口 chunk **524.86 kB /gzip 134.60 kB**，CSS **42.29 kB /gzip 9.81 kB**。Rollup 仍提示两个 JS chunk >500 kB。
 - 修改入口：`backend/app/domain.py`/`service.py` 的标注契约、唯一引用验证和元数据修订重签；`backend/app/drawing.py` 的 STEP 指纹唯一映射与 PDF 坐标引线；`frontend/src/schema.ts`、`Viewport.tsx`、`App.tsx` 的选取及暂存入口；`api.ts`/`store.ts` 的手动保存和冲突保护。README、架构、契约、验收矩阵和验证记录同步更新。B-rep PDF 页已用 Poppler 100 dpi 渲染检查。
 - 运行/环境：P7.6 已部署到 Ubuntu；浏览器验收使用临时隔离 `DESIGN_DATA_DIR`，完成 B-rep 面/边点击、标注暂存/保存与 PDF 导出后清理测试项目；`.local-data/` 未访问或修改。Chrono 与前端测试部署在独立 Debian x86_64 主机，systemd 仅监听 loopback；数据目录为0700。当前 `admin` 账户已创建，前端登录成功，项目列表仍为空。P8.1–P8.4 的其他证据与阻塞见验证记录；`production_validated=false` 保持。
-- 下一条可直接执行动作：在隔离 Linux x86_64 主机补验锁定的 Gmsh/CalculiX 和独立数据盘备份恢复；随后实现/验证双重计算槽与真实取消、超时/崩溃恢复，加入 CI，并对五任务/四工艺/机构/静力样件做完整性能验收。不得仅凭当前冒烟结果打开 `production_validated`。
+- 下一条可直接执行动作：推送并等待 CI；在 Debian 测试机完成双真实 Chrono、5任务/2槽负载、静力环境 systemd 配置及服务强制重启恢复；随后测量发布样件性能并验证综合交付。独立数据卷与原 ARM64 求解器阻塞解除前不得勾选 P8.1，也不得将 health 的 `production_validated` 改为 true。
 
 - 本次文件附件解析（2026-10-27）：设计助手支持 multipart 上传常见参数文档和图片；后端提取 PDF/Word/PowerPoint/Excel/CSV/JSON/YAML/XML/TXT/Markdown/HTML 文本并保留页/表格/单元格等来源，图片作为视觉输入传给配置的远程模型。请求体、文件数/大小、图片像素和 Office 压缩包均有限制；附件按不可信资料处理，临时文件在持久任务暂停时保留、终态清理。扫描 PDF OCR 和旧版 Office 格式未支持，STEP 继续使用专用导入接口。
 - 本次验证：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py backend/tests/test_attachments.py backend/tests/test_tasks.py` → **30 passed /1 Starlette-httpx 弃用提醒**；`cd frontend && npm test -- --run` → **154 passed /6 files**；`cd frontend && npm run build` 成功（保留既有 Zod 注释和 >500 kB chunk 提醒）；`git diff --check` 通过。未运行完整 `make test`。
@@ -256,7 +257,7 @@
 - [ ] **P8.3 自动化全流程**：浏览器关键流程、CI、越权与旧数据迁移、真实几何文件回读。
 - [ ] **P8.4 性能与发布验收**：在声明硬件/样件规模下测排队与资源，优化视口/包体；四工艺+机构+静力完整交付，无成功占位。
 
-P8 验收进度（2026-10-28）：P8.1 的 TLS、loopback、私有权限、锁定依赖、56文件备份与全新目录恢复、无显示器 CAD 已实查；但 ARM64 主机缺少受支持的 Linux-64 Chrono/Gmsh/CalculiX 环境，且数据目录仍在根文件系统，故暂不勾选。P8.2 仅验证五项目排队和软件模拟的持久恢复；双槽并行及真实进程中断未验。P8.3 浏览器流程在临时隔离环境手动通过、越权/迁移/真实 CAD 回归通过，但仓库尚无 CI workflow。P8.4 只有默认外壳单样本基准，bundle 仍超 500 kB，不代表发布规模。所有 P8 项保持 `[ ]`，health 的 `production_validated=false` 保持；详见 `docs/validation.md` 的本轮记录。
+P8 验收进度（2026-10-28）：P8.1 的 TLS、loopback、私有权限、锁定依赖、Ubuntu ARM64 上的56文件备份恢复、无显示器 CAD，以及 Debian x86_64 的 Gmsh→CalculiX 数值基线、隔离服务库备份恢复和真实静力 API 闭环已实查；但原 ARM64 主机没有适用的 Linux-64 Chrono/Gmsh/CalculiX，测试机数据目录仍在根文件系统，故不勾选。P8.2 的五项目排队、软件模拟恢复、双槽回归、真实子进程取消/超时/崩溃隔离通过；待测试机双真实求解和应用进程强制重启。P8.3 浏览器流程在临时隔离环境手动通过、越权/迁移/真实 CAD 回归通过；GitHub Actions 工作流已加入，尚待云端通过。P8.4 视口已改为延迟加载，入口 JS 为566.36 kB（gzip 164.93 kB），仍缺发布规模性能曲线与四工艺+机构+静力综合交付。所有 P8 项保持 `[ ]`，health 的 `production_validated=false` 保持；详见 `docs/validation.md` 的本轮记录。
 
 ## 4. 统一验收门槛
 

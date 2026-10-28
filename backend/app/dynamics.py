@@ -366,6 +366,9 @@ def build_worker_input(project: Project, request: DynamicsRequest, run_id: str) 
             material_revisions)
 
 
+CHRONO_WORKER_TIMEOUT_S = 155
+
+
 async def _terminate(process: asyncio.subprocess.Process) -> None:
     if process.returncode is not None:
         return
@@ -402,7 +405,7 @@ async def run_chrono(directory: Path, payload: dict) -> DynamicsWorkerResult:
         process = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.PIPE,
                                                        stderr=asyncio.subprocess.PIPE, start_new_session=True)
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=155)
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=CHRONO_WORKER_TIMEOUT_S)
         except asyncio.TimeoutError:
             await _terminate(process)
             raise TimeoutError("Chrono worker exceeded the 155 second limit") from None

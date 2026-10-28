@@ -1,8 +1,10 @@
 """P6.1 current-version material, boundary and mesh input contract."""
+import asyncio
 import copy
 import hashlib
 import importlib.util
 import math
+import os
 from pathlib import Path
 import struct
 import time
@@ -18,7 +20,7 @@ from app.dynamics import (AnalysisRun, BodyState, DynamicsRequest, DynamicsSampl
 from app.materials import ManufacturingSettings, material_catalog
 from app.main import create_app
 from app.static_analysis import (StaticAnalysisRequest, StaticAnalysisResult, StaticBoundary, StaticLoadRegion,
-                                 StaticDynamicBinding, StaticDynamicsSnapshot, prepare_static_input)
+                                 StaticDynamicBinding, StaticDynamicsSnapshot, prepare_static_input, run_static)
 from app.static_loads import prepare_dynamic_static_loads
 from auth_helpers import login
 from test_domain_service import fake_geometry
@@ -134,6 +136,44 @@ def test_static_input_rejects_stale_cad_missing_material_and_unconfirmed_printed
         prepare_static_input(project(printed), request(), source())
     assert prepare_static_input(project(printed), request(confirmed=True), source())["material"][
         "isotropic_assumption_confirmed"] is True
+
+
+@pytest.mark.parametrize("mode", ["cancel", "timeout"])
+def test_static_worker_process_group_is_terminated(tmp_path, monkeypatch, mode):
+    pid_file = tmp_path / f"{mode}.pid"
+    runner = tmp_path / "static-runner"
+    runner.write_text('''#!/bin/sh
+printf '%s\\n' "$$" > "$STATIC_TEST_PID_FILE"
+exec sleep 30
+''')
+    runner.chmod(0o700)
+    monkeypatch.setenv("STRUCTURE_STATIC_PYTHON", str(runner))
+    monkeypatch.setenv("STRUCTURE_CALCULIX_CCX", "/bin/true")
+    monkeypatch.setenv("STATIC_TEST_PID_FILE", str(pid_file))
+    monkeypatch.setattr("app.static_analysis.platform.system", lambda: "Linux")
+    if mode == "timeout":
+        monkeypatch.setattr("app.static_analysis.STATIC_WORKER_TIMEOUT_S", 0.25)
+
+    async def exercise():
+        workdir = tmp_path / mode
+        workdir.mkdir(mode=0o700)
+        task = asyncio.create_task(run_static(workdir, {}))
+        deadline = time.monotonic() + 5
+        while not pid_file.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert pid_file.is_file()
+        pid = int(pid_file.read_text())
+        if mode == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(TimeoutError, match="155 second limit"):
+                await task
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    asyncio.run(exercise())
 
 
 def test_static_worker_rechecks_source_versions_loads_and_mesh_refinement():

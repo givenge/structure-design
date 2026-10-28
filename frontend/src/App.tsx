@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useEffect,
   useMemo,
   useRef,
@@ -50,7 +52,7 @@ import {
   X,
 } from "lucide-react";
 import { z } from "zod";
-import Viewport, { initialView, type TopologySelection, type ViewOptions } from "./Viewport";
+import type { TopologySelection, ViewOptions } from "./Viewport";
 import { useDesign } from "./store";
 import { loadMaterialCatalog, loadProcessCatalog, request } from "./api";
 import { sheetMetalBendDataSchema, type MaterialSnapshot, type ProcessCatalogEntry } from "./materials";
@@ -78,6 +80,19 @@ import {
   featureNames,
   type ParameterField,
 } from "./parameters";
+const Viewport = lazy(() => import("./Viewport"));
+const initialView: ViewOptions = {
+  projection: "orthographic",
+  preset: "iso",
+  reset: 0,
+  grid: true,
+  axes: true,
+  clip: false,
+  explode: true,
+  opacity: 1,
+  bbox: false,
+  dimensions: true,
+};
 function Modal({
   title,
   children,
@@ -2199,24 +2214,26 @@ function Candidates({ onClose }: { onClose: () => void }) {
             </div>
             <div className="candidate-details">
               {selected?.geometry && project.geometry && (
-                <div className="candidate-viewports">
-                  <Viewport
-                    view={comparisonView}
-                    preview={{
-                      geometry: project.geometry,
-                      features: project.features,
-                      name: `当前模型 · v${project.current_version}`,
-                    }}
-                  />
-                  <Viewport
-                    view={comparisonView}
-                    preview={{
-                      geometry: selected.geometry,
-                      features: project.features,
-                      name: `选中方案 · ${selected.candidate_id}`,
-                    }}
-                  />
-                </div>
+                <Suspense fallback={<div className="candidate-viewports" role="status"><span className="candidate-viewports-loading">加载三维视图…</span></div>}>
+                  <div className="candidate-viewports">
+                    <Viewport
+                      view={comparisonView}
+                      preview={{
+                        geometry: project.geometry,
+                        features: project.features,
+                        name: `当前模型 · v${project.current_version}`,
+                      }}
+                    />
+                    <Viewport
+                      view={comparisonView}
+                      preview={{
+                        geometry: selected.geometry,
+                        features: project.features,
+                        name: `选中方案 · ${selected.candidate_id}`,
+                      }}
+                    />
+                  </div>
+                </Suspense>
               )}
               {selected ? (
                 <>
@@ -3585,8 +3602,12 @@ export default function App() {
               </div>
             </div>
           </div>
-          <Viewport view={view} transformMode={transformMode} topologySelectionMode={topologySelectionMode}
-            onTopologySelect={setSelectedTopology} />
+          <div className="viewport-lazy-frame">
+            <Suspense fallback={<div className="viewport-lazy-fallback" role="status">加载三维视图…</div>}>
+              <Viewport view={view} transformMode={transformMode} topologySelectionMode={topologySelectionMode}
+                onTopologySelect={setSelectedTopology} />
+            </Suspense>
+          </div>
         </section>
         <aside className="inspector-panel">
           <div className="panel-tabs">

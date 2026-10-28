@@ -1,10 +1,12 @@
+import asyncio
+import os
 import pytest
 import time
 from fastapi.testclient import TestClient
 
 from app.domain import GeometryPart, MassProperties
 from app.cad import build_geometry
-from app.dynamics import DynamicsWorkerResult, body_in_si
+from app.dynamics import DynamicsWorkerResult, body_in_si, run_chrono
 from app.main import create_app
 from app.materials import material_catalog
 from auth_helpers import login
@@ -114,6 +116,111 @@ def test_dynamics_analysis_can_be_cancelled_and_is_persisted(tmp_path, monkeypat
         assert cancelled.json()["status"] == "cancelled"
         assert cancelled.json()["error"]["code"] == "cancelled"
         assert client.get(f"{url}/{run['run_id']}").json() == cancelled.json()
+
+
+def test_two_dynamics_analyses_use_both_compute_slots(tmp_path, monkeypatch):
+    active = maximum_active = 0
+
+    async def fake_chrono(directory, payload):
+        nonlocal active, maximum_active
+        active += 1
+        maximum_active = max(maximum_active, active)
+        try:
+            await asyncio.sleep(0.05)
+            bodies = [{
+                "instance_id": body["instance_id"], "position_m": body["center_of_mass_m"],
+                "velocity_m_s": [0, 0, 0], "acceleration_m_s2": payload["gravity_m_s2"],
+                "rotation_xyzw": [0, 0, 0, 1],
+                "angular_velocity_rad_s": [0, 0, 0], "angular_acceleration_rad_s2": [0, 0, 0],
+            } for body in payload["bodies"]]
+            return DynamicsWorkerResult(
+                protocol_version="1", solver="PyChrono 10.0.0", design_version=payload["design_version"],
+                samples=[{"time_s": time_s, "bodies": bodies,
+                          "joint_reactions": [], "spring_reactions": []}
+                         for time_s in (0, payload["duration_s"])],
+            )
+        finally:
+            active -= 1
+
+    async def clear_trajectory(self, project, version, run_id, samples, options):
+        from app.dynamics import TrajectoryCheck
+        end = samples[-1].time_s
+        return TrajectoryCheck(
+            status="clear", design_version=version, initial_time_s=0, final_time_s=end,
+            last_checked_time_s=end, solver_sample_count=len(samples), checked_sample_count=len(samples),
+            interpolated_sample_count=0, pair_count=0, pair_check_count=0,
+            clearance_threshold_mm=0.5, requested_surface_motion_mm=1,
+            maximum_surface_motion_mm=1, coverage_complete=True,
+            initial_penetrations=[], collisions=[], near_pairs=[],
+        )
+
+    monkeypatch.setattr("app.service.run_chrono", fake_chrono)
+    monkeypatch.setattr("app.service.DesignService._check_dynamics_trajectory", clear_trajectory)
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        projects = [client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
+                    for _ in range(2)]
+        submitted = [client.post(f"/api/v1/projects/{project['id']}/analyses/dynamics", json={
+            "expected_version": 1, "duration_s": 0.01, "time_step_s": 0.01,
+        }).json() for project in projects]
+        deadline = time.monotonic() + 5
+        while any(run["status"] == "running" for run in submitted) and time.monotonic() < deadline:
+            time.sleep(0.01)
+            submitted = [client.get(f"/api/v1/projects/{project['id']}/analyses/dynamics/{run['run_id']}").json()
+                         for project, run in zip(projects, submitted)]
+        assert [run["status"] for run in submitted] == ["completed", "completed"]
+        assert maximum_active == 2
+
+
+def test_chrono_workers_are_process_isolated_and_timeout_is_enforced(tmp_path, monkeypatch):
+    pid_file = tmp_path / "worker.pid"
+    runner = tmp_path / "chrono-runner"
+    runner.write_text('''#!/bin/sh
+input=
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--input" ]; then input=$2; break; fi
+  shift
+done
+case "$(cat "$input")" in *crash-run*) exit 23;; esac
+printf '%s\\n' "$$" > "$CHRONO_TEST_PID_FILE"
+exec sleep 30
+''')
+    runner.chmod(0o700)
+    monkeypatch.setenv("STRUCTURE_CHRONO_PYTHON", str(runner))
+    monkeypatch.setenv("CHRONO_TEST_PID_FILE", str(pid_file))
+
+    async def exercise():
+        sibling = asyncio.create_task(run_chrono(tmp_path, {"run_id": "sibling-run"}))
+        crashed = asyncio.create_task(run_chrono(tmp_path, {"run_id": "crash-run"}))
+        with pytest.raises(RuntimeError, match="status 23"):
+            await crashed
+        deadline = time.monotonic() + 5
+        while not pid_file.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert pid_file.is_file()
+        pid = int(pid_file.read_text())
+        os.kill(pid, 0)
+        sibling.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sibling
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+        timeout_pid = tmp_path / "timeout.pid"
+        monkeypatch.setenv("CHRONO_TEST_PID_FILE", str(timeout_pid))
+        monkeypatch.setattr("app.dynamics.CHRONO_WORKER_TIMEOUT_S", 0.25)
+        timed = asyncio.create_task(run_chrono(tmp_path, {"run_id": "timeout-run"}))
+        deadline = time.monotonic() + 5
+        while not timeout_pid.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert timeout_pid.is_file()
+        pid = int(timeout_pid.read_text())
+        with pytest.raises(TimeoutError, match="155 second limit"):
+            await timed
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    asyncio.run(exercise())
 
 
 def test_dynamics_rejects_coincident_linear_spring_anchors(tmp_path):

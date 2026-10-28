@@ -691,6 +691,17 @@ button.danger {
   flex: 1;
   overflow: hidden;
 }
+.viewport-lazy-frame {
+  position: relative;
+  min-height: 0;
+  flex: 1;
+}
+.viewport-lazy-fallback {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  color: #6d8698;
+}
 .viewport-canvas {
   position: absolute;
   inset: 0;
@@ -2871,6 +2882,12 @@ button.danger {
   height: 280px;
   gap: 12px;
   margin-bottom: 20px;
+}
+.candidate-viewports-loading {
+  grid-column: 1 / -1;
+  align-self: center;
+  justify-self: center;
+  color: #6d8698;
 }
 .candidate-viewports > .viewport-wrap {
   min-height: 280px;

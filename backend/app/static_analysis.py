@@ -384,6 +384,9 @@ def prepare_static_analysis(project: Project, request: StaticAnalysisRequest,
                                   {request.instance_id: payload["material"]["revision"]})
 
 
+STATIC_WORKER_TIMEOUT_S = 155
+
+
 async def _terminate(process):
     try:
         os.killpg(process.pid, signal.SIGTERM)
@@ -417,7 +420,7 @@ async def run_static(workdir: Path, payload: dict) -> StaticAnalysisResult:
     process = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.PIPE,
                                                    stderr=asyncio.subprocess.PIPE, start_new_session=True)
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=155)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=STATIC_WORKER_TIMEOUT_S)
     except asyncio.TimeoutError:
         await _terminate(process)
         raise TimeoutError("Static worker exceeded the 155 second limit") from None
