@@ -11,6 +11,7 @@ import math
 from pathlib import Path
 import platform
 import tempfile
+from threading import RLock
 
 import cadquery as cq
 import ezdxf
@@ -24,6 +25,8 @@ from OCP.STEPCAFControl import STEPCAFControl_Reader
 from OCP.TColStd import TColStd_SequenceOfAsciiString
 from OCP.TCollection import TCollection_ExtendedString
 from OCP.TDocStd import TDocStd_Document
+from OCP.TDF import TDF_Label
+from OCP.XCAFDoc import XCAFDoc_DocumentTool
 from OCP.gp import gp_Quaternion, gp_Trsf, gp_Vec
 
 from .domain import brep_reference_id
@@ -34,6 +37,7 @@ PROTOCOL_VERSION = "1"
 EPS = 1e-6
 _CACHE_LIMIT = 192
 _SHAPES: OrderedDict[str, cq.Shape] = OrderedDict()
+_STEP_IMPORT_LOCK = RLock()
 _STEP_MAX_FACES = 100_000
 _STEP_MAX_DEPTH = 32
 _TRAJECTORY_MAX_SUBDIVISIONS = 16
@@ -1058,7 +1062,7 @@ def _pose_location(pose: dict) -> cq.Location:
 
 
 def _read_step_assembly(path: str | Path, assumed_unit: str, source_name: str | None = None):
-    from cadquery.occ_impl.importers.assembly import _importDoc
+    from cadquery.occ_impl.importers import assembly as step_assembly_importer
 
     step_reader = STEPCAFControl_Reader()
     step_reader.SetColorMode(True)
@@ -1093,7 +1097,24 @@ def _read_step_assembly(path: str | Path, assumed_unit: str, source_name: str | 
     assembly_name = Path(source_name or path).stem[:100] or "导入装配"
     assembly = cq.Assembly(name=assembly_name)
     try:
-        _importDoc(document, assembly)
+        shape_tool = XCAFDoc_DocumentTool.ShapeTool_s(document.Main())
+        with _STEP_IMPORT_LOCK:
+            original_get_name = step_assembly_importer._get_name
+
+            def get_step_name(label):
+                name = original_get_name(label)
+                if name.isdecimal() and shape_tool.IsReference_s(label):
+                    referred = TDF_Label()
+                    if shape_tool.GetReferredShape_s(label, referred):
+                        return original_get_name(referred) or name
+                return name
+
+            # Linux OCCT may leave occurrence labels numeric while the referred product has its name.
+            step_assembly_importer._get_name = get_step_name
+            try:
+                step_assembly_importer._importDoc(document, assembly)
+            finally:
+                step_assembly_importer._get_name = original_get_name
     except ValueError as exc:
         if "does not contain an assembly" not in str(exc):
             raise
