@@ -11,7 +11,7 @@ import chrono_baseline
 import chrono_worker
 
 
-BUILD = chrono_baseline.BUILD
+BUILD = chrono_worker.BUILD
 DURATION = 0.1
 SPEED_DEG_S = 30.0
 IDENTITY = [0, 0, 0, 1]
@@ -138,15 +138,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if (platform.system(), platform.machine(), sys.version_info[:2]) != ("Linux", "x86_64", (3, 12)):
-        raise ValueError("Requires the locked Linux x86_64 / Python 3.12 Chrono runtime")
-    metadata = json.loads((Path(sys.prefix) / "conda-meta" / f"pychrono-10.0.0-{BUILD}.json").read_text())
-    if (metadata.get("name"), metadata.get("version"), metadata.get("build")) != ("pychrono", "10.0.0", BUILD):
-        raise ValueError("Unexpected PyChrono package version or build")
+    chrono_worker.validate_runtime()
     import pychrono.core as chrono
-
-    if not Path(chrono.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()):
-        raise ValueError("PyChrono was imported from outside the isolated environment")
+    chrono_worker.validate_module(chrono)
     force_coarse, force_fine = [chrono_baseline.simulate(chrono, dt) for dt in (0.001, 0.0005)]
     force_changes = {key: abs(force_coarse[key] / force_fine[key] - 1) for key in force_coarse["expected"]}
     if not all(math.isfinite(value) and value <= 0.02 for value in force_changes.values()):

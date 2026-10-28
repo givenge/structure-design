@@ -17,6 +17,26 @@ import static_mesh_worker
 
 
 class BaselineChecks(unittest.TestCase):
+    def test_chrono_runtime_builds_are_locked_by_architecture(self):
+        self.assertEqual(dynamics.build_for("x86_64"), "py312h98ab86c_0")
+        self.assertEqual(dynamics.build_for("aarch64"), "source-neoverse-n1-9faf13dd8f11")
+        with self.assertRaisesRegex(ValueError, "No locked PyChrono build"):
+            dynamics.build_for("arm64")
+        dynamics.validate_build_metadata("x86_64", "py312h98ab86c_0", {
+            "name": "pychrono", "version": "10.0.0", "build": "py312h98ab86c_0", "arch": "x86_64",
+        })
+        dynamics.validate_build_metadata("aarch64", "source-neoverse-n1-9faf13dd8f11", {
+            "name": "pychrono", "version": "10.0.0", "build": "source-neoverse-n1-9faf13dd8f11",
+            "architecture": "aarch64", "source_revision": "9faf13dd8f1128dd75ed233a9627027b0422c3f7",
+            "target_cpu": "neoverse-n1", "simd": "disabled",
+        })
+        with self.assertRaisesRegex(ValueError, "source-built PyChrono"):
+            dynamics.validate_build_metadata("aarch64", "source-neoverse-n1-9faf13dd8f11", {
+                "name": "pychrono", "version": "10.0.0", "build": "source-neoverse-n1-9faf13dd8f11",
+                "architecture": "aarch64", "source_revision": "wrong", "target_cpu": "neoverse-n1",
+                "simd": "disabled",
+            })
+
     def setUp(self):
         self.results = {"displacements": [[1, static.TRACTION * static.LENGTH / static.YOUNG, 0, 0]],
                         "forces": [[2, -static.TRACTION * static.WIDTH * static.HEIGHT, 0, 0]],

@@ -8,8 +8,43 @@ import platform
 import sys
 
 
-BUILD = "py312h98ab86c_0"
+BUILDS = {"x86_64": "py312h98ab86c_0", "aarch64": "source-neoverse-n1-9faf13dd8f11"}
+BUILD = BUILDS.get(platform.machine(), "unavailable")
 MAX_STEPS = 2_000
+
+
+def build_for(machine):
+    try:
+        return BUILDS[machine]
+    except KeyError:
+        raise ValueError(f"No locked PyChrono build for {machine}") from None
+
+
+def validate_build_metadata(machine, build, metadata):
+    architecture = metadata.get("arch") if machine == "x86_64" else metadata.get("architecture")
+    if (metadata.get("name"), metadata.get("version"), metadata.get("build"), architecture) != (
+            "pychrono", "10.0.0", build, machine):
+        raise ValueError("Unexpected PyChrono package version, build, or architecture")
+    if machine == "aarch64" and (metadata.get("source_revision") != "9faf13dd8f1128dd75ed233a9627027b0422c3f7"
+                                  or metadata.get("target_cpu") != "neoverse-n1" or metadata.get("simd") != "disabled"):
+        raise ValueError("Unexpected source-built PyChrono revision or target CPU configuration")
+
+
+def validate_runtime():
+    if platform.system() != "Linux" or sys.version_info[:2] != (3, 12):
+        raise ValueError("Requires the locked Linux / Python 3.12 Chrono runtime")
+    machine = platform.machine()
+    build = build_for(machine)
+    metadata_path = (Path(sys.prefix) / "conda-meta" / f"pychrono-10.0.0-{build}.json" if machine == "x86_64"
+                    else Path(sys.prefix) / "share/chrono/structure-design-build.json")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    validate_build_metadata(machine, build, metadata)
+    return build
+
+
+def validate_module(chrono):
+    if not Path(chrono.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()):
+        raise ValueError("PyChrono was imported from outside the isolated environment")
 
 
 def vector(chrono, values):
@@ -394,14 +429,11 @@ def main():
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if (platform.system(), platform.machine(), sys.version_info[:2]) != ("Linux", "x86_64", (3, 12)):
-        raise ValueError("Requires the locked Linux x86_64 / Python 3.12 Chrono runtime")
-    metadata = json.loads((Path(sys.prefix) / "conda-meta" / f"pychrono-10.0.0-{BUILD}.json").read_text())
-    if (metadata.get("name"), metadata.get("version"), metadata.get("build")) != ("pychrono", "10.0.0", BUILD):
-        raise ValueError("Unexpected PyChrono package version or build")
+    validate_runtime()
     data = json.loads(args.input.read_text(encoding="utf-8"))
     step_count = validate_input(data)
     import pychrono.core as chrono
+    validate_module(chrono)
 
     result = run(chrono, data, step_count)
     args.output.parent.mkdir(parents=True, exist_ok=True)

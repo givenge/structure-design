@@ -1,4 +1,4 @@
-"""Real PyChrono 10.0.0 force/torque baseline; Linux x86_64/Python 3.12 only."""
+"""Real PyChrono 10.0.0 force/torque baseline on a locked Linux/Python 3.12 runtime."""
 
 import argparse
 import json
@@ -7,8 +7,10 @@ from pathlib import Path
 import platform
 import sys
 
+import chrono_worker
 
-BUILD = "py312h98ab86c_0"
+
+BUILD = chrono_worker.BUILD
 MASS, INERTIA_Z, FORCE, TORQUE, DURATION = 2.0, 0.5, 6.0, 1.0, 1.0
 
 
@@ -50,15 +52,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="New result JSON; existing files are rejected")
     args = parser.parse_args()
-    if (platform.system(), platform.machine(), sys.version_info[:2]) != ("Linux", "x86_64", (3, 12)):
-        raise ValueError("Requires the isolated Linux x86_64 / Python 3.12 release environment; see docs/solver-baseline.md")
-    metadata = json.loads((Path(sys.prefix) / "conda-meta" / f"pychrono-10.0.0-{BUILD}.json").read_text())
-    if (metadata["name"], metadata["version"], metadata["build"]) != ("pychrono", "10.0.0", BUILD):
-        raise ValueError("Unexpected PyChrono package version/build")
+    chrono_worker.validate_runtime()
     import pychrono.core as chrono
-
-    if not Path(chrono.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()):
-        raise ValueError("PyChrono was imported from outside the isolated environment")
+    chrono_worker.validate_module(chrono)
     coarse, fine = [simulate(chrono, dt) for dt in (0.001, 0.0005)]
     changes = {key: abs(coarse[key] / fine[key] - 1) for key in coarse["expected"]}
     if not all(math.isfinite(value) and value <= 0.02 for value in changes.values()):

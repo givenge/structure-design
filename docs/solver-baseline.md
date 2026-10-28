@@ -6,6 +6,18 @@
 
 当前没有运行中的求解任务或容器；本轮启动的 Podman VM 已关闭。下一步可按开发计划推进领域/装配/分析接入，P5/P6 仍须单独完成关节、小角度摆、悬臂、网格收敛和载荷映射等验收。
 
+## 2026-10-28 ARM64 Neoverse-N1 源码版 Chrono
+
+这是 P8.1 公有 Ubuntu 24.04 ARM64 主机的单独验收，不覆盖上述 Linux amd64 或历史 macOS 结果。主机为 Oracle Cloud Neoverse-N1、4 vCPU、Ubuntu 24.04、glibc 2.39；CPU 不支持 SVE。
+
+- Project Chrono 官方 Linux-aarch64 PyChrono 10.0.0 build `_1198` 与 `_1197` 均在导入时触发 SIGILL。GDB 定位到 `libChrono_core.so` 的静态初始化及 SVE 指令 `cntd`；这两个二进制不能用于该 Neoverse-N1 CPU。仓库的其他 ARM64 数值/接口验证改用官方 Chrono **10.0.0 tag** 源码 `9faf13dd8f1128dd75ed233a9627027b0422c3f7`。
+- [chrono-linux-aarch64.lock](../scripts/solvers/chrono-linux-aarch64.lock) 固定 124 个带 SHA-256 的 conda-forge/Linux-aarch64 包，包含 Python 3.12.16、NumPy 2.5.4、Gmsh/Python-Gmsh 4.15.2、CalculiX 2.23、Eigen、SWIG 4.4.1 和运行时依赖；不安装不兼容的 conda `chrono` 二进制。`micromamba create --no-rc -p /opt/structure-design/solvers/arm64/runtime --file scripts/solvers/chrono-linux-aarch64.lock` 在 Ubuntu 主机真实安装成功；之后 `micromamba list --json` 的124项 URL+SHA256 与锁逐项一致。
+- Chrono 源码配置为 Python bindings、`CH_USE_SIMD=OFF`、`-mcpu=neoverse-n1`，CMake/GCC 13.3.0，目标 Python 3.12.16、NumPy 2.5.4。实际 `cmake --build --parallel 2` 编译 core、FEA 和 robot wrappers 后安装到 `runtime` 前缀。私有 `share/chrono/structure-design-build.json` 绑定 Chrono 10.0.0、build `source-neoverse-n1-9faf13dd8f11`、CPU、SIMD设置及源码 revision；worker 仅在 Linux aarch64/Python 3.12 且 manifest 完全匹配时接受该 build。Python 模块需通过 `PYTHONPATH=$PREFIX/share/chrono/python` 发现，原生库需将 `$PREFIX/lib` 放入 `LD_LIBRARY_PATH`。
+- 真实力/力矩基线：2 kg 刚体受6 N、1 N·m作用1 s；粗/细步长的位移相对解析误差0.10%/0.05%，速度/加速度及角速度/角加速度误差低于 `2e-12`，步长减半的位移变化0.050%。四连杆/曲柄滑块末端位置误差分别 `1.4814e-7 m`、`4.3595e-8 m`；粗细步长变化 `1.2640e-5`、`4.9581e-6`。过约束机构与奇异 toggle 均被约束残差诊断拒绝。脚本入口为 `chrono_baseline.py` 和 `chrono_mechanism_baseline.py`。
+- 同一 runtime 前缀的无显示 Gmsh 4.15.2→CalculiX 2.23 拉杆样例通过：1011 nodes /444 C3D10，最小 scaled Jacobian `0.9999999999998902`；伸长误差 `4.99999999e-8`，应力误差 `5.1630e-14`，反力平衡误差 `9.99999983e-9`。入口为 `gmsh_calculix_baseline.py`。
+- 应用层隔离 TestClient 使用真实 CAD、同一修订及真实子进程完成两种分析：CNC 100×60×20 mm 毛坯设计版本4的 Chrono 动力 API 完成11 samples /0.05 s；同版 CalculiX API 完成2644 nodes /1361 elements，力平衡误差 `1.0353e-8`，下载保护 field 81,188 bytes，SHA-256 `f628dcfcb0d9cb9fc39fc8a08acde9c96d55d5b417b5f06cac7af9668174862a`。账号、项目、CAD文件、分析结果均在临时目录，TestClient 关闭后目录删除。以带1°拔模的模板外壳直接选取侧壁时，面映射/薄壁网格检查如实失败；该失败不计为求解器错误或通过。
+- 这些结果证明隔离源码 runtime 和实际应用 API 可在 Neoverse-N1 上工作；尚未证明 systemd 正式服务已切换到该前缀，也没有主机独立数据卷、数据盘备份恢复或完整部署验收。P8.1 继续未勾选。
+
 ## 2026-10-19 实际环境与完成证据
 
 - 复用了 2026-10-18 已安装的 Chrono 环境和容器卷，未重新下载 2 GB 依赖。2026-10-18 结果和安装日志仍保留，本节全部数值来自 2026-10-19 新运行。
