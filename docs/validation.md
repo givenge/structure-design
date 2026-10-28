@@ -1890,3 +1890,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 应用层使用临时隔离数据库和 `TestClient(create_app(..., build=build_geometry))` 提交 enclosure 分析。为隔离 API/worker 链路，两个刚体固定、重力为零，运行 `duration=0.01s`、`dt=0.005s`；真实 `run_chrono` 子进程返回 PyChrono 结果，含2个刚体和3个采样点。分析版本匹配 v1、`input_sha256` 存在，轨迹为 `near` 且 coverage 完整，重读持久化结果与返回值一致。临时管理员凭据和项目数据库均已清理；API 冒烟使用 `httpx` TestClient，出现一条 Starlette 关于 `httpx2` 的弃用提醒。
 - systemd 单元 `structure-design-chrono-test.service` 已启用且 active，服务用户无登录 shell，监听仅为 `127.0.0.1:3017`；重启后 health 与 auth/status 均返回200。项目数据目录 `/var/lib/structure-design-chrono-test`、`app`、`evidence`、`runtime` 权限均为0700；部署数据为空，`setup_required=true`。需要从外部访问时使用 SSH 本地端口转发；没有修改反代或防火墙。
 - 这仅证明锁定 Chrono runtime、机构基线和一个隔离 API 子进程流程可在 Linux x86_64 工作。没有在 systemd 服务上创建持久账户/项目，没有部署前端，没有验证 Gmsh、CalculiX、独立数据盘备份恢复、两槽并行或真实进程故障注入；原 Ubuntu ARM64 部署也未改动。P8.1–P8.4 仍保持 `[ ]`，health 的 `production_validated=false` 保持不变。
+
+## 2026-10-28：Chrono 测试服务部署前端并创建管理员
+
+- 在远端 `/opt/structure-design-chrono-test/repo/frontend` 执行 `npm ci --no-audit --no-fund` → 114 packages；`npm run build` → 成功（1.91s），JS **1,092.59 kB / gzip 301.32 kB**、CSS 42.05 kB。保留现有 Zod Rollup 注释提示和 >500 kB chunk 提醒。
+- 前端请求使用同源 `/api/v1`。在远端加入部署专用 `backend/deploy_app.py`，把 `frontend/dist` 挂载到现有 FastAPI app 根路径；API 路由保持在静态挂载之前。更新 `structure-design-chrono-test.service` 启动入口并重启，服务仍只监听 `127.0.0.1:3017`，未改 Nginx、反代或防火墙。
+- HTTP 冒烟：`GET /`、生成的 JS/CSS、`/api/v1/health` 与 `/api/v1/auth/status` 均返回200；JS 1,092,593 bytes、CSS 42,050 bytes。首次管理员创建后 `setup_required=false`，管理员登录、`/auth/me` 管理员权限、空项目列表及18项材料目录均通过。
+- 浏览器验收通过 SSH 隧道访问同一 localhost 服务：管理员登录成功，工作台主界面、权限入口、项目空状态及材料信息均正常；浏览器控制台无错误。没有创建项目或设计数据。初始管理员密码未写入仓库或服务日志，并通过本会话交付给用户。
+- 当前为该测试主机的手工部署；`deploy_app.py` 是远端部署专用文件，没有并入 `main` 提交。服务只允许 loopback 访问，需 SSH 本地端口转发。此项不改变 `production_validated=false`；Gmsh、CalculiX、双槽并行、故障注入及独立数据卷备份恢复仍未验证，P8.1–P8.4 仍保持 `[ ]`。
