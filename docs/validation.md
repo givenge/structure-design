@@ -1876,3 +1876,17 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - P8.4 局部测量仅为上述默认外壳/拓扑样本。前端构建仍有 >500 kB 提醒，主 JS 为 **1,092.59 kB / gzip 299.50 kB**；未跑五任务负载、内存/排队曲线或四工艺+机构+静力综合交付样件。
 - 全量修正后的 `make test` → **464 backend passed /1 Starlette-httpx 弃用提醒 /881.73s，18 solver baseline tests OK，160 frontend passed /6 files**。首次全量运行发现4个旧测试在默认模板改为空白后仍假定外壳；将这些测试改为明确选择 `template_id: "enclosure"` 后，4个定向用例通过并重跑全量通过。`cd frontend && npm run build` 在 P7.6 部署前通过（1.53s）；`git diff --check` 通过。
 - P8.1–P8.4 均保持 `[ ]`，server health 继续 `production_validated=false`。关键阻塞：Ubuntu 目标为 ARM64，而当前锁定的 Chrono/Gmsh/CalculiX 包面向 Linux x86_64，服务器没有配置 `STRUCTURE_CHRONO_PYTHON`、Gmsh/CalculiX；因此 Linux 动力学/静力真实求解、两重计算槽和发布规模验证未完成。私有数据目录与代码同在根文件系统，未验证独立数据盘故障恢复。仓库缺 CI workflow；尚未验证真实 CAD worker 的强制超时杀进程。生产账号/项目库未用于浏览器验收，`production_validated=false` 不得手工改为 true。
+
+## 2026-10-28：Debian x86_64 Chrono 运行与服务冒烟（部分）
+
+- 在独立 Debian 12 x86_64 测试主机部署当前 `main` 提交 `f998c6b`；主机 glibc 2.36、Linux 6.1、20 CPU、约32 GiB RAM。应用源码位于 `/opt/structure-design-chrono-test/repo`，没有复制或迁移其他服务的数据。
+- 使用 micromamba 2.9.0 Linux x86_64（安装包 SHA-256 `8761c382127e6363bd9e0a2451aa3ef90d071a79133f736e2f759a3bf13040dd`）按 `scripts/solvers/chrono-linux-64.lock` 离线安装133个锁定包；锁定 PyChrono 10.0.0 build `py312h98ab86c_0`、Python 3.12.15 从隔离前缀导入成功。应用依赖从 `backend/requirements.lock` 安装到单独 venv（71包）；systemd 通过 `LD_LIBRARY_PATH=<Chrono 前缀>/lib` 加载与该 Python 匹配的 Expat/运行库。
+- 以低权限服务用户、移除 `DISPLAY`、禁用 CUDA、`OMP_NUM_THREADS=1` 运行真实求解：
+
+  - `chrono_baseline.py` → **通过**。自由刚体恒力/恒力矩满足 F=ma、τ=Iα，粗细步长的最大相对变化为位置 `4.998e-4`，其他量低于 `1.3e-12`。
+  - `chrono_mechanism_baseline.py` → **通过**。四连杆最大位置误差 `1.4814e-7 m`，曲柄滑块 `4.3595e-8 m`；步长减半变化分别 `1.2640e-5`、`4.9581e-6`；冲突约束与奇异 toggle 均按预期给出诊断并拒绝。
+  - 两份 JSON 证据保存在 `/var/lib/structure-design-chrono-test/evidence/chrono-baseline.json` 和 `chrono-mechanism-baseline.json`。
+
+- 应用层使用临时隔离数据库和 `TestClient(create_app(..., build=build_geometry))` 提交 enclosure 分析。为隔离 API/worker 链路，两个刚体固定、重力为零，运行 `duration=0.01s`、`dt=0.005s`；真实 `run_chrono` 子进程返回 PyChrono 结果，含2个刚体和3个采样点。分析版本匹配 v1、`input_sha256` 存在，轨迹为 `near` 且 coverage 完整，重读持久化结果与返回值一致。临时管理员凭据和项目数据库均已清理；API 冒烟使用 `httpx` TestClient，出现一条 Starlette 关于 `httpx2` 的弃用提醒。
+- systemd 单元 `structure-design-chrono-test.service` 已启用且 active，服务用户无登录 shell，监听仅为 `127.0.0.1:3017`；重启后 health 与 auth/status 均返回200。项目数据目录 `/var/lib/structure-design-chrono-test`、`app`、`evidence`、`runtime` 权限均为0700；部署数据为空，`setup_required=true`。需要从外部访问时使用 SSH 本地端口转发；没有修改反代或防火墙。
+- 这仅证明锁定 Chrono runtime、机构基线和一个隔离 API 子进程流程可在 Linux x86_64 工作。没有在 systemd 服务上创建持久账户/项目，没有部署前端，没有验证 Gmsh、CalculiX、独立数据盘备份恢复、两槽并行或真实进程故障注入；原 Ubuntu ARM64 部署也未改动。P8.1–P8.4 仍保持 `[ ]`，health 的 `production_validated=false` 保持不变。
