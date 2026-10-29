@@ -33,6 +33,7 @@ import {
   Maximize,
   MessageSquare,
   Plus,
+  Ruler,
   RotateCcw,
   ScanLine,
   Save,
@@ -58,14 +59,20 @@ import { useDesign } from "./store";
 import { loadMaterialCatalog, loadProcessCatalog, request } from "./api";
 import { sheetMetalBendDataSchema, type MaterialSnapshot, type ProcessCatalogEntry } from "./materials";
 import { compareProjects, type Difference } from "./compare";
+import { faceFrameInDefinition, quaternionForNormal } from "./topology";
 import {
   configSchema,
   parseProject,
+  sketchSchema,
   type Feature,
+  type Sketch,
+  type SketchEntity,
   type Check,
   type Candidate,
   type Datum,
   type Joint,
+  type AssemblyMate,
+  type MateSolveReport,
   type SpringDamper,
   type PartDefinition,
   type PartInstance,
@@ -83,6 +90,47 @@ import {
   featureNames,
   type ParameterField,
 } from "./parameters";
+type SketchConstraint = Sketch["constraints"][number];
+type SketchConstraintKind = SketchConstraint["kind"];
+const sketchConstraintNames: Record<SketchConstraintKind, string> = {
+  fixed: "固定", fixed_point: "固定点", coincident: "重合", angle: "夹角",
+  length: "长度", distance: "间距", radius: "半径", orientation: "方向角", arc_angle: "圆弧角",
+};
+const twoEntityConstraints = new Set<SketchConstraintKind>(["coincident", "angle", "distance"]);
+const valueConstraints = new Set<SketchConstraintKind>([
+  "fixed_point", "angle", "length", "distance", "radius", "orientation", "arc_angle",
+]);
+function constraintEntityTypes(kind: SketchConstraintKind): SketchEntity["type"][] {
+  if (["fixed_point", "coincident", "angle", "distance"].includes(kind)) return ["line", "arc"];
+  if (kind === "orientation") return ["line"];
+  if (kind === "arc_angle") return ["arc"];
+  if (kind === "radius") return ["arc", "circle"];
+  return ["line", "arc", "circle"];
+}
+function makeSketch(): Sketch {
+  const id = crypto.randomUUID().replaceAll("-", ""), timestamp = new Date().toISOString();
+  return {
+    sketch_id: `sketch_${id}`, name: "新草图", plane: "XY", origin: [0, 0, 0],
+    datum_definition_id: null, datum_id: null,
+    entities: [{ entity_id: `line_${id}`, type: "line", start: [0, 0], end: [20, 0], construction: false }],
+    constraints: [], created_at: timestamp, modified_at: timestamp,
+  };
+}
+function moveSketchPoint(entity: SketchEntity, key: "start" | "through" | "end" | "center", axis: 0 | 1, value: number): SketchEntity {
+  if (entity.type === "circle" && key === "center") {
+    const center: [number, number] = [...entity.center]; center[axis] = value;
+    return { ...entity, center };
+  }
+  if (entity.type === "line" && (key === "start" || key === "end")) {
+    const point: [number, number] = [...entity[key]]; point[axis] = value;
+    return { ...entity, [key]: point };
+  }
+  if (entity.type === "arc" && key !== "center") {
+    const point: [number, number] = [...entity[key]]; point[axis] = value;
+    return { ...entity, [key]: point };
+  }
+  return entity;
+}
 const Viewport = lazy(() => import("./Viewport"));
 const initialView: ViewOptions = {
   projection: "orthographic",
@@ -164,6 +212,319 @@ function Modal({
     </div>
   );
 }
+function SketchNumberField({ label, value, disabled, min, max, onChange }: {
+  label: string; value: number; disabled: boolean; min?: number; max?: number; onChange: (value: number) => void;
+}) {
+  return <label className="sketch-value-field">{label}<input aria-label={label} type="number" step="any"
+    min={min} max={max} disabled={disabled} value={Number.isFinite(value) ? value : ""}
+    onChange={(event) => onChange(event.currentTarget.value === "" ? Number.NaN : event.currentTarget.valueAsNumber)} /></label>;
+}
+function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
+  onClose: () => void; topologySelection: TopologySelection | null; onPickFace: () => void;
+}) {
+  const state = useDesign(), project = state.project!;
+  const role = state.projects.find((item) => item.id === project.id)?.role;
+  const canWrite = !!state.user?.is_admin || role === "owner" || role === "editor";
+  const planeDatums = project.part_definitions.flatMap((definition) => {
+    const pending = state.pendingChanges.filter((change) => change.tool === "create_datum"
+      && change.arguments.definition_id === definition.definition_id)
+      .map((change) => change.arguments.datum as Datum);
+    return [...definition.datums, ...pending].filter((datum) => datum.kind === "plane")
+      .map((datum) => ({ definition, datum, key: `${definition.definition_id}|${datum.datum_id}` }));
+  });
+  const [selectedId, setSelectedId] = useState(project.sketches[0]?.sketch_id ?? "");
+  const [draft, setDraft] = useState<Sketch | null>(() => project.sketches[0] ? structuredClone(project.sketches[0]) : null);
+  const [isNew, setIsNew] = useState(false), [dirty, setDirty] = useState(false), [stale, setStale] = useState(false);
+  const [baseVersion, setBaseVersion] = useState(project.current_version), [localError, setLocalError] = useState("");
+  const pendingById = new Map<string, Sketch>();
+  state.pendingChanges.forEach((change) => {
+    if (!["create_sketch", "update_sketch"].includes(change.tool)) return;
+    const sketch = change.arguments.sketch as Sketch | undefined;
+    if (sketch) pendingById.set(sketch.sketch_id, sketch);
+  });
+  const sketchOptions = [...project.sketches];
+  pendingById.forEach((sketch, id) => {
+    if (!sketchOptions.some((item) => item.sketch_id === id)) sketchOptions.push(sketch);
+  });
+  const pendingForDraft = !!draft && pendingById.has(draft.sketch_id);
+  const sourceSketch = draft && project.sketches.find((item) => item.sketch_id === draft.sketch_id);
+  const selectedFaceFrame = topologySelection ? faceFrameInDefinition(project, topologySelection) : null;
+  const selectedInstance = topologySelection && project.instances.find((item) => item.instance_id === topologySelection.partId);
+  const selectedDefinition = selectedInstance && project.part_definitions.find((item) => item.definition_id === selectedInstance.definition_id);
+  const stagedVersionConflict = state.pendingChanges.length > 0
+    && (state.pendingProjectId !== project.id || state.pendingBaseVersion !== project.current_version);
+  useEffect(() => {
+    if (!draft || project.current_version === baseVersion) return;
+    if (stagedVersionConflict) { setStale(true); return; }
+    const current = project.sketches.find((item) => item.sketch_id === draft.sketch_id);
+    if (current && !pendingById.has(draft.sketch_id)) {
+      if (dirty && current.modified_at !== draft.modified_at) { setStale(true); return; }
+      if (!dirty) { setDraft(structuredClone(current)); setIsNew(false); }
+    } else if (!current && !isNew) { setStale(true); return; }
+    setBaseVersion(project.current_version);
+    setStale(false);
+  }, [project.current_version, project.sketches, state.pendingChanges.length]);
+  const editable = !!draft && canWrite && !state.busy && !pendingForDraft && !stale;
+  const updateDraft = (change: (sketch: Sketch) => Sketch) => {
+    setDraft((current) => current ? change(current) : current);
+    setDirty(true);
+    setLocalError("");
+  };
+  const selectSketch = (id: string) => {
+    if (id === selectedId) return;
+    if (dirty && !window.confirm("放弃当前尚未暂存的草图修改？")) return;
+    setSelectedId(id);
+    const selected = project.sketches.find((item) => item.sketch_id === id) ?? pendingById.get(id);
+    setDraft(selected ? structuredClone(selected) : null);
+    setIsNew(!!selected && !project.sketches.some((item) => item.sketch_id === id));
+    setDirty(false);
+    setStale(false);
+    setBaseVersion(project.current_version);
+    setLocalError("");
+  };
+  const startNewSketch = () => {
+    if (dirty && !window.confirm("放弃当前尚未暂存的草图修改并新建草图？")) return;
+    const sketch = makeSketch();
+    setSelectedId(sketch.sketch_id);
+    setDraft(sketch);
+    setIsNew(true);
+    setDirty(true);
+    setStale(false);
+    setBaseVersion(project.current_version);
+    setLocalError("");
+  };
+  const close = () => {
+    if (dirty && !window.confirm("放弃当前尚未暂存的草图修改并关闭？")) return;
+    onClose();
+  };
+  const pickFace = () => {
+    if (dirty && !window.confirm("放弃当前尚未暂存的草图修改，然后在视口选择一个平面面？")) return;
+    onPickFace();
+  };
+  const createDatumFromFace = async () => {
+    if (!topologySelection || !selectedFaceFrame || !selectedDefinition || !editable || state.pendingChanges.length) return;
+    const datum: Datum = {
+      datum_id: `face_${crypto.randomUUID().replaceAll("-", "")}`,
+      name: `${topologySelection.partName} 平面面基准`, kind: "plane",
+      pose: { translation_mm: selectedFaceFrame.point, rotation_xyzw: quaternionForNormal(selectedFaceFrame.normal) },
+      topology_source: { part_id: topologySelection.partId, reference_id: topologySelection.reference.reference_id,
+        fingerprint: topologySelection.reference.fingerprint, design_version: topologySelection.designVersion },
+      status: "valid", invalid_reason: null,
+    };
+    const result = await state.tool("create_datum", { definition_id: selectedDefinition.definition_id, datum }, "创建 B-rep 面基准");
+    if (result === undefined) return;
+  };
+  const updateEntity = (id: string, change: (entity: SketchEntity) => SketchEntity) => updateDraft((sketch) => ({
+    ...sketch, entities: sketch.entities.map((entity) => entity.entity_id === id ? change(entity) : entity),
+  }));
+  const addEntity = (type: SketchEntity["type"]) => {
+    if (!draft || draft.entities.length >= 64) return;
+    const id = `entity_${crypto.randomUUID().replaceAll("-", "")}`;
+    const entity: SketchEntity = type === "line"
+      ? { entity_id: id, type, start: [0, 0], end: [10, 0], construction: false }
+      : type === "arc"
+        ? { entity_id: id, type, start: [0, 0], through: [5, 5], end: [10, 0], construction: false }
+        : { entity_id: id, type, center: [0, 0], radius: 5, construction: false };
+    updateDraft((sketch) => ({ ...sketch, entities: [...sketch.entities, entity] }));
+  };
+  const removeEntity = (entityId: string) => {
+    if (!draft || draft.entities.length <= 1) return;
+    const linked = draft.constraints.filter((item) => item.entity_ids.includes(entityId)).length;
+    if (linked && !window.confirm(`删除实体会同时移除 ${linked} 个引用它的约束。继续？`)) return;
+    updateDraft((sketch) => ({ ...sketch, entities: sketch.entities.filter((item) => item.entity_id !== entityId),
+      constraints: sketch.constraints.filter((item) => !item.entity_ids.includes(entityId)) }));
+  };
+  const addConstraint = () => {
+    if (!draft || !draft.entities.length || draft.constraints.length >= 128) return;
+    const constraint: SketchConstraint = {
+      constraint_id: `constraint_${crypto.randomUUID().replaceAll("-", "")}`,
+      kind: "fixed", entity_ids: [draft.entities[0].entity_id], value: null, positions: null,
+    };
+    updateDraft((sketch) => ({ ...sketch, constraints: [...sketch.constraints, constraint] }));
+  };
+  const changeConstraintKind = (constraint: SketchConstraint, kind: SketchConstraintKind) => {
+    if (!draft) return;
+    const compatible = draft.entities.filter((entity) => constraintEntityTypes(kind).includes(entity.type));
+    const count = twoEntityConstraints.has(kind) ? 2 : 1;
+    if (compatible.length < count) return;
+    const ids = compatible.slice(0, count).map((entity) => entity.entity_id);
+    const defaults: Partial<Record<SketchConstraintKind, number>> = {
+      fixed_point: 0.5, angle: 90, length: 10, distance: 10, radius: 5, orientation: 0, arc_angle: 90,
+    };
+    updateDraft((sketch) => ({ ...sketch, constraints: sketch.constraints.map((item) => item.constraint_id === constraint.constraint_id
+      ? { ...item, kind, entity_ids: ids, value: valueConstraints.has(kind) ? item.value ?? defaults[kind] ?? 1 : null,
+          positions: kind === "distance" ? item.positions ?? [1, 0] : null } : item) }));
+  };
+  const changeConstraint = (id: string, change: (constraint: SketchConstraint) => SketchConstraint) => updateDraft((sketch) => ({
+    ...sketch, constraints: sketch.constraints.map((item) => item.constraint_id === id ? change(item) : item),
+  }));
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!draft || !editable || !dirty || baseVersion !== project.current_version) return;
+    const parsed = sketchSchema.safeParse({ ...draft, name: draft.name.trim(), modified_at: new Date().toISOString() });
+    if (!parsed.success) { setLocalError(parsed.error.issues[0]?.message ?? "草图参数无效"); return; }
+    const exists = project.sketches.some((item) => item.sketch_id === draft.sketch_id);
+    const result = await state.tool(exists ? "update_sketch" : "create_sketch", { sketch: parsed.data }, "保存草图修改") as { pending?: boolean } | undefined;
+    if (result?.pending) onClose();
+  };
+  const pointFields = (entity: SketchEntity, entityLabel: string, key: "start" | "through" | "end" | "center", point: [number, number], label: string) =>
+    [0, 1].map((axis) => <SketchNumberField key={`${key}-${axis}`} label={`${entityLabel} ${label} ${axis ? "Y" : "X"}`}
+      value={point[axis]} disabled={!editable} onChange={(value) => updateEntity(entity.entity_id,
+        (current) => moveSketchPoint(current, key, axis as 0 | 1, value))} />);
+  const coordinates = (entity: SketchEntity, label: string) => entity.type === "line"
+    ? <>{pointFields(entity, label, "start", entity.start, "起点")}{pointFields(entity, label, "end", entity.end, "终点")}</>
+    : entity.type === "arc"
+      ? <>{pointFields(entity, label, "start", entity.start, "起点")}{pointFields(entity, label, "through", entity.through, "经过点")}{pointFields(entity, label, "end", entity.end, "终点")}</>
+      : <>{pointFields(entity, label, "center", entity.center, "圆心")}<SketchNumberField label={`${label} 半径`} value={entity.radius}
+        min={0.000001} disabled={!editable} onChange={(radius) => updateEntity(entity.entity_id,
+          (current) => current.type === "circle" ? { ...current, radius } : current)} /></>;
+  const report = project.geometry?.design_version === project.current_version
+    ? project.geometry.sketch_reports.find((item) => item.sketch_id === selectedId) : undefined;
+  const statusName = report?.status === "fully_constrained" ? "完全约束"
+    : report?.status === "underconstrained" ? "欠约束"
+      : report?.status === "contradictory" ? "约束矛盾"
+        : report?.status === "invalid_geometry" ? "几何无效" : "未求解";
+  return <Modal title="参数化草图" onClose={close} wide>
+    <form onSubmit={submit}>
+      <div className="modal-content sketch-editor-content">
+        <div className="sketch-select-row">
+          <label className="stacked-label">选择草图<select aria-label="选择草图" value={selectedId}
+            onChange={(event) => selectSketch(event.target.value)}>
+            <option value="">请选择草图</option>
+            {sketchOptions.map((item) => <option key={item.sketch_id} value={item.sketch_id}>
+              {item.name}{pendingById.has(item.sketch_id) ? " · 待保存" : ""}
+            </option>)}
+          </select></label>
+          <button type="button" className="secondary" onClick={startNewSketch} disabled={!!state.busy || !canWrite}>新建草图</button>
+        </div>
+        {draft ? <div className="sketch-editor-grid">
+          <section className="sketch-editor-section">
+            <div className="sketch-editor-section-title"><strong>草图与实体</strong><span>坐标单位 · mm</span></div>
+            <div className="sketch-face-source">
+              {topologySelection ? <p>{topologySelection.partName} · {topologySelection.reference.kind === "face" ? "面" : "边"}
+                · {topologySelection.reference.geometry_type} · v{topologySelection.designVersion}</p>
+                : <p>选择视口中的唯一平面面，建立随来源引用检查的局部基准。</p>}
+              <div className="sketch-add-buttons">
+                <button type="button" className="secondary" disabled={!canWrite || !!state.busy} onClick={pickFace}>在视口选择平面面</button>
+                <button type="button" className="secondary" disabled={!editable || !selectedFaceFrame || !selectedDefinition
+                  || !!state.pendingChanges.length || topologySelection?.designVersion !== project.current_version}
+                  onClick={() => void createDatumFromFace()}>从选中面建立基准</button>
+              </div>
+              {topologySelection && !selectedFaceFrame && <p className="warning-text">仅接受当前修订中唯一、可选的平面面；边、曲面和过期引用不能创建草图基准。</p>}
+              {selectedDefinition?.kind === "reference" && <p className="warning-text">参考包络没有可编辑的制造零件局部坐标。</p>}
+            </div>
+            <label className="stacked-label">局部基准面
+              <select aria-label="草图局部基准面" disabled={!editable}
+                value={draft.datum_definition_id && draft.datum_id ? `${draft.datum_definition_id}|${draft.datum_id}` : ""}
+                onChange={(event) => {
+                  const selected = planeDatums.find((item) => item.key === event.target.value);
+                  updateDraft((sketch) => ({ ...sketch, datum_definition_id: selected?.definition.definition_id ?? null,
+                    datum_id: selected?.datum.datum_id ?? null, origin: [0, 0, 0] }));
+                }}>
+                <option value="">全局标准基准</option>
+                {planeDatums.map(({ definition, datum, key }) => <option key={key} value={key} disabled={datum.status !== "valid"}>
+                  {definition.name} · {datum.name}{datum.status !== "valid" ? " · 失效，需重选" : ""}
+                </option>)}
+              </select>
+            </label>
+            <div className="sketch-settings-grid">
+              <label className="stacked-label">草图名称<input aria-label="草图名称" maxLength={100} disabled={!editable}
+                value={draft.name} onChange={(event) => updateDraft((sketch) => ({ ...sketch, name: event.target.value }))} /></label>
+              <label className="stacked-label">基准面<select aria-label="草图平面" disabled={!editable} value={draft.plane}
+                onChange={(event) => updateDraft((sketch) => ({ ...sketch, plane: event.target.value as Sketch["plane"] }))}>
+                <option value="XY">XY</option><option value="XZ">XZ</option><option value="YZ">YZ</option>
+              </select></label>
+              <div className="sketch-origin-fields">{draft.origin.map((value, axis) => <SketchNumberField key={axis}
+                label={`${draft.datum_id ? "基准内偏移" : "草图原点"} ${["X", "Y", "Z"][axis]}`} value={value} disabled={!editable}
+                onChange={(next) => updateDraft((sketch) => { const origin: [number, number, number] = [...sketch.origin]; origin[axis] = next; return { ...sketch, origin }; })} />)}</div>
+            </div>
+            {draft.datum_id && <p className="muted small">该平面随“{planeDatums.find((item) => item.definition.definition_id === draft.datum_definition_id && item.datum.datum_id === draft.datum_id)?.datum.name ?? draft.datum_id}”的局部位姿变换；使用此草图的特征必须归属同一零件定义。</p>}
+            <div className="sketch-add-buttons">
+              <button type="button" className="secondary" disabled={!editable || draft.entities.length >= 64} onClick={() => addEntity("line")}>添加直线</button>
+              <button type="button" className="secondary" disabled={!editable || draft.entities.length >= 64} onClick={() => addEntity("arc")}>添加圆弧</button>
+              <button type="button" className="secondary" disabled={!editable || draft.entities.length >= 64} onClick={() => addEntity("circle")}>添加圆</button>
+            </div>
+            <div className="sketch-entity-list">{draft.entities.map((entity, index) => {
+              const label = `${entity.type === "line" ? "直线" : entity.type === "arc" ? "圆弧" : "圆"} ${index + 1}`;
+              return <article className="sketch-item" key={entity.entity_id}>
+                <header><strong>{label}</strong><button type="button" className="text-button" aria-label={`删除${label}`}
+                  disabled={!editable || draft.entities.length <= 1} onClick={() => removeEntity(entity.entity_id)}>删除</button></header>
+                <div className="sketch-coordinate-grid">{coordinates(entity, label)}</div>
+                <label className="check-label"><input type="checkbox" aria-label={`${label} 构造几何`} disabled={!editable}
+                  checked={entity.construction} onChange={(event) => updateEntity(entity.entity_id,
+                    (current) => ({ ...current, construction: event.target.checked }))} />构造几何</label>
+              </article>;
+            })}</div>
+          </section>
+          <section className="sketch-editor-section">
+            <div className="sketch-editor-section-title"><strong>几何与尺寸约束</strong><span>{draft.constraints.length} / 128</span></div>
+            <div className="sketch-constraint-list">{draft.constraints.map((constraint, index) => {
+              const label = `约束 ${index + 1}`;
+              const supportedKinds = (Object.keys(sketchConstraintNames) as SketchConstraintKind[]).filter((kind) =>
+                draft.entities.filter((entity) => constraintEntityTypes(kind).includes(entity.type)).length
+                  >= (twoEntityConstraints.has(kind) ? 2 : 1));
+              const compatible = draft.entities.filter((entity) => constraintEntityTypes(constraint.kind).includes(entity.type));
+              return <article className="sketch-item" key={constraint.constraint_id}>
+                <header><strong>{label}</strong><button type="button" className="text-button" aria-label={`删除${label}`} disabled={!editable}
+                  onClick={() => updateDraft((sketch) => ({ ...sketch,
+                    constraints: sketch.constraints.filter((item) => item.constraint_id !== constraint.constraint_id) }))}>删除</button></header>
+                <label className="stacked-label">{label} 类型<select aria-label={`${label} 类型`} disabled={!editable}
+                  value={constraint.kind} onChange={(event) => changeConstraintKind(constraint, event.target.value as SketchConstraintKind)}>
+                  {supportedKinds.map((kind) => <option key={kind} value={kind}>{sketchConstraintNames[kind]}</option>)}
+                </select></label>
+                {constraint.entity_ids.map((entityId, slot) => {
+                  const otherId = constraint.entity_ids[slot === 0 ? 1 : 0];
+                  const options = compatible.filter((entity) => entity.entity_id !== otherId);
+                  return <label className="stacked-label" key={slot}>{label} 实体 {slot + 1}<select aria-label={`${label} 实体 ${slot + 1}`}
+                    disabled={!editable} value={entityId} onChange={(event) => changeConstraint(constraint.constraint_id, (current) => {
+                      const ids = [...current.entity_ids]; ids[slot] = event.target.value; return { ...current, entity_ids: ids };
+                    })}>
+                    {options.map((entity) => <option key={entity.entity_id} value={entity.entity_id}>
+                      {entity.type === "line" ? "直线" : entity.type === "arc" ? "圆弧" : "圆"} {draft.entities.indexOf(entity) + 1}
+                    </option>)}
+                  </select></label>;
+                })}
+                {valueConstraints.has(constraint.kind) && <SketchNumberField label={`${label} 数值${["angle", "orientation", "arc_angle"].includes(constraint.kind) ? "（°）" : "（mm）"}`}
+                  value={constraint.value ?? Number.NaN} disabled={!editable}
+                  min={["length", "distance", "radius"].includes(constraint.kind) ? 0.000001 : constraint.kind === "fixed_point" ? 0 : undefined}
+                  max={constraint.kind === "fixed_point" ? 1 : ["angle", "orientation", "arc_angle"].includes(constraint.kind) ? 360 : undefined}
+                  onChange={(value) => changeConstraint(constraint.constraint_id, (current) => ({ ...current, value }))} />}
+                {constraint.kind === "distance" && <div className="sketch-origin-fields">{([0, 1] as const).map((slot) =>
+                  <SketchNumberField key={slot} label={`${label} 实体位置 ${slot + 1}（0–1）`}
+                    value={constraint.positions?.[slot] ?? Number.NaN} disabled={!editable} min={0} max={1}
+                    onChange={(value) => changeConstraint(constraint.constraint_id, (current) => {
+                      const positions: [number, number] = current.positions ? [...current.positions] : [1, 0];
+                      positions[slot] = value; return { ...current, positions };
+                    })} />)}</div>}
+              </article>;
+            })}</div>
+            <button type="button" className="secondary" disabled={!editable || draft.constraints.length >= 128}
+              onClick={addConstraint}>添加约束</button>
+            <div className="sketch-solve-report" role="status">
+              <strong>求解：{statusName}{report ? ` · ${report.degrees_of_freedom} 个自由度` : ""}</strong>
+              {report ? <><p>{report.entity_count} 个实体 · {report.constraint_count} 个约束 · {report.wire_count} 个轮廓 · {report.closed_wire_count} 个闭合轮廓</p>
+                {report.plane_frame && <p>全局平面原点：{report.plane_frame.origin_mm.map((value) => value.toFixed(2)).join(", ")} mm · 法向 {report.plane_frame.normal.map((value) => value.toFixed(3)).join(", ")}</p>}
+                {report.diagnostics.map((item) => <p key={item}>{item}</p>)}</>
+                : <p>保存草图版本后由 CAD 求解器计算。</p>}
+              {(dirty || pendingForDraft) && <p>{pendingForDraft ? "草图变更已暂存；保存版本后重新求解。" : "当前是未暂存草稿；报告仍对应上次保存的版本。"}</p>}
+              {stale && <p className="warning-text">项目版本已变化，请重新选择草图后再编辑。</p>}
+            </div>
+          </section>
+        </div> : <p className="muted small">项目还没有草图，点击“新建草图”开始创建。</p>}
+        {localError && <p className="warning-text" role="alert">{localError}</p>}
+        {!canWrite && <p className="muted small">当前项目权限为只读。</p>}
+      </div>
+      <footer><span>{pendingForDraft ? `草图修改暂存于 v${state.pendingBaseVersion}，点击顶部“保存版本”后重算。`
+        : stale ? "草图所属版本已变化，需要重新选择后编辑。"
+          : sourceSketch ? `草图基于 v${baseVersion}；提交前会验证实体、约束和 CAD 重算。`
+            : "新草图至少需要一个实体；保存版本时执行真实 CAD 求解。"}</span>
+        <button type="button" className="secondary" onClick={close}>关闭</button>
+        {draft && <button className="primary" disabled={!editable || !dirty || baseVersion !== project.current_version}
+          aria-label="暂存草图修改">暂存草图</button>}
+      </footer>
+    </form>
+  </Modal>;
+}
 function ParameterInputs({
   descriptors,
   values,
@@ -181,17 +542,19 @@ function ParameterInputs({
           <div>
             {f.options ? (
               <select
+                aria-label={f.label}
                 value={String(values[f.key])}
                 onChange={(e) => onChange(f.key,
                   typeof values[f.key] === "boolean" ? e.target.value === "true" : e.target.value)}
               >
+                {f.choices && <option value="">选择…</option>}
                 {f.options.map((o) => (
                   <option key={o} value={o}>
-                    {o === "front"
+                    {f.optionLabels?.[o] ?? (o === "front"
                       ? "前壁"
                       : o === "back"
                         ? "后壁"
-                        : o.toUpperCase()}
+                        : o.toUpperCase())}
                   </option>
                 ))}
               </select>
@@ -265,11 +628,24 @@ function FeatureEditor({ feature }: { feature: Feature }) {
     project?.features.filter((f) =>
       f.depends_on.includes(feature.feature_id),
     ) ?? [];
-  const descriptors = (fields[feature.type] || []).map((descriptor) => ({
+  const ownerDefinition = project?.part_definitions.find((part) => part.source_part_id
+    && feature.depends_on.includes(part.source_part_id));
+  const localDatums = ownerDefinition?.datums.filter((datum) => datum.status === "valid") ?? [];
+  const patternMode = String(draft.mode ?? feature.parameters.mode ?? "linear");
+  const descriptors = (fields[feature.type] || []).filter((descriptor) =>
+    !(["revolve", "sweep", "loft"].includes(feature.type) && descriptor.key === "target_feature_id"
+      && draft.operation !== "cut")
+    && !(["fillet", "chamfer"].includes(feature.type) && descriptor.key === "edge_set")).map((descriptor) => ({
     ...descriptor,
     options: descriptor.choices === "features"
       ? project?.features.map((item) => item.feature_id)
-      : descriptor.choices === "sketches" ? project?.sketches.map((item) => item.sketch_id) : descriptor.options,
+      : descriptor.choices === "sketches" ? project?.sketches.map((item) => item.sketch_id)
+        : descriptor.choices === "datums" ? localDatums.filter((item) => patternMode === "rectangular" ? item.kind === "plane" : item.kind === "axis").map((item) => item.datum_id)
+          : descriptor.choices === "axisDatums" ? localDatums.filter((item) => item.kind === "axis").map((item) => item.datum_id)
+            : descriptor.choices === "planeDatums" ? localDatums.filter((item) => item.kind === "plane").map((item) => item.datum_id)
+              : descriptor.options,
+    optionLabels: descriptor.choices === "datums" || descriptor.choices === "axisDatums" || descriptor.choices === "planeDatums"
+      ? Object.fromEntries(localDatums.map((item) => [item.datum_id, item.name])) : descriptor.optionLabels,
   }));
   return (
     <>
@@ -290,7 +666,13 @@ function FeatureEditor({ feature }: { feature: Feature }) {
         <ParameterInputs
           descriptors={descriptors}
           values={draft}
-          onChange={(k, v) => { setQueued(false); setDraft((d) => ({ ...d, [k]: v })); }}
+          onChange={(k, v) => {
+            setQueued(false);
+            setDraft((current) => ({ ...current, [k]: v,
+              ...(feature.type === "pattern" && k === "mode" ? { datum_id: "" } : {}),
+              ...(["revolve", "sweep", "loft"].includes(feature.type) && k === "operation" && v === "add"
+                ? { target_feature_id: "" } : {}) }));
+          }}
         />
         <div className="parameter-action">
           <button className="primary" disabled={!dirty || !!busy || queued}>
@@ -783,7 +1165,9 @@ function BriefDialog({ onClose }: { onClose: () => void }) {
     </Modal>
   );
 }
-function AddFeature({ onClose }: { onClose: () => void }) {
+function AddFeature({ onClose, topologySelection, onPickTopology }: {
+  onClose: () => void; topologySelection: TopologySelection | null; onPickTopology: () => void;
+}) {
   const project = useDesign((s) => s.project)!;
   const busy = useDesign((s) => s.busy),
     tool = useDesign((s) => s.tool);
@@ -792,32 +1176,80 @@ function AddFeature({ onClose }: { onClose: () => void }) {
   const selectedInstanceId = selected?.startsWith("instance:") ? selected.slice(9) : null;
   const selectedInstance = project.instances.find((instance) => instance.instance_id === selectedInstanceId);
   const selectedDefinition = selectedInstance && project.part_definitions.find((part) => part.definition_id === selectedInstance.definition_id);
-  const initialTarget = selectedDefinition?.source_has_geometry ? selectedDefinition.definition_id : targets[0]?.definition_id ?? "";
   const hasShell = project.features.some((feature) => feature.type === "shell");
   const hasStock = project.features.some((feature) => feature.type === "stock");
   const hasSheetBlank = project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === null);
+  const solidRootTypes = ["extrude", "revolve", "sweep", "loft"];
+  const consumedRootIds = new Set(project.features.flatMap((feature) => feature.type === "boolean"
+    ? [feature.parameters.tool_feature_id, ...(feature.parameters.operation === "split" ? [feature.parameters.target_feature_id] : [])]
+    : []));
+  const solidRoots = project.features.filter((feature) => solidRootTypes.includes(feature.type)
+    && feature.parameters.operation !== "cut"
+    && !consumedRootIds.has(feature.feature_id)
+    && feature.target_definition_id === null && feature.depends_on.length === 0);
+  const bodyRoots = project.features.filter((feature) => feature.type === "shell"
+    || solidRoots.some((root) => root.feature_id === feature.feature_id));
+  const hasSolidRoot = solidRoots.length > 0;
+  const topologyInstance = topologySelection && project.instances.find((item) => item.instance_id === topologySelection.partId);
+  const topologyDefinition = topologyInstance && project.part_definitions.find((item) => item.definition_id === topologyInstance.definition_id);
+  const topologyRootId = topologyDefinition?.source_part_id ?? "";
+  const topologyReference = topologySelection && project.geometry?.parts.find((item) => item.part_id === topologySelection.partId)
+    ?.topology_refs.find((item) => item.reference_id === topologySelection.reference.reference_id);
+  const selectedTopologyUsable = !!topologySelection && ["edge", "face"].includes(topologySelection.reference.kind)
+    && topologySelection.designVersion === project.current_version && project.geometry?.design_version === project.current_version
+    && topologyReference?.kind === topologySelection.reference.kind && topologyReference.selectable
+    && topologyReference.fingerprint === topologySelection.reference.fingerprint
+    && bodyRoots.some((feature) => feature.feature_id === topologyRootId);
+  const selectedEdgeUsable = selectedTopologyUsable && topologySelection?.reference.kind === "edge";
+  const selectedFaceUsable = selectedTopologyUsable && topologySelection?.reference.kind === "face";
+  const selectedBodyRootId = selectedTopologyUsable ? topologyRootId
+    : bodyRoots.some((feature) => feature.feature_id === selectedDefinition?.source_part_id)
+      ? selectedDefinition!.source_part_id! : bodyRoots[0]?.feature_id ?? "";
+  const initialTarget = selectedDefinition?.source_has_geometry ? selectedDefinition.definition_id
+    : bodyRoots.length ? "" : targets[0]?.definition_id ?? "";
   const blankProject = !hasShell && project.features.length === 0 && project.step_imports.length === 0;
-  const initialType = blankProject ? (project.spec.process === "cnc" ? "stock" : project.spec.process === "sheet_metal" ? "sheet_blank" : "shell")
+  const initialType = selectedEdgeUsable ? "fillet" : selectedFaceUsable ? "hollow"
+    : blankProject ? (project.spec.process === "cnc" ? "stock" : project.spec.process === "sheet_metal" ? "sheet_blank" : "extrude")
     : hasShell ? "component" : hasStock ? "pocket" : hasSheetBlank ? "flange" : "hole";
   const [type, setType] = useState(initialType);
-  const [name, setName] = useState(blankProject ? (project.spec.process === "cnc" ? "矩形毛坯" : project.spec.process === "sheet_metal" ? "钣金平板" : project.spec.process === "fdm" ? "打印主体" : "外壳主体") : hasShell ? "新器件包络" : "新零件特征");
+  const [name, setName] = useState(blankProject ? (project.spec.process === "cnc" ? "矩形毛坯" : project.spec.process === "sheet_metal" ? "钣金平板" : "新建零件") : hasShell ? "新器件包络" : "新零件特征");
   const [params, setParams] = useState<Record<string, number | string | boolean | string[]>>(
-    defaults[initialType],
+    selectedEdgeUsable && topologySelection ? { ...defaults.fillet, target_feature_id: topologyRootId, edge_set: "selected",
+      edge_reference_id: topologySelection.reference.reference_id, edge_fingerprint: topologySelection.reference.fingerprint,
+      edge_part_id: topologySelection.partId, topology_design_version: topologySelection.designVersion }
+      : selectedFaceUsable && topologySelection ? { ...defaults.hollow, target_feature_id: topologyRootId,
+        face_reference_id: topologySelection.reference.reference_id, face_fingerprint: topologySelection.reference.fingerprint,
+        face_part_id: topologySelection.partId, face_topology_design_version: topologySelection.designVersion }
+      : defaults[initialType],
   );
   const [targetDefinitionId, setTargetDefinitionId] = useState(initialTarget);
+  const [targetBodyRootId, setTargetBodyRootId] = useState(selectedBodyRootId);
   const [profile, setProfile] = useState<"rectangle" | "circle">("rectangle");
+  const [profilePlane, setProfilePlane] = useState<"XY" | "XZ" | "YZ">("XY");
+  const [reverse, setReverse] = useState(false);
   const [profileData, setProfileData] = useState({ x: 0, y: 0, z: 0, width: 10, height: 10, radius: 3, length: 10 });
   const targetDefinition = targets.find((part) => part.definition_id === targetDefinitionId);
-  const targetSketchFeature = targetDefinition !== undefined && ["extrude", "cut", "hole"].includes(type);
+  const targetBodyRoot = bodyRoots.find((feature) => feature.feature_id === targetBodyRootId);
+  const creatingBodyRoot = !targetDefinition && !targetBodyRoot && solidRootTypes.includes(type)
+    && params.operation !== "cut";
+  const sketchProfileFeature = ["extrude", "cut", "hole"].includes(type)
+    && (targetDefinition !== undefined || targetBodyRoot !== undefined || creatingBodyRoot);
   const targetCncFeature = targetDefinition?.manufacturing?.process === "cnc" && ["pocket", "counterbore"].includes(type);
   const targetSheetBlank = project.features.find((feature) => feature.type === "sheet_blank"
     && feature.target_definition_id === targetDefinitionId);
   const targetSheetFeature = targetDefinition?.manufacturing?.process === "sheet_metal"
     && ["sheet_blank", "flange", "sheet_cutout"].includes(type);
-  const availableTypes = blankProject ? [initialType] : hasStock ? ["pocket", "counterbore"] : hasSheetBlank ? ["flange", "sheet_cutout"] : hasShell ? Object.keys(defaults).filter((item) =>
+  const shellTypes = hasShell ? Object.keys(defaults).filter((item) =>
+    (item !== "boolean" || solidRoots.length > 1)
+    &&
     (item !== "lid" || !project.features.some((feature) => feature.type === "lid"))
-    && (!(["locator", "snap_fit"].includes(item)) || project.features.some((feature) => feature.type === "lid")),
-  ).concat(targets.length ? ["extrude", "cut", "hole"] : []) : ["extrude", "cut", "hole"];
+    && (!["locator", "snap_fit"].includes(item) || project.features.some((feature) => feature.type === "lid")),
+  ) : [];
+  const freeformTypes = ["extrude", "cut", "hole", "revolve", "sweep", "loft", "fillet", "chamfer", "hollow", "draft", "pattern", "mirror"];
+  const availableTypes = blankProject ? (initialType === "extrude" ? ["extrude", "shell"] : [initialType])
+    : hasStock ? ["pocket", "counterbore"] : hasSheetBlank ? ["flange", "sheet_cutout"]
+      : hasShell || hasSolidRoot ? [...new Set([...shellTypes, ...freeformTypes])]
+        .concat(targets.length ? ["extrude", "cut", "hole"] : []) : ["extrude", "cut", "hole"];
   if (targets.some((part) => part.manufacturing?.process === "cnc")) availableTypes.push("pocket", "counterbore");
   if (targets.some((part) => part.manufacturing?.process === "sheet_metal"
     && !project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id)))
@@ -825,6 +1257,59 @@ function AddFeature({ onClose }: { onClose: () => void }) {
   if (targets.some((part) => part.manufacturing?.process === "sheet_metal"
     && project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id)))
     availableTypes.push("flange", "sheet_cutout");
+  if (solidRoots.length > 1) availableTypes.push("boolean");
+  const targetDefinitionForBody = project.part_definitions.find((part) => part.source_part_id === targetBodyRootId);
+  const localDatums = targetDefinitionForBody?.datums.filter((datum) => datum.status === "valid") ?? [];
+  const patternFeatures = project.features.filter((feature) => feature.feature_id !== targetBodyRootId
+    && feature.depends_on.includes(targetBodyRootId)
+    && ["boss", "rib", "opening", "extrude", "cut", "hole", "revolve", "sweep", "loft",
+      "pocket", "counterbore", "sheet_cutout", "flange"].includes(feature.type));
+  const patternMode = String(params.mode ?? "linear");
+  const descriptors = (fields[type] || []).filter((descriptor) => {
+    if (["fillet", "chamfer", "hollow", "draft", "revolve", "sweep", "loft"].includes(type)
+      && descriptor.key === "target_feature_id") return false;
+    if (type === "pattern") {
+      if (patternMode === "linear" && ["row_count", "row_spacing", "datum_id", "angle_degrees"].includes(descriptor.key)) return false;
+      if (patternMode === "rectangular" && ["axis", "angle_degrees"].includes(descriptor.key)) return false;
+      if (patternMode === "circular" && ["spacing", "axis", "row_count", "row_spacing"].includes(descriptor.key)) return false;
+    }
+    return true;
+  }).map((descriptor) => ({
+    ...descriptor,
+    options: descriptor.choices === "features" ? (type === "boolean"
+      ? descriptor.key === "tool_feature_id"
+        ? solidRoots.filter((item) => item.feature_id !== params.target_feature_id
+          && !project.features.some((feature) => feature.feature_id !== item.feature_id && feature.depends_on.includes(item.feature_id)))
+        : solidRoots
+      : ["fillet", "chamfer", "hollow", "draft"].includes(type) ? bodyRoots
+        : type === "pattern" ? patternFeatures : project.features).map((item) => item.feature_id)
+      : descriptor.choices === "sketches" ? project.sketches.map((item) => item.sketch_id)
+        : descriptor.choices === "datums" ? localDatums.filter((item) => patternMode === "rectangular" ? item.kind === "plane" : item.kind === "axis").map((item) => item.datum_id)
+          : descriptor.choices === "axisDatums" ? localDatums.filter((item) => item.kind === "axis").map((item) => item.datum_id)
+            : descriptor.choices === "planeDatums" ? localDatums.filter((item) => item.kind === "plane").map((item) => item.datum_id)
+              : descriptor.options,
+    optionLabels: descriptor.choices === "features" ? Object.fromEntries((type === "boolean" ? solidRoots :
+      ["fillet", "chamfer", "hollow", "draft"].includes(type) ? bodyRoots
+        : type === "pattern" ? patternFeatures : project.features).map((item) => [item.feature_id, item.name]))
+      : descriptor.choices === "datums" || descriptor.choices === "axisDatums" || descriptor.choices === "planeDatums"
+        ? Object.fromEntries(localDatums.map((item) => [item.datum_id, item.name])) : descriptor.optionLabels,
+  }));
+  const bodyOperationTypes = [...solidRootTypes, "cut", "hole", "fillet", "chamfer", "hollow", "draft", "pattern", "mirror"];
+  const targetSelection = targetDefinitionId ? `step:${targetDefinitionId}`
+    : targetBodyRootId ? `body:${targetBodyRootId}` : "";
+  const showTargetPicker = bodyOperationTypes.includes(type)
+    && (bodyRoots.length > 0 || targets.length > 0 || creatingBodyRoot)
+    || ["pocket", "counterbore", "sheet_blank", "flange", "sheet_cutout"].includes(type) && targets.length > 0;
+  const requiredTopologyKind = ["hollow", "draft"].includes(type)
+    || ["fillet", "chamfer"].includes(type) && params.edge_set === "face" ? "face"
+      : ["fillet", "chamfer"].includes(type) && params.edge_set === "selected" ? "edge" : null;
+  const selectedTopologyForType = requiredTopologyKind !== null && selectedTopologyUsable
+    && topologySelection?.reference.kind === requiredTopologyKind;
+  const topologyRequired = ["hollow", "draft"].includes(type)
+    || ["fillet", "chamfer"].includes(type) && params.edge_set !== "all";
+  const missingPatternSource = type === "pattern" && !String(params.target_feature_id ?? "");
+  const missingPatternDatum = type === "pattern" && patternMode !== "linear" && !String(params.datum_id ?? "");
+  const missingDraftDatum = type === "draft" && (!String(params.axis_datum_id ?? "") || !String(params.neutral_plane_datum_id ?? ""));
   return (
     <Modal title="添加参数化特征" onClose={onClose}>
       <form
@@ -833,15 +1318,34 @@ function AddFeature({ onClose }: { onClose: () => void }) {
           const shell = project.features.find((f) => f.type === "shell");
           const stock = project.features.find((f) => f.type === "stock");
           const sheetBlank = project.features.find((f) => f.type === "sheet_blank" && f.target_definition_id === null);
-          const dependencies = shell ? [shell.feature_id] : stock ? [stock.feature_id] : sheetBlank ? [sheetBlank.feature_id] : [];
+          const shellOnlyTypes = ["lid", "component", "boss", "rib", "opening", "locator", "snap_fit"];
+          const bodyRoot = shellOnlyTypes.includes(type) ? shell : targetBodyRoot;
+          const newRoot = !targetDefinition && !bodyRoot && solidRootTypes.includes(type) && params.operation !== "cut";
+          const featureParameters = { ...params };
+          const dependencies = type === "boolean"
+            ? [String(params.target_feature_id ?? ""), String(params.tool_feature_id ?? "")].filter(Boolean)
+            : targetDefinition || newRoot ? [] : bodyRoot ? [bodyRoot.feature_id]
+            : stock ? [stock.feature_id] : sheetBlank ? [sheetBlank.feature_id] : [];
+          if (["fillet", "chamfer", "hollow", "draft"].includes(type))
+            featureParameters.target_feature_id = targetBodyRootId;
+          if (["revolve", "sweep", "loft"].includes(type) && params.operation === "cut")
+            featureParameters.target_feature_id = targetBodyRootId;
+          if (["pattern", "mirror"].includes(type)) {
+            const sourceFeatureId = String(params.target_feature_id ?? "");
+            if (sourceFeatureId && !dependencies.includes(sourceFeatureId)) dependencies.push(sourceFeatureId);
+          }
+          if (featureParameters.target_feature_id && ["hollow", "draft", "revolve", "sweep", "loft"].includes(type)
+            && !dependencies.includes(String(featureParameters.target_feature_id))) dependencies.push(String(featureParameters.target_feature_id));
           if (["locator", "snap_fit"].includes(type)) {
             const lid = project.features.find((feature) => feature.type === "lid");
             if (lid) dependencies.push(lid.feature_id);
           }
-          if (targetSketchFeature) {
+          if (sketchProfileFeature) {
             const sketchId = `profile-${crypto.randomUUID().replaceAll("-", "")}`;
             const sketch = {
-              sketch_id: sketchId, name: `${name}轮廓`, plane: "XY", origin: [0, 0, profileData.z],
+              sketch_id: sketchId, name: `${name}轮廓`, plane: profilePlane,
+              origin: profilePlane === "XY" ? [0, 0, profileData.z]
+                : profilePlane === "XZ" ? [0, profileData.z, 0] : [profileData.z, 0, 0],
               entities: profile === "circle" ? [{ entity_id: "profile-circle", type: "circle", center: [profileData.x, profileData.y], radius: profileData.radius, construction: false }] : [
                 { entity_id: "profile-bottom", type: "line", start: [profileData.x, profileData.y], end: [profileData.x + profileData.width, profileData.y], construction: false },
                 { entity_id: "profile-right", type: "line", start: [profileData.x + profileData.width, profileData.y], end: [profileData.x + profileData.width, profileData.y + profileData.height], construction: false },
@@ -854,8 +1358,9 @@ function AddFeature({ onClose }: { onClose: () => void }) {
               changes: [
                 { tool: "create_sketch", arguments: { sketch } },
                 { tool: "create_feature", arguments: { feature: {
-                  name, type, parameters: { sketch_id: sketchId, length: profileData.length, reverse: false },
-                  depends_on: [], target_definition_id: targetDefinitionId,
+                  name, type, parameters: { sketch_id: sketchId, length: profileData.length, reverse },
+                  depends_on: targetDefinition ? [] : dependencies,
+                  target_definition_id: targetDefinition ? targetDefinitionId : null,
                 } } },
               ],
             }, `添加 ${name}`);
@@ -868,7 +1373,7 @@ function AddFeature({ onClose }: { onClose: () => void }) {
               feature: {
                 name,
                 type,
-                parameters: params,
+                parameters: featureParameters,
                 depends_on: targetSheetFeature
                   ? type === "sheet_blank" ? [] : targetSheetBlank ? [targetSheetBlank.feature_id] : []
                   : targetCncFeature ? [] : dependencies,
@@ -888,19 +1393,51 @@ function AddFeature({ onClose }: { onClose: () => void }) {
               onChange={(e) => {
                 const next = e.target.value;
                 setType(next);
-                if (["pocket", "counterbore"].includes(next) && targetDefinition?.manufacturing?.process !== "cnc")
-                  setTargetDefinitionId(targets.find((part) => part.manufacturing?.process === "cnc")?.definition_id ?? "");
+                if (["pocket", "counterbore"].includes(next)) {
+                  setTargetBodyRootId("");
+                  if (targetDefinition?.manufacturing?.process !== "cnc")
+                    setTargetDefinitionId(targets.find((part) => part.manufacturing?.process === "cnc")?.definition_id ?? "");
+                }
                 if (next === "sheet_blank") {
+                  setTargetBodyRootId("");
                   const eligible = targets.find((part) => part.manufacturing?.process === "sheet_metal"
                     && !project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id));
                   if (targetDefinition?.definition_id !== eligible?.definition_id) setTargetDefinitionId(eligible?.definition_id ?? "");
                 }
                 if (["flange", "sheet_cutout"].includes(next)) {
+                  setTargetBodyRootId("");
                   const eligible = targets.find((part) => part.manufacturing?.process === "sheet_metal"
                     && project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id));
                   if (targetDefinition?.definition_id !== eligible?.definition_id) setTargetDefinitionId(eligible?.definition_id ?? "");
                 }
-                setParams(defaults[next] || {});
+                if (bodyOperationTypes.includes(next) && !["extrude", "cut", "hole"].includes(next) && targetDefinitionId) {
+                  setTargetDefinitionId("");
+                  if (bodyRoots.length) setTargetBodyRootId(bodyRoots[0].feature_id);
+                }
+                if (!bodyOperationTypes.includes(next) && !["pocket", "counterbore", "sheet_blank", "flange", "sheet_cutout"].includes(next)) {
+                  setTargetDefinitionId("");
+                  if (bodyRoots.length) setTargetBodyRootId(bodyRoots[0].feature_id);
+                }
+                const nextParams = { ...(defaults[next] || {}) };
+                if (["fillet", "chamfer"].includes(next) && selectedEdgeUsable && topologySelection)
+                  Object.assign(nextParams, { target_feature_id: topologyRootId, edge_set: "selected",
+                    edge_reference_id: topologySelection.reference.reference_id,
+                    edge_fingerprint: topologySelection.reference.fingerprint, edge_part_id: topologySelection.partId,
+                    topology_design_version: topologySelection.designVersion });
+                if (["fillet", "chamfer"].includes(next) && selectedFaceUsable && topologySelection)
+                  Object.assign(nextParams, { target_feature_id: topologyRootId, edge_set: "face",
+                    face_reference_id: topologySelection.reference.reference_id,
+                    face_fingerprint: topologySelection.reference.fingerprint, face_part_id: topologySelection.partId,
+                    face_topology_design_version: topologySelection.designVersion });
+                if (["hollow", "draft"].includes(next) && selectedFaceUsable && topologySelection)
+                  Object.assign(nextParams, { target_feature_id: topologyRootId,
+                    face_reference_id: topologySelection.reference.reference_id,
+                    face_fingerprint: topologySelection.reference.fingerprint, face_part_id: topologySelection.partId,
+                    face_topology_design_version: topologySelection.designVersion });
+                if (next === "boolean") Object.assign(nextParams, {
+                  target_feature_id: solidRoots[0]?.feature_id ?? "", tool_feature_id: solidRoots[1]?.feature_id ?? "",
+                });
+                setParams(nextParams);
                 setProfile(next === "hole" ? "circle" : "rectangle");
                 setName(`新${featureNames[next] || "特征"}`);
               }}
@@ -913,9 +1450,23 @@ function AddFeature({ onClose }: { onClose: () => void }) {
                 ))}
             </select>
           </label>
-          {(targetSketchFeature || targetCncFeature || ["pocket", "counterbore"].includes(type)
-            || targetSheetFeature || ["sheet_blank", "flange", "sheet_cutout"].includes(type) && !hasSheetBlank) && <label className="stacked-label">目标 STEP 零件
-            <select value={targetDefinitionId} onChange={(event) => setTargetDefinitionId(event.target.value)}>
+          {showTargetPicker && <label className="stacked-label">目标零件 / 创建独立零件
+            <select value={targetSelection} onChange={(event) => {
+              const value = event.target.value;
+              if (value.startsWith("step:")) {
+                setTargetDefinitionId(value.slice(5));
+                setTargetBodyRootId("");
+              } else if (value.startsWith("body:")) {
+                setTargetDefinitionId("");
+                setTargetBodyRootId(value.slice(5));
+              } else {
+                setTargetDefinitionId("");
+                setTargetBodyRootId("");
+              }
+            }}>
+              {solidRootTypes.includes(type) && params.operation !== "cut" && <option value="">新建独立零件</option>}
+              {bodyOperationTypes.includes(type) && bodyRoots.map((feature) =>
+                <option key={feature.feature_id} value={`body:${feature.feature_id}`}>{feature.name}</option>)}
               {targets.filter((part) => ["pocket", "counterbore"].includes(type)
                 ? part.manufacturing?.process === "cnc"
                 : ["sheet_blank", "flange", "sheet_cutout"].includes(type)
@@ -923,26 +1474,48 @@ function AddFeature({ onClose }: { onClose: () => void }) {
                     && (type === "sheet_blank"
                       ? !project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id)
                       : project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id))
-                  : true)
-                .map((part) => <option key={part.definition_id} value={part.definition_id}>{part.name}</option>)}
+                  : ["extrude", "cut", "hole"].includes(type))
+                .map((part) => <option key={part.definition_id} value={`step:${part.definition_id}`}>{part.name}</option>)}
             </select>
           </label>}
-          {targetSketchFeature && <>
+          {sketchProfileFeature && <>
+            <label className="stacked-label">草图基准面
+              <select value={profilePlane} onChange={(event) => setProfilePlane(event.target.value as "XY" | "XZ" | "YZ")}>
+                <option value="XY">XY</option><option value="XZ">XZ</option><option value="YZ">YZ</option>
+              </select>
+            </label>
             <label className="stacked-label">草图轮廓
               <select value={profile} disabled={type === "hole"} onChange={(event) => setProfile(event.target.value as "rectangle" | "circle")}>
                 <option value="rectangle">矩形</option><option value="circle">圆形</option>
               </select>
             </label>
             <div className="parameter-fields">
-              {(["x", "y", "z"] as const).map((key) => <label className="parameter-field" key={key}><span>{key.toUpperCase()} 位置</span>
+              {(["x", "y", "z"] as const).map((key) => <label className="parameter-field" key={key}><span>{key === "z" ? `${profilePlane === "XY" ? "Z" : profilePlane === "XZ" ? "Y" : "X"} 法向位置` : `局部 ${key.toUpperCase()} 位置`}</span>
                 <div><input type="number" step="any" value={profileData[key]} onChange={(event) => setProfileData((value) => ({ ...value, [key]: Number(event.target.value) }))} /><em>mm</em></div></label>)}
               {profile === "circle" ? <label className="parameter-field"><span>半径</span><div><input type="number" min="0.01" step="any" value={profileData.radius} onChange={(event) => setProfileData((value) => ({ ...value, radius: Number(event.target.value) }))} /><em>mm</em></div></label> : <>
                 {(["width", "height"] as const).map((key) => <label className="parameter-field" key={key}><span>{key === "width" ? "宽度" : "高度"}</span>
                   <div><input type="number" min="0.01" step="any" value={profileData[key]} onChange={(event) => setProfileData((value) => ({ ...value, [key]: Number(event.target.value) }))} /><em>mm</em></div></label>)}
               </>}
               <label className="parameter-field"><span>拉伸/切除长度</span><div><input type="number" min="0.01" step="any" value={profileData.length} onChange={(event) => setProfileData((value) => ({ ...value, length: Number(event.target.value) }))} /><em>mm</em></div></label>
+              <label className="parameter-field"><span>反向</span><div><input type="checkbox" checked={reverse} onChange={(event) => setReverse(event.target.checked)} /></div></label>
             </div>
           </>}
+          {type === "boolean" && <section className="assumptions">
+            <strong>布尔运算</strong>
+            <p>目标体保留并更新；工具体会从装配中消耗。运算只接受未放置的原生零件根体；工具体不能带有后续特征。分割会生成独立零件。</p>
+          </section>}
+          {["fillet", "chamfer", "hollow", "draft"].includes(type) && <section className="assumptions">
+            <strong>{type === "hollow" ? "开口面" : type === "draft" ? "拔模面" : "处理目标"}</strong>
+            <p>{selectedTopologyForType && topologySelection
+              ? `${topologySelection.partName} · ${topologySelection.reference.geometry_type} · v${topologySelection.designVersion}`
+              : topologySelection ? "当前拓扑目标类型、零件或修订不匹配；请重新选择。"
+                : type === "fillet" || type === "chamfer" ? params.edge_set === "all" ? "默认处理目标零件的全部边。也可选择一条边或一个面处理局部边界。"
+                  : "局部处理需要选择当前版本中唯一的 B-rep 边或面。"
+                  : "此操作需要选择当前版本中唯一的 B-rep 面。"}</p>
+            <button type="button" className="secondary" onClick={onPickTopology} disabled={!!busy}>
+              在视口选择{requiredTopologyKind === "edge" ? "一条边" : "一个面"}
+            </button>
+          </section>}
           <label className="stacked-label">
             特征名称
             <input
@@ -952,21 +1525,36 @@ function AddFeature({ onClose }: { onClose: () => void }) {
               maxLength={100}
             />
           </label>
-          {!targetSketchFeature && <ParameterInputs descriptors={fields[type] || []} values={params}
-            onChange={(k, v) => setParams((p) => ({ ...p, [k]: v }))} />}
+          {!sketchProfileFeature && <ParameterInputs descriptors={descriptors} values={params}
+            onChange={(k, v) => setParams((current) => {
+              const next = { ...current, [k]: v };
+              if (type === "pattern" && k === "mode") next.datum_id = "";
+              if (["fillet", "chamfer"].includes(type) && k === "edge_set") Object.assign(next, {
+                edge_reference_id: "", edge_fingerprint: "", edge_part_id: "", topology_design_version: 0,
+                face_reference_id: "", face_fingerprint: "", face_part_id: "", face_topology_design_version: 0,
+              });
+              return next;
+            })} />}
           <p className="muted small">
-            {targetSketchFeature ? "草图按所选零件的局部 XY 坐标创建；草图与特征会一起暂存，并在保存版本时验证提交。"
+            {sketchProfileFeature ? targetDefinition ? "草图按所选 STEP 零件的局部坐标创建；草图与特征会一起暂存，并在保存版本时验证提交。"
+              : targetBodyRoot ? `草图和特征归属到“${targetBodyRoot.name}”；独立零件间不共享特征。`
+                : "草图和特征会一起暂存；该根特征创建新的独立零件。"
               : targetCncFeature ? "CNC 坐标以零件包围盒最小 X/Y 和最高 Z 为基准，从 +Z 顶面加工。"
                 : targetSheetFeature && type === "sheet_blank" ? "此特征会用显式输入的平板长、宽、厚度重建选中零件的实体；原始 STEP 文件仍保留为来源记录。"
                   : targetSheetFeature ? "折弯与孔槽按显式定义的平板局部坐标重建；DXF 需要匹配的折弯资料。"
-                : "坐标原点为外壳左前下角。新增特征先暂存；保存版本时统一进行精确几何计算。失败时保留当前已保存版本。"}
+                : hasSolidRoot ? "草图特征以首个参数化实体为基体；修改先暂存，保存版本时统一计算精确几何。"
+                  : "坐标原点为外壳左前下角。新增特征先暂存；保存版本时统一进行精确几何计算。失败时保留当前已保存版本。"}
           </p>
         </div>
         <footer>
           <button className="secondary" type="button" onClick={onClose}>
             取消
           </button>
-          <button className="primary" disabled={!!busy}>
+          <button className="primary" disabled={!!busy
+            || ["fillet", "chamfer", "hollow", "draft"].includes(type) && !targetBodyRoot
+            || topologyRequired && !selectedTopologyForType
+            || ["revolve", "sweep", "loft"].includes(type) && params.operation === "cut" && !targetBodyRoot
+            || missingPatternSource || missingPatternDatum || missingDraftDatum}>
             <Plus size={14} />
             暂存特征
           </button>
@@ -1000,6 +1588,15 @@ function MechanismEditor({ instance, definition }: { instance: PartInstance; def
   const [upper, setUpper] = useState("");
   const [driveMode, setDriveMode] = useState<NonNullable<Joint["drive"]>["mode"]>("position");
   const [driveValue, setDriveValue] = useState("");
+  const [mateKind, setMateKind] = useState<AssemblyMate["kind"]>("coincident");
+  const [mateChildId, setMateChildId] = useState("");
+  const [mateParentDatumId, setMateParentDatumId] = useState("");
+  const [mateChildDatumId, setMateChildDatumId] = useState("");
+  const [mateName, setMateName] = useState("面重合");
+  const [mateValue, setMateValue] = useState("");
+  const [editingMateId, setEditingMateId] = useState<string | null>(null);
+  const [lockedMateInstances, setLockedMateInstances] = useState<string[]>([]);
+  const [mateSolveReport, setMateSolveReport] = useState<MateSolveReport | null>(project.mate_solution);
   const [duration, setDuration] = useState("0.2");
   const [timeStep, setTimeStep] = useState("0.002");
   const [clearanceThreshold, setClearanceThreshold] = useState("1");
@@ -1029,6 +1626,25 @@ function MechanismEditor({ instance, definition }: { instance: PartInstance; def
   const children = physicalInstances.filter((part) => part.instance_id !== instance.instance_id);
   const child = children.find((part) => part.instance_id === childId) ?? children[0];
   const childDefinition = child && project.part_definitions.find((item) => item.definition_id === child.definition_id);
+  const mateChildren = physicalInstances.filter((part) => part.instance_id !== instance.instance_id);
+  const mateChild = mateChildren.find((part) => part.instance_id === mateChildId) ?? mateChildren[0];
+  const mateChildDefinition = mateChild && project.part_definitions.find((item) => item.definition_id === mateChild.definition_id);
+  const allowedMateDatum = (datum: Datum) => {
+    if (datum.status !== "valid") return false;
+    if (mateKind === "coincident") return ["point", "frame", "plane"].includes(datum.kind);
+    if (mateKind === "coaxial") return ["axis", "frame"].includes(datum.kind);
+    if (mateKind === "distance") return ["point", "frame"].includes(datum.kind);
+    return ["axis", "plane", "frame"].includes(datum.kind);
+  };
+  const mateParentDatums = definition.datums.filter(allowedMateDatum);
+  const selectedMateParentDatum = mateParentDatums.find((datum) => datum.datum_id === mateParentDatumId) ?? mateParentDatums[0];
+  const mateDatumPairAllowed = (parent: Datum, child: Datum) => mateKind !== "coincident"
+    || (parent.kind === "plane" ? ["plane", "point"].includes(child.kind)
+      : child.kind === "plane" ? parent.kind === "point"
+        : ["point", "frame"].includes(parent.kind) && ["point", "frame"].includes(child.kind));
+  const mateChildDatums = (mateChildDefinition?.datums ?? []).filter((datum) => allowedMateDatum(datum)
+    && (!selectedMateParentDatum || mateDatumPairAllowed(selectedMateParentDatum, datum)));
+  const selectedMateChildDatum = mateChildDatums.find((datum) => datum.datum_id === mateChildDatumId) ?? mateChildDatums[0];
   const springChild = dynamicInstances.find((part) => part.instance_id === springChildId)
     ?? dynamicInstances.find((part) => part.instance_id !== instance.instance_id);
   const springChildDefinition = springChild && project.part_definitions.find((item) => item.definition_id === springChild.definition_id);
@@ -1048,6 +1664,7 @@ function MechanismEditor({ instance, definition }: { instance: PartInstance; def
   const instanceName = (id: string) => project.instances.find((part) => part.instance_id === id)?.name ?? id;
   const selectedParentDatum = parentDatums.find((datum) => datum.datum_id === parentDatumId) ?? parentDatums[0];
   const selectedChildDatum = childDatums.find((datum) => datum.datum_id === childDatumId) ?? childDatums[0];
+  useEffect(() => { setMateSolveReport(project.mate_solution); }, [project.current_version, project.mate_solution]);
   const quaternion = (degrees: [number, number, number]) => {
     const [x, y, z] = degrees.map((angle) => angle * Math.PI / 360);
     const sx = Math.sin(x), cx = Math.cos(x), sy = Math.sin(y), cy = Math.cos(y), sz = Math.sin(z), cz = Math.cos(z);
@@ -1192,6 +1809,96 @@ function MechanismEditor({ instance, definition }: { instance: PartInstance; def
           </button>
         </div>)}
     </div>
+    <div className="section-label">装配配合 <span>{project.mates.filter((mate) => mate.status === "valid").length} 个有效</span></div>
+    {mateChildren.length > 0 ? <>
+      <form onSubmit={(event) => {
+        event.preventDefault();
+        if (!mateChild || !selectedMateParentDatum || !selectedMateChildDatum
+          || ["distance", "angle"].includes(mateKind) && !Number.isFinite(Number(mateValue))) return;
+        const mate: AssemblyMate = {
+          mate_id: editingMateId ?? `mate-${crypto.randomUUID()}`, name: mateName, kind: mateKind,
+          parent_instance_id: instance.instance_id, child_instance_id: mateChild.instance_id,
+          parent_datum_id: selectedMateParentDatum.datum_id, child_datum_id: selectedMateChildDatum.datum_id,
+          value: ["distance", "angle"].includes(mateKind) ? Number(mateValue) : null,
+          status: "valid", invalid_reason: null,
+        };
+        void tool(editingMateId ? "update_mate" : "create_mate", { mate },
+          `${editingMateId ? "更新" : "添加"} ${mateName}`).then((result) => {
+          if (result) { setEditingMateId(null); setMateValue(""); }
+        });
+      }}>
+        <label className="stacked-label">配合类型<select value={mateKind} disabled={!!busy || readOnly}
+          onChange={(event) => {
+            const next = event.target.value as AssemblyMate["kind"];
+            setMateKind(next); setMateParentDatumId(""); setMateChildDatumId(""); setMateValue("");
+            setMateName(next === "coincident" ? "面/点重合" : next === "coaxial" ? "同轴" : next === "distance" ? "距离" : "角度");
+          }}>
+          <option value="coincident">面/点重合</option><option value="coaxial">同轴</option>
+          <option value="distance">距离</option><option value="angle">角度</option>
+        </select></label>
+        <label className="stacked-label">配合到实例<select value={mateChild?.instance_id ?? ""} disabled={!!busy || readOnly}
+          onChange={(event) => { setMateChildId(event.target.value); setMateChildDatumId(""); }}>
+          {mateChildren.map((part) => <option key={part.instance_id} value={part.instance_id}>{part.name}</option>)}
+        </select></label>
+        <label className="stacked-label">本零件基准<select value={selectedMateParentDatum?.datum_id ?? ""} disabled={!!busy || readOnly}
+          onChange={(event) => { setMateParentDatumId(event.target.value); setMateChildDatumId(""); }}>
+          {mateParentDatums.map((datum) => <option key={datum.datum_id} value={datum.datum_id}>{datum.name} · {datum.kind}</option>)}
+        </select></label>
+        <label className="stacked-label">对方零件基准<select value={selectedMateChildDatum?.datum_id ?? ""} disabled={!!busy || readOnly}
+          onChange={(event) => setMateChildDatumId(event.target.value)}>
+          {mateChildDatums.map((datum) => <option key={datum.datum_id} value={datum.datum_id}>{datum.name} · {datum.kind}</option>)}
+        </select></label>
+        {["distance", "angle"].includes(mateKind) && optionalField("配合值", mateValue, setMateValue,
+          mateKind === "distance" ? "mm" : "°")}
+        <label className="stacked-label">配合名称<input value={mateName} maxLength={100} required disabled={!!busy || readOnly}
+          onChange={(event) => setMateName(event.target.value)} /></label>
+        <button className="secondary" disabled={!!busy || readOnly || !mateChild || !selectedMateParentDatum
+          || !selectedMateChildDatum || ["distance", "angle"].includes(mateKind) && !Number.isFinite(Number(mateValue))}>
+          {editingMateId ? "暂存配合修改" : "添加配合"}
+        </button>
+        {editingMateId && <button className="text-button" type="button" onClick={() => setEditingMateId(null)}>取消编辑</button>}
+      </form>
+      <div className="operation-list">
+        {project.mates.filter((mate) => mate.parent_instance_id === instance.instance_id || mate.child_instance_id === instance.instance_id)
+          .map((mate) => <div className="operation-row" key={mate.mate_id}>
+            <div><strong>{mate.name} · {mate.kind}</strong>
+              <span>{mate.parent_instance_id} ↔ {mate.child_instance_id} · {mate.parent_datum_id} / {mate.child_datum_id}
+                {mate.value === null ? "" : ` · ${mate.value}${mate.kind === "distance" ? " mm" : "°"}`}
+                {mate.status === "invalid" ? ` · ${mate.invalid_reason}` : ""}</span></div>
+            {mate.parent_instance_id === instance.instance_id && <button className="icon-button" aria-label={`编辑配合 ${mate.name}`}
+              disabled={!!busy || readOnly} onClick={() => {
+                setEditingMateId(mate.mate_id); setMateKind(mate.kind); setMateChildId(mate.child_instance_id);
+                setMateParentDatumId(mate.parent_datum_id); setMateChildDatumId(mate.child_datum_id);
+                setMateName(mate.name); setMateValue(mate.value === null ? "" : String(mate.value));
+              }}>编辑</button>}
+            <button className="icon-button" aria-label={`删除配合 ${mate.name}`} disabled={!!busy || readOnly}
+              onClick={() => window.confirm(`删除配合“${mate.name}”？`) && void tool("delete_mate",
+                { mate_id: mate.mate_id, confirm: true }, `删除配合 ${mate.name}`)}><Trash2 size={14} /></button>
+          </div>)}
+      </div>
+      <details className="mate-lock-list"><summary>显式固定装配中的实例</summary>
+        <p className="muted small">求解不会移动这些实例。没有固定实例时，整体平移和旋转也计入自由度。</p>
+        {physicalInstances.map((part) => <label className="check-label" key={part.instance_id}>
+          <input type="checkbox" checked={lockedMateInstances.includes(part.instance_id)} disabled={!!busy || readOnly}
+            onChange={(event) => setLockedMateInstances((current) => event.target.checked
+              ? [...new Set([...current, part.instance_id])]
+              : current.filter((id) => id !== part.instance_id))} />{part.name}
+        </label>)}
+      </details>
+      <button className="secondary" type="button" disabled={!!busy || readOnly || !project.mates.length}
+        onClick={async () => {
+          const report = await tool("solve_assembly_mates", { locked_instance_ids: lockedMateInstances }, "求解装配配合") as MateSolveReport | undefined;
+          if (report) setMateSolveReport(report);
+        }}>求解装配配合</button>
+      {mateSolveReport && <div className="operation-list" role="status" aria-live="polite">
+        <p><strong>{mateSolveReport.status === "solved" ? "配合已求解" : mateSolveReport.status === "underconstrained"
+          ? `欠约束 · ${mateSolveReport.degrees_of_freedom} 个自由度`
+          : mateSolveReport.status === "overconstrained" ? "过约束"
+            : mateSolveReport.status === "conflict" ? "配合冲突" : mateSolveReport.status === "no_mates" ? "没有配合" : "配合无效"}</strong>
+          {` · v${mateSolveReport.design_version} · 最大位置残差 ${mateSolveReport.maximum_position_error_mm.toExponential(2)} mm · 最大角残差 ${mateSolveReport.maximum_angle_error_degrees.toExponential(2)}°`}</p>
+        {mateSolveReport.diagnostics.map((message) => <p className="muted small" key={message}>{message}</p>)}
+      </div>}
+    </> : <p className="muted small">装配中还没有其他实体零件可添加配合。</p>}
     <button className="secondary" type="button" disabled={!!busy || readOnly} onClick={async () => {
       const result = await tool("list_assembly", {}, "读取关节拓扑") as { joint_topology?: typeof topology } | undefined;
       setTopology(result?.joint_topology ?? null);
@@ -3090,13 +3797,14 @@ export default function App() {
     [transformMode, setTransformMode] = useState<"select" | "translate">("select"),
     [topologySelectionMode, setTopologySelectionMode] = useState(false);
   const [selectedTopology, setSelectedTopology] = useState<TopologySelection | null>(null);
+  const [featureTopologyPicking, setFeatureTopologyPicking] = useState(false);
   const [checkFilter, setCheckFilter] = useState<"all" | Check["status"]>("all");
   const [dockHeight, setDockHeight] = useState<number | null>(null);
   const editorGridRef = useRef<HTMLElement>(null);
   const dockRef = useRef<HTMLElement>(null);
   const dockDrag = useRef<{ pointerId: number; startY: number; startHeight: number } | null>(null);
   const [dialog, setDialog] = useState<
-      "new" | "add" | "step" | "json" | "history" | "candidates" | "spec" | "brief" | "agent" | "drawing" | null
+      "new" | "add" | "sketch" | "step" | "json" | "history" | "candidates" | "spec" | "brief" | "agent" | "drawing" | null
     >(null),
     [exportOpen, setExportOpen] = useState(false),
     [drawingTolerance, setDrawingTolerance] = useState(""),
@@ -3467,6 +4175,9 @@ export default function App() {
             <Plus size={15} />
             添加特征
           </button>
+          <button disabled={!project || !!busy || !canEditProject} onClick={() => { setTopologySelectionMode(false); setDialog("sketch"); }}>
+            <Ruler size={14} />草图{project?.sketches.length ? ` · ${project.sketches.length}` : ""}
+          </button>
           <button
             disabled={!project || !!busy}
             onClick={() =>
@@ -3817,7 +4528,14 @@ export default function App() {
           <div className="viewport-lazy-frame">
             <Suspense fallback={<div className="viewport-lazy-fallback" role="status">加载三维视图…</div>}>
               <Viewport view={view} transformMode={transformMode} topologySelectionMode={topologySelectionMode}
-                onTopologySelect={setSelectedTopology} />
+                onTopologySelect={(selection) => {
+                  setSelectedTopology(selection);
+                  if (featureTopologyPicking && selection) {
+                    setFeatureTopologyPicking(false);
+                    setTopologySelectionMode(false);
+                    setDialog("add");
+                  }
+                }} />
             </Suspense>
           </div>
         </section>
@@ -4223,8 +4941,11 @@ export default function App() {
         </Modal>
       )}
       {dialog === "add" && project && (
-        <AddFeature onClose={() => setDialog(null)} />
+        <AddFeature topologySelection={selectedTopology} onClose={() => setDialog(null)}
+          onPickTopology={() => { setFeatureTopologyPicking(true); setDialog(null); setTopologySelectionMode(true); setTransformMode("select"); }} />
       )}
+      {dialog === "sketch" && project && <SketchEditorDialog topologySelection={selectedTopology}
+        onClose={() => setDialog(null)} onPickFace={() => { setDialog(null); setTopologySelectionMode(true); setTransformMode("select"); }} />}
       {dialog === "step" && <StepImportDialog onClose={() => setDialog(null)} />}
       {dialog === "json" && <JsonImportDialog onClose={() => setDialog(null)} />}
       {dialog === "spec" && project && (

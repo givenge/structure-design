@@ -3,8 +3,10 @@ import math
 import cadquery as cq
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app.cad import build_geometry
+from app.domain import Feature, Project
 from app.main import create_app
 from auth_helpers import login
 
@@ -585,3 +587,328 @@ def test_hollow_opens_an_extruded_solid_and_invalid_wall_thickness_rolls_back(tm
         assert response.json()["detail"]["code"] == "geometry_failure"
         assert client.get(url).json()["current_version"] == 4
         assert step_path.read_bytes() == step_bytes
+
+
+def blank_block(client):
+    project = client.post("/api/v1/projects", json={"template_id": "blank"}).json()
+    url = f"/api/v1/projects/{project['id']}"
+    response = client.post(f"{url}/tools", json={
+        "tool": "apply_design_changes", "expected_version": 1,
+        "arguments": {"idempotency_key": "blank-block-root", "changes": [
+            {"tool": "create_sketch", "arguments": {"sketch": rectangle(
+                "block-profile", plane="XY", origin=[0, 0, 0], width=20, height=20)}},
+            {"tool": "create_feature", "arguments": {"feature": {
+                "feature_id": "block", "name": "测试块", "type": "extrude",
+                "parameters": {"sketch_id": "block-profile", "length": 20, "reverse": False},
+                "depends_on": [],
+            }}},
+        ]},
+    })
+    assert response.status_code == 200, response.text
+    return response.json()["project"], url
+
+
+def add_datum(client, project, url, datum_id, kind, position, rotation=None):
+    response = client.post(f"{url}/tools", json={
+        "tool": "create_datum", "expected_version": project["current_version"],
+        "arguments": {"definition_id": "block", "datum": {
+            "datum_id": datum_id, "name": datum_id, "kind": kind,
+            "pose": {"translation_mm": position, "rotation_xyzw": rotation or [0, 0, 0, 1]},
+        }},
+    })
+    assert response.status_code == 200, response.text
+    return response.json()["project"]
+
+
+def block_face(project, axis="z"):
+    part = next(item for item in project["geometry"]["parts"] if item["part_id"] == "block")
+    faces = [reference for reference in part["topology_refs"]
+             if reference["kind"] == "face" and reference["geometry_type"] == "PLANE"
+             and reference["selectable"]]
+    if axis == "z":
+        reference = max((item for item in faces if item["normal"] == [0, 0, 1]),
+                        key=lambda item: item["point_mm"][2])
+    else:
+        reference = max((item for item in faces if abs(item["normal"][0]) > 0.9),
+                        key=lambda item: item["area_mm2"])
+    return part, reference
+
+
+def face_target(project, part, reference):
+    return {
+        "face_reference_id": reference["reference_id"],
+        "face_fingerprint": reference["fingerprint"],
+        "face_part_id": part["part_id"],
+        "face_topology_design_version": project["current_version"],
+    }
+
+
+@pytest.mark.parametrize("direction", ["inward", "outward"])
+def test_selected_opening_face_hollows_in_both_directions_and_preserves_step_on_failure(tmp_path, direction):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project, url = blank_block(client)
+        part, face = block_face(project)
+        original_volume = project["geometry"]["exact"]["volume_mm3"]
+        parameters = {"target_feature_id": "block", "thickness": 1000, "direction": direction,
+                      **face_target(project, part, face)}
+        if direction == "inward":
+            rejected = client.post(f"{url}/tools", json={"tool": "create_feature",
+                "expected_version": project["current_version"], "arguments": {"feature": {
+                    "feature_id": "bad-hollow", "name": "无效抽壳", "type": "hollow",
+                    "parameters": parameters, "depends_on": ["block"],
+                }}})
+            assert rejected.status_code == 422 and rejected.json()["detail"]["code"] == "geometry_failure"
+            assert client.get(url).json()["current_version"] == project["current_version"]
+
+        parameters["thickness"] = 1
+        changed = client.post(f"{url}/tools", json={"tool": "create_feature",
+            "expected_version": project["current_version"], "arguments": {"feature": {
+                "feature_id": "hollow", "name": "选面抽壳", "type": "hollow",
+                "parameters": parameters, "depends_on": ["block"],
+            }}})
+        assert changed.status_code == 200, changed.text
+        project = changed.json()["project"]
+        volume = project["geometry"]["exact"]["volume_mm3"]
+        if direction == "inward":
+            assert volume < original_volume
+        else:
+            assert volume != pytest.approx(original_volume)
+        step_path = client.app.state.service.store.artifact_dir(project["id"], project["current_version"]) / "model.step"
+        step_bytes = step_path.read_bytes()
+        step = cq.importers.importStep(str(step_path)).val()
+        assert step.isValid() and len(step.Solids()) == 1
+        assert step.Volume() == pytest.approx(volume, rel=1e-7)
+        if direction == "outward":
+            bounds = step.BoundingBox()
+            assert bounds.xmin < -0.9 and bounds.zmin < -0.9
+
+        stale = client.post(f"{url}/tools", json={"tool": "create_feature",
+            "expected_version": project["current_version"], "arguments": {"feature": {
+                "feature_id": "stale-hollow", "name": "过期选面", "type": "hollow",
+                "parameters": {**parameters, "face_topology_design_version": 2}, "depends_on": ["block"],
+            }}})
+        assert stale.status_code == 409
+        assert stale.json()["detail"]["code"] == "stale_face_reference"
+        assert client.get(url).json()["current_version"] == project["current_version"]
+        assert step_path.read_bytes() == step_bytes
+
+
+@pytest.mark.parametrize(("kind", "size"), [("fillet", 0.5), ("chamfer", 0.5)])
+def test_face_edge_treatment_uses_the_selected_face_boundary_and_reads_back_step(tmp_path, kind, size):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project, url = blank_block(client)
+        part, face = block_face(project)
+        parameters = {"target_feature_id": "block", "size": size, "edge_set": "face",
+                      **face_target(project, part, face)}
+        changed = client.post(f"{url}/tools", json={"tool": "create_feature",
+            "expected_version": project["current_version"], "arguments": {"feature": {
+                "feature_id": "treatment", "name": "选面边缘处理", "type": kind,
+                "parameters": parameters, "depends_on": ["block"],
+            }}})
+        assert changed.status_code == 200, changed.text
+        project = changed.json()["project"]
+        assert project["geometry"]["exact"]["valid"]
+        step = cq.importers.importStep(str(client.app.state.service.store.artifact_dir(
+            project["id"], project["current_version"]) / "model.step")).val()
+        assert step.isValid() and len(step.Solids()) == 1
+        assert step.Volume() == pytest.approx(project["geometry"]["exact"]["volume_mm3"], rel=1e-7)
+
+
+def test_selected_face_draft_uses_local_axis_and_neutral_plane_datums(tmp_path):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project, url = blank_block(client)
+        project = add_datum(client, project, url, "pull-axis", "axis", [0, 0, 0])
+        project = add_datum(client, project, url, "parallel-neutral", "plane", [0, 0, 0],
+                            [0, math.sqrt(0.5), 0, math.sqrt(0.5)])
+        project = add_datum(client, project, url, "neutral-plane", "plane", [0, 0, 0])
+        part, face = block_face(project, axis="x")
+        original_volume = project["geometry"]["exact"]["volume_mm3"]
+        bad = client.post(f"{url}/tools", json={"tool": "create_feature",
+            "expected_version": project["current_version"], "arguments": {"feature": {
+                "feature_id": "bad-draft", "name": "平行中性面", "type": "draft",
+                "parameters": {"target_feature_id": "block", "angle_degrees": 2,
+                    "axis_datum_id": "pull-axis", "neutral_plane_datum_id": "parallel-neutral",
+                    **face_target(project, part, face)},
+                "depends_on": ["block"],
+            }}})
+        assert bad.status_code == 422 and bad.json()["detail"]["code"] == "geometry_failure"
+        assert client.get(url).json()["current_version"] == project["current_version"]
+        changed = client.post(f"{url}/tools", json={"tool": "create_feature",
+            "expected_version": project["current_version"], "arguments": {"feature": {
+                "feature_id": "draft", "name": "侧壁拔模", "type": "draft",
+                "parameters": {"target_feature_id": "block", "angle_degrees": 2,
+                    "axis_datum_id": "pull-axis", "neutral_plane_datum_id": "neutral-plane",
+                    **face_target(project, part, face)},
+                "depends_on": ["block"],
+            }}})
+        assert changed.status_code == 200, changed.text
+        project = changed.json()["project"]
+        assert project["geometry"]["exact"]["valid"]
+        assert project["geometry"]["exact"]["volume_mm3"] != pytest.approx(original_volume)
+        step = cq.importers.importStep(str(client.app.state.service.store.artifact_dir(
+            project["id"], project["current_version"]) / "model.step")).val()
+        assert step.isValid() and len(step.Solids()) == 1
+
+
+def test_current_face_target_must_be_selectable_and_unique(tmp_path):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project, _ = blank_block(client)
+        part, face = block_face(project)
+        candidate = Project.model_validate(project).model_copy(deep=True)
+        candidate_part = next(item for item in candidate.geometry["parts"] if item["part_id"] == part["part_id"])
+        next(item for item in candidate_part["topology_refs"] if item["reference_id"] == face["reference_id"])["selectable"] = False
+        candidate.features.append(Feature.model_validate({
+            "feature_id": "ambiguous-face", "name": "歧义面抽壳", "type": "hollow",
+            "parameters": {"target_feature_id": "block", "thickness": 1, **face_target(project, part, face)},
+            "depends_on": ["block"],
+        }))
+        with pytest.raises(ValidationError, match="unique B-rep target"):
+            Project.model_validate(candidate.model_dump())
+
+
+@pytest.mark.parametrize("kind", ["revolve", "sweep", "loft"])
+def test_revolve_sweep_and_loft_can_cut_a_target_body_and_step_roundtrips(tmp_path, kind):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project, url = blank_block(client)
+        original_volume = project["geometry"]["exact"]["volume_mm3"]
+        if kind == "revolve":
+            sketches = [rectangle("profile", plane="XZ", origin=[2, 0, 5], width=2, height=10)]
+            parameters = {"sketch_id": "profile", "angle_degrees": 360, "axis": "y",
+                          "axis_position": -2, "operation": "cut", "target_feature_id": "block"}
+        elif kind == "sweep":
+            sketches = [
+                {"sketch_id": "profile", "name": "圆截面", "plane": "XY", "origin": [5, 5, 5],
+                 "entities": [{"entity_id": "circle", "type": "circle", "center": [0, 0], "radius": 2}],
+                 "constraints": [{"kind": "fixed", "entity_ids": ["circle"]}]},
+                {"sketch_id": "path", "name": "轴向路径", "plane": "XZ", "origin": [5, 5, 5],
+                 "entities": [{"entity_id": "line", "type": "line", "start": [0, 0], "end": [0, 10]}],
+                 "constraints": [{"kind": "fixed", "entity_ids": ["line"]}]},
+            ]
+            parameters = {"profile_sketch_id": "profile", "path_sketch_id": "path",
+                          "operation": "cut", "target_feature_id": "block"}
+        else:
+            sketches = [rectangle("section-a", plane="XY", origin=[8, 8, 5], width=4, height=4),
+                        rectangle("section-b", plane="XY", origin=[8, 8, 15], width=4, height=4)]
+            parameters = {"section_sketch_ids": ["section-a", "section-b"], "ruled": False,
+                          "operation": "cut", "target_feature_id": "block"}
+        changes = [{"tool": "create_sketch", "arguments": {"sketch": sketch}} for sketch in sketches]
+        changes.append({"tool": "create_feature", "arguments": {"feature": {
+            "feature_id": "cut-profile", "name": "通用轮廓切除", "type": kind,
+            "parameters": parameters, "depends_on": ["block"],
+        }}})
+        response = client.post(f"{url}/tools", json={"tool": "apply_design_changes",
+            "expected_version": project["current_version"],
+            "arguments": {"idempotency_key": f"cut-{kind}", "changes": changes}})
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        assert project["geometry"]["exact"]["valid"]
+        assert project["geometry"]["exact"]["volume_mm3"] < original_volume - 1
+        step_path = client.app.state.service.store.artifact_dir(project["id"], project["current_version"]) / "model.step"
+        step_bytes = step_path.read_bytes()
+        step = cq.importers.importStep(str(step_path)).val()
+        assert step.isValid() and len(step.Solids()) == 1
+        assert step.Volume() == pytest.approx(project["geometry"]["exact"]["volume_mm3"], rel=1e-7)
+
+        if kind == "revolve":
+            outside = rectangle("outside-profile", plane="XZ", origin=[500, 0, 5], width=2, height=10)
+            rejected = client.post(f"{url}/tools", json={"tool": "apply_design_changes",
+                "expected_version": project["current_version"], "arguments": {"idempotency_key": "outside-cut",
+                    "changes": [{"tool": "create_sketch", "arguments": {"sketch": outside}},
+                        {"tool": "create_feature", "arguments": {"feature": {
+                            "feature_id": "outside-cut", "name": "无交集旋转切除", "type": "revolve",
+                            "parameters": {**parameters, "sketch_id": "outside-profile"},
+                            "depends_on": ["block"],
+                        }}}]}})
+            assert rejected.status_code == 422
+            assert rejected.json()["detail"]["code"] == "geometry_failure"
+            assert client.get(url).json()["current_version"] == project["current_version"]
+            assert step_path.read_bytes() == step_bytes
+
+
+@pytest.mark.parametrize("mode", ["rectangular", "circular"])
+def test_datum_rectangular_and_circular_patterns_copy_real_additive_features(tmp_path, mode):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project, url = blank_block(client)
+        datum_id, kind, position = (("pattern-plane", "plane", [0, 0, 20]) if mode == "rectangular"
+                                    else ("pattern-axis", "axis", [10, 10, 20]))
+        rotation = [0, 0, math.sin(math.pi / 4), math.cos(math.pi / 4)] if mode == "rectangular" else None
+        project = add_datum(client, project, url, datum_id, kind, position, rotation)
+        center = [10, 10] if mode == "rectangular" else [2, 2]
+        sketch = {"sketch_id": "seed-profile", "name": "凸台截面", "plane": "XY", "origin": [0, 0, 20],
+            "entities": [{"entity_id": "circle", "type": "circle", "center": center, "radius": 1}],
+            "constraints": [{"kind": "fixed", "entity_ids": ["circle"]}]}
+        seeded = client.post(f"{url}/tools", json={"tool": "apply_design_changes",
+            "expected_version": project["current_version"], "arguments": {"idempotency_key": f"seed-{mode}",
+                "changes": [{"tool": "create_sketch", "arguments": {"sketch": sketch}},
+                    {"tool": "create_feature", "arguments": {"feature": {
+                        "feature_id": "seed", "name": "陣列种子", "type": "extrude",
+                        "parameters": {"sketch_id": "seed-profile", "length": 2, "reverse": False},
+                        "depends_on": ["block"],
+                    }}}]}})
+        assert seeded.status_code == 200, seeded.text
+        project = seeded.json()["project"]
+        original_volume = project["geometry"]["exact"]["volume_mm3"]
+        parameters = {"target_feature_id": "seed", "count": 2 if mode == "rectangular" else 4,
+            "spacing": 5, "axis": "x", "mode": mode, "row_count": 2, "row_spacing": 5,
+            "datum_id": datum_id, "angle_degrees": 360}
+        changed = client.post(f"{url}/tools", json={"tool": "create_feature",
+            "expected_version": project["current_version"], "arguments": {"feature": {
+                "feature_id": "pattern", "name": "基准阵列", "type": "pattern", "parameters": parameters,
+                "depends_on": ["block", "seed"],
+            }}})
+        assert changed.status_code == 200, changed.text
+        project = changed.json()["project"]
+        assert project["geometry"]["exact"]["volume_mm3"] > original_volume
+        step = cq.importers.importStep(str(client.app.state.service.store.artifact_dir(
+            project["id"], project["current_version"]) / "model.step")).val()
+        assert step.isValid() and len(step.Solids()) == 1
+        invalid_mode = "circular" if mode == "rectangular" else "rectangular"
+        wrong_datum = client.post(f"{url}/tools", json={"tool": "create_feature",
+            "expected_version": project["current_version"], "arguments": {"feature": {
+                "feature_id": "wrong-datum-pattern", "name": "基准类型不匹配", "type": "pattern",
+                "parameters": {**parameters, "mode": invalid_mode},
+                "depends_on": ["block", "seed"],
+            }}})
+        assert wrong_datum.status_code == 422
+        assert client.get(url).json()["current_version"] == project["current_version"]
+
+
+def test_circular_datum_pattern_repeats_cutting_features(tmp_path):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project, url = blank_block(client)
+        project = add_datum(client, project, url, "hole-axis", "axis", [10, 10, 20])
+        sketch = {"sketch_id": "hole-profile", "name": "孔截面", "plane": "XY", "origin": [0, 0, 20],
+            "entities": [{"entity_id": "circle", "type": "circle", "center": [4, 10], "radius": 1}],
+            "constraints": [{"kind": "fixed", "entity_ids": ["circle"]}]}
+        seeded = client.post(f"{url}/tools", json={"tool": "apply_design_changes",
+            "expected_version": project["current_version"], "arguments": {"idempotency_key": "hole-pattern-seed",
+                "changes": [{"tool": "create_sketch", "arguments": {"sketch": sketch}},
+                    {"tool": "create_feature", "arguments": {"feature": {
+                        "feature_id": "hole", "name": "种子孔", "type": "hole",
+                        "parameters": {"sketch_id": "hole-profile", "length": 20, "reverse": True},
+                        "depends_on": ["block"],
+                    }}}]}})
+        assert seeded.status_code == 200, seeded.text
+        project = seeded.json()["project"]
+        original_volume = project["geometry"]["exact"]["volume_mm3"]
+        changed = client.post(f"{url}/tools", json={"tool": "create_feature",
+            "expected_version": project["current_version"], "arguments": {"feature": {
+                "feature_id": "hole-pattern", "name": "圆周孔阵列", "type": "pattern",
+                "parameters": {"target_feature_id": "hole", "count": 4, "spacing": 5, "axis": "x",
+                    "mode": "circular", "row_count": 1, "row_spacing": 5,
+                    "datum_id": "hole-axis", "angle_degrees": 360},
+                "depends_on": ["block", "hole"],
+            }}})
+        assert changed.status_code == 200, changed.text
+        project = changed.json()["project"]
+        assert project["geometry"]["exact"]["volume_mm3"] < original_volume - 10
+        step = cq.importers.importStep(str(client.app.state.service.store.artifact_dir(
+            project["id"], project["current_version"]) / "model.step")).val()
+        assert step.isValid() and len(step.Solids()) == 1

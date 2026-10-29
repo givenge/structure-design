@@ -2,7 +2,7 @@
 from itertools import combinations
 import math
 
-from .domain import Project
+from .domain import Project, SOLID_ROOT_TYPES
 
 
 def overlap(a, b) -> bool:
@@ -398,8 +398,14 @@ def run_checks(project: Project) -> list[dict]:
                            "suggestion": suggestion, "design_version": project.current_version,
                            "rule_set_id": project.rule_set.rule_set_id, "rule_set_version": project.rule_set.version})
 
+        generated_solid = any(feature.type in SOLID_ROOT_TYPES
+                              and feature.parameters.get("operation", "add") == "add"
+                              and feature.target_definition_id is None and not feature.depends_on
+                              for feature in project.features)
         add("geometry.exact_solid", bool(exact.get("valid")) and exact.get("solid_count", 0) > 0, [],
-            "OCCT 导入装配实体有效" if exact.get("valid") else "尚无有效的 OCCT 实体", "修复 STEP 来源或 CAD 诊断")
+            "OCCT 参数化零件实体有效" if generated_solid and exact.get("valid")
+            else "OCCT 导入装配实体有效" if exact.get("valid")
+            else "尚无有效的 OCCT 实体", "修复 CAD 诊断")
         for pair in (project.geometry or {}).get("clearances", []):
             distance = pair["distance_mm"]
             add("geometry.exact_clearance", distance + 1e-6 >= project.spec.min_clearance, pair["feature_ids"],

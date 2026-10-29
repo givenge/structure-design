@@ -3,7 +3,8 @@ export type ParameterField = {
   label: string;
   unit?: string;
   options?: string[];
-  choices?: "features" | "sketches";
+  optionLabels?: Record<string, string>;
+  choices?: "features" | "sketches" | "datums" | "axisDatums" | "planeDatums";
   format?: "id-list";
 };
 export const featureNames: Record<string, string> = {
@@ -24,6 +25,16 @@ export const featureNames: Record<string, string> = {
   extrude: "拉伸凸台",
   cut: "切除轮廓",
   hole: "圆孔",
+  revolve: "旋转实体",
+  fillet: "圆角",
+  chamfer: "倒角",
+  hollow: "抽壳",
+  draft: "拔模",
+  pattern: "阵列",
+  mirror: "镜像",
+  boolean: "布尔运算 / 拆分",
+  sweep: "扫掠实体",
+  loft: "放样实体",
 };
 const field = (key: string, label: string, unit = "mm"): ParameterField => ({
   key,
@@ -100,19 +111,26 @@ export const fields: Record<string, ParameterField[]> = {
   sheet_blank: [field("length", "板长"), field("width", "板宽"), field("thickness", "板厚")],
   flange: [{ key: "side", label: "折弯边", options: ["front", "back", "left", "right"] }, { key: "direction", label: "法兰方向", options: ["up", "down"] }, field("position", "沿边起点"), field("length", "法兰长度"), field("height", "法兰高度"), field("inside_radius", "内弯半径"), field("corner_relief", "角部避让")],
   sheet_cutout: [{ key: "shape", label: "轮廓类型", options: ["hole", "slot"] }, field("x", "孔中心 X / 槽起点 X"), field("y", "孔中心 Y / 槽起点 Y"), field("length", "孔径 / 槽长"), field("width", "槽宽"), field("corner_radius", "槽端圆角"), field("min_edge_distance", "最小板边距")],
-  extrude: [choice("sketch_id", "截面草图", "sketches"), field("length", "拉伸长度")],
-  cut: [choice("sketch_id", "切除草图", "sketches"), field("length", "切除长度")],
-  hole: [choice("sketch_id", "孔截面", "sketches"), field("length", "孔深")],
-  revolve: [choice("sketch_id", "旋转草图", "sketches"), field("angle_degrees", "旋转角度", "°"), { key: "axis", label: "旋转轴", options: ["x", "y"] }, field("axis_position", "轴线位置")],
-  fillet: [choice("target_feature_id", "目标特征", "features"), field("size", "圆角尺寸"), { key: "edge_set", label: "边集", options: ["all"] }],
-  chamfer: [choice("target_feature_id", "目标特征", "features"), field("size", "倒角尺寸"), { key: "edge_set", label: "边集", options: ["all"] }],
-  hollow: [choice("target_feature_id", "目标特征", "features"), field("thickness", "壁厚")],
-  pattern: [choice("target_feature_id", "阵列来源", "features"), field("count", "数量", "件"), field("spacing", "间距"), { key: "axis", label: "阵列方向", options: ["x", "y", "z"] }],
+  extrude: [choice("sketch_id", "截面草图", "sketches"), field("length", "拉伸长度"), { key: "reverse", label: "反向", options: ["false", "true"] }],
+  cut: [choice("sketch_id", "切除草图", "sketches"), field("length", "切除长度"), { key: "reverse", label: "反向", options: ["false", "true"] }],
+  hole: [choice("sketch_id", "孔截面", "sketches"), field("length", "孔深"), { key: "reverse", label: "反向", options: ["false", "true"] }],
+  revolve: [choice("sketch_id", "旋转草图", "sketches"), field("angle_degrees", "旋转角度", "°"), { key: "axis", label: "旋转轴", options: ["x", "y"] }, field("axis_position", "轴线位置"), { key: "operation", label: "操作", options: ["add", "cut"], optionLabels: { add: "凸台", cut: "切除" } }, choice("target_feature_id", "切除目标", "features")],
+  fillet: [choice("target_feature_id", "目标特征", "features"), { key: "edge_set", label: "处理目标", options: ["all", "selected", "face"], optionLabels: { all: "全部边", selected: "选定边", face: "选定面的边" } }, field("size", "圆角尺寸")],
+  chamfer: [choice("target_feature_id", "目标特征", "features"), { key: "edge_set", label: "处理目标", options: ["all", "selected", "face"], optionLabels: { all: "全部边", selected: "选定边", face: "选定面的边" } }, field("size", "倒角尺寸")],
+  hollow: [choice("target_feature_id", "目标零件", "features"), field("thickness", "壁厚"), { key: "direction", label: "厚度方向", options: ["inward", "outward"], optionLabels: { inward: "向内", outward: "向外" } }],
+  draft: [choice("target_feature_id", "目标零件", "features"), field("angle_degrees", "拔模角", "°"), choice("axis_datum_id", "拔模方向轴", "axisDatums"), choice("neutral_plane_datum_id", "中性面", "planeDatums")],
+  pattern: [choice("target_feature_id", "阵列来源", "features"), { key: "mode", label: "阵列类型", options: ["linear", "rectangular", "circular"], optionLabels: { linear: "线性", rectangular: "矩形", circular: "圆周" } }, field("count", "第一方向数量", "件"), field("spacing", "第一方向间距"), { key: "axis", label: "线性方向", options: ["x", "y", "z"] }, field("row_count", "第二方向数量", "件"), field("row_spacing", "第二方向间距"), choice("datum_id", "阵列基准", "datums"), field("angle_degrees", "圆周角度", "°")],
   mirror: [choice("target_feature_id", "镜像来源", "features"), { key: "plane", label: "镜像平面", options: ["XY", "XZ", "YZ"] }, field("offset", "平面偏移")],
-  sweep: [choice("profile_sketch_id", "扫掠截面", "sketches"), choice("path_sketch_id", "扫掠路径", "sketches")],
-  loft: [{ key: "section_sketch_ids", label: "放样截面 ID（逗号分隔）", format: "id-list" }, { key: "ruled", label: "直纹", options: ["false", "true"] }],
+  boolean: [
+    { key: "operation", label: "运算", options: ["fuse", "common", "cut", "split"],
+      optionLabels: { fuse: "并集 (Fuse)", common: "交集 (Common)", cut: "差集 (Cut)", split: "分割 (Split)" } },
+    choice("target_feature_id", "目标零件", "features"),
+    choice("tool_feature_id", "工具零件", "features"),
+  ],
+  sweep: [choice("profile_sketch_id", "扫掠截面", "sketches"), choice("path_sketch_id", "扫掠路径", "sketches"), { key: "operation", label: "操作", options: ["add", "cut"], optionLabels: { add: "凸台", cut: "切除" } }, choice("target_feature_id", "切除目标", "features")],
+  loft: [{ key: "section_sketch_ids", label: "放样截面 ID（逗号分隔）", format: "id-list" }, { key: "ruled", label: "直纹", options: ["false", "true"] }, { key: "operation", label: "操作", options: ["add", "cut"], optionLabels: { add: "凸台", cut: "切除" } }, choice("target_feature_id", "切除目标", "features")],
 };
-export const defaults: Record<string, Record<string, number | string>> = {
+export const defaults: Record<string, Record<string, number | string | string[]>> = {
   shell: { length: 150, width: 100, height: 40, wall_thickness: 2, floor_thickness: 2, corner_radius: 4, draft_angle: 1 },
   lid: { thickness: 2, gap: 0.2, hole_clearance: 0.4, seal_groove_width: 0, seal_groove_depth: 0, seal_groove_inset: 10 },
   component: { x: 30, y: 72, z: 5, length: 30, width: 12, height: 12 },
@@ -127,4 +145,13 @@ export const defaults: Record<string, Record<string, number | string>> = {
   sheet_blank: { length: 100, width: 60, thickness: 2 },
   flange: { side: "front", direction: "up", position: 4, length: 42, height: 15, inside_radius: 2, corner_relief: 4 },
   sheet_cutout: { shape: "hole", x: 50, y: 30, length: 6, width: 6, corner_radius: 0, min_edge_distance: 4 },
+  fillet: { target_feature_id: "", size: 1, edge_set: "all", edge_reference_id: "", edge_fingerprint: "", edge_part_id: "", topology_design_version: 0, face_reference_id: "", face_fingerprint: "", face_part_id: "", face_topology_design_version: 0 },
+  chamfer: { target_feature_id: "", size: 1, edge_set: "all", edge_reference_id: "", edge_fingerprint: "", edge_part_id: "", topology_design_version: 0, face_reference_id: "", face_fingerprint: "", face_part_id: "", face_topology_design_version: 0 },
+  hollow: { target_feature_id: "", thickness: 1, direction: "inward", face_reference_id: "", face_fingerprint: "", face_part_id: "", face_topology_design_version: 0 },
+  draft: { target_feature_id: "", angle_degrees: 1, face_reference_id: "", face_fingerprint: "", face_part_id: "", face_topology_design_version: 0, axis_datum_id: "", neutral_plane_datum_id: "" },
+  pattern: { target_feature_id: "", count: 2, spacing: 10, axis: "x", mode: "linear", row_count: 2, row_spacing: 10, datum_id: "", angle_degrees: 360 },
+  revolve: { sketch_id: "", angle_degrees: 360, axis: "y", axis_position: 0, operation: "add", target_feature_id: "" },
+  sweep: { profile_sketch_id: "", path_sketch_id: "", operation: "add", target_feature_id: "" },
+  loft: { section_sketch_ids: [], ruled: "false", operation: "add", target_feature_id: "" },
+  boolean: { operation: "fuse", target_feature_id: "", tool_feature_id: "" },
 };

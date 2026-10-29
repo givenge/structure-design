@@ -204,6 +204,9 @@ export const geometrySchema = z.object({
     sketch_id: z.string(),
     plane: z.enum(["XY", "XZ", "YZ"]),
     origin: z.tuple([number, number, number]),
+    plane_frame: z.object({ origin_mm: point, x_dir: point, normal: point }).nullable().default(null),
+    datum_definition_id: z.string().nullable().default(null),
+    datum_id: z.string().nullable().default(null),
     status: z.enum(["fully_constrained", "underconstrained", "contradictory", "invalid_geometry"]),
     degrees_of_freedom: z.number().int().nonnegative(),
     entity_count: z.number().int().nonnegative(),
@@ -237,21 +240,88 @@ export const sketchEntitySchema = z.discriminatedUnion("type", [
   z.object({ entity_id: z.string(), type: z.literal("arc"), start: point2, through: point2, end: point2, construction: z.boolean() }),
   z.object({ entity_id: z.string(), type: z.literal("circle"), center: point2, radius: number, construction: z.boolean() }),
 ]);
+export type SketchEntity = z.infer<typeof sketchEntitySchema>;
 export const sketchSchema = z.object({
-  sketch_id: z.string(),
-  name: z.string(),
+  sketch_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+  name: z.string().min(1).max(100),
   plane: z.enum(["XY", "XZ", "YZ"]),
   origin: z.tuple([number, number, number]),
-  entities: z.array(sketchEntitySchema),
+  datum_definition_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/).nullable().default(null),
+  datum_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/).nullable().default(null),
+  entities: z.array(sketchEntitySchema).min(1).max(64),
   constraints: z.array(z.object({
-    constraint_id: z.string(),
+    constraint_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
     kind: z.enum(["fixed", "fixed_point", "coincident", "angle", "length", "distance", "radius", "orientation", "arc_angle"]),
     entity_ids: z.array(z.string()),
     value: number.nullable(),
     positions: z.tuple([number, number]).nullable(),
-  })),
+  })).max(128),
   created_at: z.string(),
   modified_at: z.string(),
+}).superRefine((sketch, ctx) => {
+  const issue = (path: (string | number)[], message: string) =>
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path, message });
+  if ((sketch.datum_definition_id === null) !== (sketch.datum_id === null))
+    issue(["datum_id"], "草图局部基准必须同时指定零件定义和基准标识");
+  if (sketch.origin.some((value) => Math.abs(value) > 10000))
+    issue(["origin"], "草图原点必须位于 ±10000 mm 内");
+  const types = new Map<string, SketchEntity["type"]>();
+  sketch.entities.forEach((entity, index) => {
+    if (types.has(entity.entity_id)) issue(["entities", index, "entity_id"], "草图实体标识必须唯一");
+    types.set(entity.entity_id, entity.type);
+    const points = entity.type === "circle" ? [entity.center] : entity.type === "line"
+      ? [entity.start, entity.end] : [entity.start, entity.through, entity.end];
+    if (points.some((point) => point.some((value) => Math.abs(value) > 10000)))
+      issue(["entities", index], "草图坐标必须位于 ±10000 mm 内");
+    if (entity.type === "line" && entity.start[0] === entity.end[0] && entity.start[1] === entity.end[1])
+      issue(["entities", index], "直线端点不能重合");
+    if (entity.type === "arc") {
+      const unique = new Set([entity.start, entity.through, entity.end].map((point) => point.join(",")));
+      const area = (entity.through[0] - entity.start[0]) * (entity.end[1] - entity.start[1])
+        - (entity.through[1] - entity.start[1]) * (entity.end[0] - entity.start[0]);
+      if (unique.size !== 3 || Math.abs(area) <= 1e-9)
+        issue(["entities", index], "圆弧需要三个不同且不共线的点");
+    }
+    if (entity.type === "circle" && entity.radius > 10000)
+      issue(["entities", index, "radius"], "圆半径不能超过 10000 mm");
+  });
+  const constraintIds = new Set<string>();
+  sketch.constraints.forEach((constraint, index) => {
+    if (constraintIds.has(constraint.constraint_id)) issue(["constraints", index, "constraint_id"], "约束标识必须唯一");
+    constraintIds.add(constraint.constraint_id);
+    const twoEntities = ["coincident", "angle", "distance"].includes(constraint.kind);
+    const needsValue = ["fixed_point", "angle", "length", "distance", "radius", "orientation", "arc_angle"].includes(constraint.kind);
+    if (constraint.entity_ids.length !== (twoEntities ? 2 : 1)
+      || new Set(constraint.entity_ids).size !== constraint.entity_ids.length)
+      issue(["constraints", index, "entity_ids"], "约束引用的实体数量无效");
+    if (constraint.entity_ids.some((id) => !types.has(id)))
+      issue(["constraints", index, "entity_ids"], "约束引用了不存在的草图实体");
+    if (needsValue !== (constraint.value !== null))
+      issue(["constraints", index, "value"], "约束数值与类型不匹配");
+    if (["length", "distance", "radius"].includes(constraint.kind) && constraint.value !== null && constraint.value <= 0)
+      issue(["constraints", index, "value"], "长度、间距和半径必须为正数");
+    if (constraint.kind === "fixed_point" && constraint.value !== null && (constraint.value < 0 || constraint.value > 1))
+      issue(["constraints", index, "value"], "固定点位置必须在 0 到 1 之间");
+    if (constraint.kind === "distance" && constraint.positions !== null
+      && constraint.positions.some((value) => value < 0 || value > 1))
+      issue(["constraints", index, "positions"], "间距位置参数必须在 0 到 1 之间");
+    if (constraint.kind !== "distance" && constraint.positions !== null)
+      issue(["constraints", index, "positions"], "只有间距约束可设置位置参数");
+    if (["angle", "orientation", "arc_angle"].includes(constraint.kind)
+      && constraint.value !== null && Math.abs(constraint.value) > 360)
+      issue(["constraints", index, "value"], "角度约束必须在 ±360° 内");
+    const entityTypes = constraint.entity_ids.map((id) => types.get(id));
+    if (constraint.kind === "orientation" && entityTypes[0] !== "line")
+      issue(["constraints", index], "方向角约束仅适用于直线");
+    if (constraint.kind === "arc_angle" && entityTypes[0] !== "arc")
+      issue(["constraints", index], "圆弧角约束仅适用于圆弧");
+    if (constraint.kind === "radius" && entityTypes.some((type) => type !== "arc" && type !== "circle"))
+      issue(["constraints", index], "半径约束仅适用于圆弧或圆");
+    if (constraint.kind === "angle" && entityTypes.includes("circle"))
+      issue(["constraints", index], "夹角约束仅适用于直线或圆弧");
+    if (["fixed_point", "coincident", "distance"].includes(constraint.kind) && entityTypes.includes("circle"))
+      issue(["constraints", index], "整圆不支持点约束");
+  });
 });
 export type Sketch = z.infer<typeof sketchSchema>;
 const identifier = z.string().min(1).max(100).regex(/^[a-zA-Z0-9_-]+$/);
@@ -265,16 +335,25 @@ export const poseSchema = z.object({
   if (Math.abs(norm - 1) > 1e-8) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["rotation_xyzw"], message: "位姿四元数必须是单位长度" });
 });
 export type Pose = z.infer<typeof poseSchema>;
+const brepDatumSourceSchema = z.object({
+  part_id: identifier,
+  reference_id: z.string().regex(/^brep_[a-f0-9]{64}$/),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  design_version: z.number().int().positive(),
+}).strict();
 export const datumSchema = z.object({
   datum_id: identifier,
   name: z.string().min(1).max(100),
   kind: z.enum(["point", "axis", "plane", "frame"]),
   pose: poseSchema.default({ translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }),
+  topology_source: brepDatumSourceSchema.nullable().default(null),
   status: z.enum(["valid", "invalid"]).default("valid"),
   invalid_reason: z.string().min(1).max(1000).nullable().default(null),
 }).strict().superRefine((datum, ctx) => {
   if ((datum.status === "invalid") !== !!datum.invalid_reason?.trim())
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["invalid_reason"], message: "基准状态必须与失效原因一致" });
+  if (datum.topology_source !== null && datum.kind !== "plane")
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["topology_source"], message: "B-rep 面来源只能绑定到平面基准" });
 });
 const jointLimitsSchema = z.object({
   lower: number.nullable().default(null),
@@ -357,6 +436,44 @@ export type PartDefinition = z.infer<typeof partDefinitionSchema>;
 export type PartInstance = z.infer<typeof partInstanceSchema>;
 export type Datum = z.infer<typeof datumSchema>;
 export type Joint = z.infer<typeof jointSchema>;
+export const assemblyMateSchema = z.object({
+  mate_id: identifier,
+  name: z.string().min(1).max(100),
+  kind: z.enum(["coincident", "coaxial", "distance", "angle"]),
+  parent_instance_id: identifier,
+  child_instance_id: identifier,
+  parent_datum_id: identifier,
+  child_datum_id: identifier,
+  value: number.min(0).max(1_000_000).nullable().default(null),
+  status: z.enum(["valid", "invalid"]).default("valid"),
+  invalid_reason: z.string().min(1).max(1000).nullable().default(null),
+}).strict().superRefine((mate, ctx) => {
+  if ((mate.status === "invalid") !== !!mate.invalid_reason?.trim())
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["invalid_reason"], message: "配合状态必须与失效原因一致" });
+  if ((mate.kind === "distance" || mate.kind === "angle") !== (mate.value !== null))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["value"], message: "距离/角度配合需要数值，其它配合不能填写数值" });
+  if (mate.kind === "angle" && mate.value !== null && mate.value > 180)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["value"], message: "配合角度必须在0到180度之间" });
+  if (mate.parent_instance_id === mate.child_instance_id)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["child_instance_id"], message: "配合必须连接两个不同实例" });
+});
+export type AssemblyMate = z.infer<typeof assemblyMateSchema>;
+export const mateSolveReportSchema = z.object({
+  status: z.enum(["solved", "underconstrained", "overconstrained", "conflict", "no_mates", "invalid"]),
+  source_version: z.number().int().positive(),
+  design_version: z.number().int().positive(),
+  locked_instance_ids: z.array(identifier).max(128),
+  degrees_of_freedom: z.number().int().nonnegative().max(768),
+  maximum_position_error_mm: number.nonnegative(),
+  maximum_angle_error_degrees: number.min(0).max(180),
+  residuals: z.array(z.object({
+    mate_id: identifier,
+    position_error_mm: number.nonnegative().nullable().default(null),
+    angle_error_degrees: number.min(0).max(180).nullable().default(null),
+  }).strict()).max(2000),
+  diagnostics: z.array(z.string().min(1).max(1000)).max(20),
+}).strict();
+export type MateSolveReport = z.infer<typeof mateSolveReportSchema>;
 const stepUnitSchema = z.enum(["MM", "CM", "M", "KM", "INCH", "FT", "MI", "UM", "NM"]);
 export const stepImportSchema = z.object({
   import_id: identifier,
@@ -474,6 +591,8 @@ export const projectSchema = z
     part_definitions: z.array(partDefinitionSchema).max(1000).default([]),
     instances: z.array(partInstanceSchema).max(128).default([]),
     joints: z.array(jointSchema).max(1000).default([]),
+    mates: z.array(assemblyMateSchema).max(2000).default([]),
+    mate_solution: mateSolveReportSchema.nullable().default(null),
     step_imports: z.array(stepImportSchema).max(8).default([]),
     drawing_annotations: z.array(drawingAnnotationSchema).max(500).default([]),
     assembly: z.array(z.unknown()),
@@ -639,6 +758,54 @@ export const projectSchema = z
     if (definitions.size !== project.part_definitions.length ||
         new Set(project.part_definitions.flatMap((part) => part.source_part_id ? [part.source_part_id] : [])).size !== project.part_definitions.filter((part) => part.source_part_id).length)
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "零件定义标识或 CAD 来源重复" });
+    for (const definition of project.part_definitions) for (const datum of definition.datums) {
+      const source = datum.topology_source;
+      if (!source || datum.status !== "valid") continue;
+      const instance = project.instances.find((item) => item.instance_id === source.part_id);
+      const part = project.geometry?.parts.find((item) => item.part_id === source.part_id);
+      const reference = part?.topology_refs.find((item) => item.reference_id === source.reference_id);
+      if (instance?.definition_id !== definition.definition_id || source.design_version !== project.current_version
+        || project.geometry?.design_version !== project.current_version || reference?.kind !== "face"
+        || reference.fingerprint !== source.fingerprint || reference.design_version !== project.current_version
+        || !reference.selectable)
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["part_definitions"], message: "有效局部基准必须引用自身零件上的唯一当前 B-rep 平面" });
+    }
+    for (const sketch of project.sketches) {
+      if (!sketch.datum_id || !sketch.datum_definition_id) continue;
+      const definition = definitions.get(sketch.datum_definition_id);
+      const datum = definition?.datums.find((item) => item.datum_id === sketch.datum_id);
+      if (!definition || definition.kind === "reference" || datum?.kind !== "plane" || datum.status !== "valid")
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["sketches"], message: "草图必须引用有效的零件局部平面基准" });
+      const consumers = project.features.filter((feature) => feature.parameters.sketch_id === sketch.sketch_id
+        || feature.parameters.profile_sketch_id === sketch.sketch_id || feature.parameters.path_sketch_id === sketch.sketch_id
+        || (Array.isArray(feature.parameters.section_sketch_ids) && feature.parameters.section_sketch_ids.includes(sketch.sketch_id)));
+      const ownerDefinition = (feature: Feature) => feature.target_definition_id
+        ?? project.part_definitions.find((part) => part.source_part_id !== null && feature.depends_on.includes(part.source_part_id))?.definition_id;
+      if (consumers.some((feature) => ownerDefinition(feature) !== sketch.datum_definition_id))
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["features"], message: "使用局部基准面的特征必须归属同一零件定义" });
+    }
+    for (const feature of project.features) {
+      if (!["fillet", "chamfer"].includes(feature.type) || feature.parameters.edge_set !== "selected") continue;
+      const partId = feature.parameters.edge_part_id;
+      const designVersion = feature.parameters.topology_design_version;
+      const referenceId = feature.parameters.edge_reference_id;
+      const fingerprint = feature.parameters.edge_fingerprint;
+      const instance = typeof partId === "string" ? project.instances.find((item) => item.instance_id === partId) : undefined;
+      const definition = instance && project.part_definitions.find((item) => item.definition_id === instance.definition_id);
+      if (typeof designVersion !== "number" || designVersion > project.current_version || !definition
+        || definition.source_part_id !== feature.parameters.target_feature_id
+        || !feature.depends_on.includes(String(feature.parameters.target_feature_id))) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["features"], message: "选定边必须属于目标零件和有效来源修订" });
+        continue;
+      }
+      if (designVersion === project.current_version) {
+        const reference = project.geometry?.parts.find((part) => part.part_id === partId)
+          ?.topology_refs.find((item) => item.reference_id === referenceId);
+        if (project.geometry?.design_version !== project.current_version || reference?.kind !== "edge"
+          || reference.fingerprint !== fingerprint || !reference.selectable)
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["features"], message: "选定边必须是当前几何中的唯一 B-rep 边" });
+      }
+    }
     const imports = new Map(project.step_imports.map((source) => [source.import_id, source]));
     if (imports.size !== project.step_imports.length ||
         project.step_imports.some((source) => source.source_version > project.current_version) ||
@@ -667,6 +834,30 @@ export const projectSchema = z
         || !allowed.includes(parentDatum.kind) || !allowed.includes(childDatum.kind))
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["joints"], message: "有效关节必须引用当前的实体实例与兼容基准" });
     }
+    if (new Set(project.mates.map((mate) => mate.mate_id)).size !== project.mates.length)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["mates"], message: "配合标识重复" });
+    for (const mate of project.mates) {
+      if (mate.status === "invalid") continue;
+      const parent = instances.get(mate.parent_instance_id), child = instances.get(mate.child_instance_id);
+      const parentDefinition = parent ? definitions.get(parent.definition_id) : undefined;
+      const childDefinition = child ? definitions.get(child.definition_id) : undefined;
+      const parentDatum = parentDefinition?.datums.find((datum) => datum.datum_id === mate.parent_datum_id);
+      const childDatum = childDefinition?.datums.find((datum) => datum.datum_id === mate.child_datum_id);
+      const allowed = mate.kind === "distance" ? ["point", "frame"]
+        : mate.kind === "coaxial" ? ["axis", "frame"] : ["axis", "plane", "frame"];
+      const compatible = !!parentDatum && !!childDatum && (mate.kind === "coincident"
+        ? ((parentDatum.kind === "plane" || childDatum.kind === "plane")
+          ? ["plane", "point"].includes(parentDatum.kind) && ["plane", "point"].includes(childDatum.kind)
+          : ["point", "frame"].includes(parentDatum.kind) && ["point", "frame"].includes(childDatum.kind))
+        : allowed.includes(parentDatum.kind) && allowed.includes(childDatum.kind));
+      if (!parent || !child || parent.instance_id === child.instance_id || !parentDefinition || !childDefinition
+        || parentDefinition.kind === "reference" || childDefinition.kind === "reference"
+        || !parentDatum || !childDatum || parentDatum.status !== "valid" || childDatum.status !== "valid"
+        || !compatible)
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["mates"], message: "有效配合必须引用当前实体实例上的兼容基准" });
+    }
+    if (project.mate_solution && project.mate_solution.design_version !== project.current_version)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["mate_solution"], message: "配合求解报告必须属于当前版本" });
     if (project.instances.some((instance) => {
       if (instance.parent_instance_id === null) return false;
       const parent = instances.get(instance.parent_instance_id);

@@ -112,17 +112,23 @@ P7.4 工程图中的 `sheet_blank.length`、`width`、`thickness` 仅在同版�
 
 `list_sketches {}` 读取草图；`create_sketch {sketch}` / `update_sketch {sketch}` 通过相同项目工具接口、`expected_version` 和 CAD worker 验证。约束冲突返回 `geometry_failure` 并保留当前版本。欠约束草图仍可保存；同版 `geometry.sketch_reports` 给出状态、剩余自由度、轮廓数及闭合轮廓数。开放轮廓会给诊断，不能作为封闭实体轮廓使用。
 
+工作台“草图”编辑器可新建/选择草图，增删改直线、三点圆弧、圆、构造状态、标准基准面、全局原点和当前 schema 定义的约束。输入先在浏览器草稿中编辑，经 Zod 检查后暂存；使用顶栏“保存版本”统一按版本 CAS 提交并重建 CAD。编辑器显示当前修订求解报告；有未保存变更时会标明报告仍来自上次已保存版本。该编辑器目前使用尺寸表单，不支持鼠标在视口中直接绘制，也不支持任意基准面。
+
 P2.2 的 `create_feature` 当前支持：
 
 - `extrude` / `cut` / `hole`: `{sketch_id, length, reverse}`。`extrude`/`hole` 各接受一个闭合非construction轮廓；`cut` 可接受一个闭合轮廓，或 XY/XZ/YZ 标准面上的多个闭合 line/arc/circle wire。多 wire 必须互不相交、不嵌套且每个 cutter 都移除目标材料；`extrude` 与已有实体融合，`hole` 额外要求截面是一个完整圆。
-- `revolve`: `{sketch_id, angle_degrees, axis, axis_position}`。轴在草图局部平面中选 x/y 方向及位置，角度 0–360°。
-- `sweep`: `{profile_sketch_id, path_sketch_id}`。一个封闭截面沿一个路径 wire 扫掠。
-- `loft`: `{section_sketch_ids, ruled}`。2–8个不同草图截面按列表顺序放样。
-- `hollow`: `{target_feature_id, thickness}`。当前只支持 XY 面正向拉伸体并打开其顶面；若壁厚无法形成有效薄壁实体则拒绝。
-- `fillet` / `chamfer`: `{target_feature_id, size, edge_set: "all"}`。当前只允许目标为下壳并对该时点下壳实体的全部边处理；边界条件不适合时真实 OCCT 失败，不猜选边。
-- `pattern`: `{target_feature_id, count, spacing, axis}`，其中 count 包含原件；`axis` 为 x/y/z。`mirror`: `{target_feature_id, plane, offset}`，plane 为全局 XY/XZ/YZ。
+- `revolve`: `{sketch_id, angle_degrees, axis, axis_position, operation="add"|"cut", target_feature_id?}`。轴在草图局部平面中选 x/y 方向及位置，角度 0–360°；旧项目缺省 `operation` 为 `add`。切除时 `target_feature_id` 必须是同一零件体且直接依赖。
+- `sweep`: `{profile_sketch_id, path_sketch_id, operation="add"|"cut", target_feature_id?}`。一个封闭截面沿一个路径 wire 扫掠；旧项目缺省 `operation` 为 `add`。切除时显式依赖同一目标零件体。
+- `loft`: `{section_sketch_ids, ruled, operation="add"|"cut", target_feature_id?}`。2–8个不同草图截面按列表顺序放样；旧项目缺省 `operation` 为 `add`。切除时显式依赖同一目标零件体。
+- `hollow`: `{target_feature_id, thickness, direction="inward"|"outward", face_reference_id?, face_fingerprint?, face_part_id?, face_topology_design_version?}`。新特征通过同版唯一可选 B-rep 面指定开口面；旧项目未带面字段时兼容原正 Z 拉伸顶面选择。选面指纹失效或重建不唯一时拒绝提交。
+- `fillet` / `chamfer`: `{target_feature_id, size, edge_set: "all"|"selected"|"face", ...}`。`all` 处理目标零件全部边；`selected` 使用同版唯一 B-rep 边引用；`face` 处理唯一选定 B-rep 面的边界。选边保留 `edge_reference_id/edge_fingerprint/edge_part_id/topology_design_version`，选面保留 `face_reference_id/face_fingerprint/face_part_id/face_topology_design_version`。引用必须属于目标零件的当前来源修订；重建按指纹唯一恢复，失效/歧义时拒绝，不按裸序号或相似几何重绑定。
+- `draft`: `{target_feature_id, angle_degrees, face_reference_id, face_fingerprint, face_part_id, face_topology_design_version, axis_datum_id, neutral_plane_datum_id}`。以唯一选定面和同一零件上有效 axis/plane Datum 进行真实 OCCT 拔模；角度非零且绝对值小于10°，目标和 datum 必须属于直接依赖的同一实体。
+- `pattern`: `{target_feature_id, count, spacing, axis, mode="linear"|"rectangular"|"circular", row_count, row_spacing, datum_id, angle_degrees}`。`count` 包含原件；线性沿全局 x/y/z；矩形使用同零件 plane datum 的局部 XY；圆周使用 axis datum 的局部 +Z 和原点，完整圆周的数量包含首件。重复加料特征融合，复制孔/切除特征执行切除。阵列须改变实体体积且结果仍为有效单实体。`mirror`: `{target_feature_id, plane, offset}`，plane 为全局 XY/XZ/YZ。
+- `boolean`: `{operation: "fuse"|"common"|"cut"|"split", target_feature_id, tool_feature_id}`，并在 `depends_on` 中引用两个独立原生自由形根体。Fuse/Common/Cut 将结果写入目标体并从装配中移除工具体；Split 要求切除后至少得到两个有效实体，目标体与工具体均被消耗，每个结果实体以稳定 ID 建立单独的 PartDefinition/PartInstance。布尔工具体须是未修改、恒等位姿且没有局部基准/关节的根体；Split 也要求目标根体仅有一个恒等实例、没有局部基准/关节，并且必须是目标体最后一道特征。因而当前布尔功能不接收 shell、STEP 导入件、已附加特征的工具体或已放置/重复的工具实例。
 
-拉伸/切除/旋转/圆孔/扫掠/放样使用 sketch datum plane/origin 定位。阵列和镜像必须显式依赖来源特征，且复制后必须增加真实材料；所有实体操作与 shell body 融合，分离实体不能伪装成同一零件。开放/多轮廓、坏 B-rep、无材料相交或 STEP 回读失败都会拒绝整个版本提交。P2.5 的 STEP 特征对话框可创建局部矩形/圆草图；独立草图实体/约束编辑及可选择面/边仍未实现。
+项目可由多个无依赖的 `extrude`、`revolve`、`sweep` 或 `loft` 特征创建独立制造实体。每个根特征的 ID 稳定标识一个 `PartDefinition`，其通用实体特征必须在 `depends_on` 中直接引用且只归属一个根；依赖链和 `target_feature_id` 不得跨零件。各根及其特征独立重算并分别作为零件实例进入装配和 STEP；重复零件通过 `PartInstance` 表达。参数化根可与一个既有 shell 共存，CNC 毛坯和钣金平板仍遵守各自的单根工艺约束。
+
+拉伸/切除/旋转/圆孔/扫掠/放样使用 sketch datum plane/origin 定位。每个阵列/镜像/抽壳/拔模/局部边缘处理都直接依赖目标体及来源特征；局部 B-rep 目标按版本、零件和指纹绑定，datum 阵列与拔模基准必须来自目标零件定义。阵列复制加料和切除特征均对真实实体执行对应布尔操作；结果仍须是有效实体并经 STEP 回读，不能把来源和结果重叠导出。退化轮廓、坏 B-rep、无材料相交、失效/歧义拓扑或 STEP 回读失败都会拒绝整个版本提交。局部指纹只用于确定性重建中的唯一恢复，不跨变化猜测重绑定。“添加特征”可创建草图轮廓、同体操作或多体 Boolean；工具栏“草图”提供独立的线/弧/圆实体与约束编辑。局部平面草图可由视口唯一平面面创建 Datum。
 
 ## PartDefinition 与 PartInstance 装配（P2.3）
 
@@ -135,11 +141,19 @@ P2.2 的 `create_feature` 当前支持：
 
 ## 命名基准与关节（P5.1）
 
-- `PartDefinition.datums` 保存零件定义局部坐标中的命名 `point/axis/plane/frame` 基准；`pose.translation_mm` 和 `pose.rotation_xyzw` 定义基准位姿。轴使用局部 +Z，平面使用局部 XY。基准不引用临时 B-rep 面/边序号。
+- `PartDefinition.datums` 保存零件定义局部坐标中的命名 `point/axis/plane/frame` 基准；`pose.translation_mm` 和 `pose.rotation_xyzw` 定义基准位姿。轴使用局部 +Z，平面使用局部 XY。由视口平面面创建的 plane datum 另存唯一 B-rep 面及来源版本；几何重算后只按完全相同且唯一的指纹续绑，无法恢复时基准失效并要求重选。草图通过 `datum_definition_id + datum_id` 绑定局部 plane， CAD worker 按基准位姿变换其原点、方向和法向。基准不保存裸面/边序号。
 - `Project.joints` 保存父/子零件实例、对应定义中的基准 ID、类型 `fixed/revolute/prismatic`、可选限位、可选驱动与有效状态。关节必须连接两个不同的实体实例；固定关节两端需要 frame，转动/移动关节两端需要 axis 或 frame。缺失基准/实例不能留作有效引用。
 - 限位至少给一个上下界，若都给出则下限必须小于上限；转动关节单位为度，移动关节单位为毫米。位置驱动必须在限位内。转动关节驱动支持位置/速度/力矩（度、度/秒、N·m）；移动关节支持位置/速度/力（mm、mm/s、N）；固定关节不接受限位或驱动。P5.2 会计算这些常量驱动的刚体响应；时间函数尚未实现。
 - `list_assembly {}` 返回 joints 和派生的 `joint_topology`：按实例图列出各开链/闭环组件、无关节实例及失效关节。它只判断图拓扑，不证明机构可解或运动自由度正确。
 - `create_datum/update_datum/delete_datum`、`create_joint/update_joint/delete_joint` 都要求 `expected_version`。相关写入可放进 `apply_design_changes` 原子提交；基准/关节元数据修订重绑同版几何和检查，不重算实体。删除被引用的基准或实例会保留关节记录并标为 `invalid`，用户须重新绑定后才可恢复有效；删除关节/基准需用户确认。
+
+## 装配配合求解（P5.5）
+
+- `Project.mates` 保存版本化 `AssemblyMate`：`mate_id/name/kind/parent_instance_id/child_instance_id/parent_datum_id/child_datum_id/value/status/invalid_reason`。`kind` 为 `coincident/coaxial/distance/angle`；端点必须是不同的实体实例，基准必须属于两端零件定义且类型匹配。重合支持 plane-plane（平行并共面）、point-plane（点落在平面）、point/frame 原点重合；frame-frame 还约束方向。距离以 mm 计，角度以 0–180° 计；axis 和 plane 的方向分别取局部 +Z 与局部法向。
+- `create_mate/update_mate/delete_mate` 可单独调用或放入 `apply_design_changes` 批量 CAS。删除需 `confirm: true`。`list_assembly {}` 返回 `mates` 与 `mate_solution`。删除端点实例或 Datum 时，引用 mate 保留并置为 `invalid`；编辑/新增/删除 mate、Datum 或实例位姿后会清除旧求解报告。其它设计修订也不会沿用旧报告。
+- 用户显式调用 `solve_assembly_mates {locked_instance_ids}`；只有用户可以启动，因为成功求解会移动实例。未锁实例作为变量；未指定锁定件时，整体刚体平移/旋转也计入自由度。当前每次求解最多16个未锁实体实例、256个有效 mate。
+- 求解使用 SciPy `least_squares` 和有限差分 Jacobian。残差门限为位置 `1e-4 mm`、角度 `1e-4°`。报告 `solved/underconstrained/overconstrained/conflict/invalid/no_mates`、局部自由度、各 mate 残差、锁定实例，以及 `source_version/design_version`。只有残差合格、优化成功、Jacobian 满列秩且约束行无冗余时，才通过 CAS 写入未锁实例位姿并重建同版几何/STEP；其它状态只提交报告，保留所有实例位姿。此处的满秩是当前解附近的局部性质，不证明全局唯一。
+- Mate 是初始装配几何约束，不是 Chrono 运动关节；后续动态分析仍使用 `Project.joints`。成功求解保存的新几何版本可作为 Chrono 输入；动力学请求和结果继续绑定该版本。
 
 ## 动力学分析（P5.2–P5.4）
 
@@ -185,7 +199,7 @@ P2.2 的 `create_feature` 当前支持：
 - 工作台按父子关系显示装配实例，并在同一侧栏列出参数化特征。选中树节点或视口实体都会高亮同一实例；参考装配组可在属性面板中定位，实体零件可查看其 STEP 来源。
 - 实例属性使用父装配局部坐标输入 XYZ 平移与 XYZ 欧拉角；写入时转换成单位四元数。选中实体后开启“拖动定位”，视口会先显示平移预览，再用 `update_part_instance_pose` 和当前 `expected_version` 真实重建、原子保存；计算失败时回滚预览。
 - 剖切视图从显示网格与当前裁切平面生成中性封口；开放或非流形截面保留未封口。它只用于视口辅助，不写入精确 B-rep、版本数据、STEP/STL/DXF/PDF 或 BOM，也不表示制造剖视图。
-- “添加特征”支持在 STEP 零件局部 XY 面绘制一个矩形或圆轮廓，生成拉伸、切除或圆孔。草图创建与目标特征通过一次 `apply_design_changes` 同版验证并提交；失败时草图和特征均不留下部分版本。视口现可选取带当前修订引用的 B-rep 面/边；任意平面草图绘制、尺寸约束编辑和基于这些引用的 PDF 位置标注仍未实现。
+- “添加特征”支持在 STEP 零件局部 XY 面绘制一个矩形或圆轮廓，生成拉伸、切除或圆孔。草图创建与目标特征通过一次 `apply_design_changes` 同版验证并提交；失败时草图和特征均不留下部分版本。独立草图编辑器可修改 XY/XZ/YZ 的线、弧、圆及当前约束类型；视口可将唯一平面面创建为局部 datum 并绑定草图，非标准平面 cut 已通过 CAD/STEP 验收。圆角/倒角可在视口选择单条唯一当前 B-rep 边；指纹无法唯一恢复时保留最近有效版本。鼠标绘制、曲面约束草图、直接面选孔向量、多边选择和 imported STEP 边操作仍未实现。
 - 新建 STEP 项目或追加到当前项目均使用单一当前 `Project` 接口；上传文件和设计结果按原生修订管理，没有 API/数据格式兼容分支。
 
 ## CAD worker

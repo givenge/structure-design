@@ -19,6 +19,7 @@ import OCP
 from OCP.Bnd import Bnd_Box
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.BRepOffsetAPI import BRepOffsetAPI_DraftAngle
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.Interface import Interface_Static
 from OCP.STEPCAFControl import STEPCAFControl_Reader
@@ -27,9 +28,9 @@ from OCP.TCollection import TCollection_ExtendedString
 from OCP.TDocStd import TDocStd_Document
 from OCP.TDF import TDF_Label
 from OCP.XCAFDoc import XCAFDoc_DocumentTool
-from OCP.gp import gp_Quaternion, gp_Trsf, gp_Vec
+from OCP.gp import gp_Dir, gp_Pln, gp_Pnt, gp_Quaternion, gp_Trsf, gp_Vec
 
-from .domain import brep_reference_id
+from .domain import SOLID_ROOT_TYPES, brep_reference_id
 from .sketch_solver import solve_sketch
 
 
@@ -52,7 +53,6 @@ _STEP_UNIT_MAP = {
     "mi": "MI", "mile": "MI", "miles": "MI", "um": "UM", "micrometre": "UM", "micrometer": "UM",
     "nm": "NM", "nanometre": "NM", "nanometer": "NM",
 }
-# shortcut: one regular enclosure per task; extend assembly builders when independently authored parts are needed.
 _PARAMETERS = {
     "shell": {"length", "width", "height", "wall_thickness", "floor_thickness", "corner_radius", "draft_angle"},
     "lid": {"thickness", "gap", "hole_clearance", "seal_groove_width", "seal_groove_depth", "seal_groove_inset"},
@@ -71,14 +71,16 @@ _PARAMETERS = {
     "extrude": {"sketch_id", "length", "reverse"},
     "cut": {"sketch_id", "length", "reverse"},
     "hole": {"sketch_id", "length", "reverse"},
-    "revolve": {"sketch_id", "angle_degrees", "axis", "axis_position"},
-    "fillet": {"target_feature_id", "size", "edge_set"},
-    "chamfer": {"target_feature_id", "size", "edge_set"},
-    "hollow": {"target_feature_id", "thickness"},
-    "pattern": {"target_feature_id", "count", "spacing", "axis"},
+    "revolve": {"sketch_id", "angle_degrees", "axis", "axis_position", "operation", "target_feature_id"},
+    "fillet": {"target_feature_id", "size", "edge_set", "edge_reference_id", "edge_fingerprint", "edge_part_id", "topology_design_version", "face_reference_id", "face_fingerprint", "face_part_id", "face_topology_design_version"},
+    "chamfer": {"target_feature_id", "size", "edge_set", "edge_reference_id", "edge_fingerprint", "edge_part_id", "topology_design_version", "face_reference_id", "face_fingerprint", "face_part_id", "face_topology_design_version"},
+    "hollow": {"target_feature_id", "thickness", "direction", "face_reference_id", "face_fingerprint", "face_part_id", "face_topology_design_version"},
+    "draft": {"target_feature_id", "angle_degrees", "face_reference_id", "face_fingerprint", "face_part_id", "face_topology_design_version", "axis_datum_id", "neutral_plane_datum_id"},
+    "pattern": {"target_feature_id", "count", "spacing", "axis", "mode", "row_count", "row_spacing", "datum_id", "angle_degrees"},
     "mirror": {"target_feature_id", "plane", "offset"},
-    "sweep": {"profile_sketch_id", "path_sketch_id"},
-    "loft": {"section_sketch_ids", "ruled"},
+    "boolean": {"operation", "target_feature_id", "tool_feature_id"},
+    "sweep": {"profile_sketch_id", "path_sketch_id", "operation", "target_feature_id"},
+    "loft": {"section_sketch_ids", "ruled", "operation", "target_feature_id"},
 }
 
 
@@ -105,10 +107,14 @@ def _ordered_features(project: dict) -> list[dict]:
     shells = [f for f in features if f["type"] == "shell"]
     stocks = [f for f in features if f["type"] == "stock"]
     sheet_blanks = [f for f in features if f["type"] == "sheet_blank" and f.get("target_definition_id") is None]
+    solid_roots = [f for f in features if f["type"] in SOLID_ROOT_TYPES
+                   and (f.get("parameters") or {}).get("operation", "add") == "add"
+                   and f.get("target_definition_id") is None and not f.get("depends_on")]
     if (len(shells) > 1 or len(stocks) > 1 or len(sheet_blanks) > 1 or (shells and stocks)
             or (sheet_blanks and (shells or stocks or project.get("step_imports")))
             or (stocks and project.get("step_imports"))
-            or (not shells and not stocks and not sheet_blanks and not project.get("step_imports"))):
+            or (solid_roots and (stocks or sheet_blanks))
+            or (not shells and not stocks and not sheet_blanks and not solid_roots and not project.get("step_imports"))):
         raise GeometryFailure("invalid_base_geometry: a project requires one parametric base or imported STEP assembly")
     if stocks and project.get("spec", {}).get("process") != "cnc":
         raise GeometryFailure("invalid_process: CNC stock requires process=cnc", stocks[0]["feature_id"])
@@ -123,6 +129,9 @@ def _ordered_features(project: dict) -> list[dict]:
     shell_id = shells[0]["feature_id"] if shells else None
     stock_id = stocks[0]["feature_id"] if stocks else None
     sheet_id = sheet_blanks[0]["feature_id"] if sheet_blanks else None
+    solid_root_ids = {feature["feature_id"] for feature in solid_roots}
+    consumed_tools = set()
+    consumed_roots = set()
     lids = [f for f in features if f["type"] == "lid"]
     lid_id = lids[0]["feature_id"] if lids else None
     lids = [f for f in features if f["type"] == "lid"]
@@ -140,8 +149,14 @@ def _ordered_features(project: dict) -> list[dict]:
             raise GeometryFailure("invalid_dependencies: missing or repeated dependency", fid)
         params = feature.get("parameters")
         target_feature_id = params.get("target_feature_id") if isinstance(params, dict) else None
-        if feature["type"] in ("hollow", "pattern", "mirror") and target_feature_id not in deps:
+        if feature["type"] == "boolean" and not isinstance(params, dict):
+            raise GeometryFailure("invalid_parameters: Boolean parameters are required", fid)
+        if feature["type"] in ("hollow", "draft", "pattern", "mirror") and target_feature_id not in deps:
             raise GeometryFailure("invalid_dependencies: geometric operations must depend on their source feature", fid)
+        if (feature["type"] in ("revolve", "sweep", "loft")
+                and params.get("operation", "add") == "cut"
+                and params.get("target_feature_id") not in deps):
+            raise GeometryFailure("invalid_dependencies: subtractive profiles must depend on their target body", fid)
         target_definition_id = feature.get("target_definition_id")
         target = imported_definitions.get(target_definition_id)
         cnc_target = (target is not None and target.get("kind") == "manufactured"
@@ -162,8 +177,35 @@ def _ordered_features(project: dict) -> list[dict]:
             elif blank is None or blank["feature_id"] not in deps:
                 raise GeometryFailure("invalid_dependencies: imported sheet features must depend on their part blank", fid)
         if shell_id is None and stock_id is None and sheet_id is None and target_definition_id is None:
-            raise GeometryFailure("invalid_target: STEP-only project features must target an imported definition", fid)
-        if shell_id is not None and feature["type"] != "shell" and target_definition_id is None and shell_id not in deps:
+            if not solid_root_ids:
+                raise GeometryFailure("invalid_target: STEP-only project features must target an imported definition", fid)
+        root_dependencies = solid_root_ids.intersection(deps)
+        if len(root_dependencies) > 1 and feature["type"] != "boolean":
+            raise GeometryFailure("invalid_dependencies: a feature cannot depend on multiple freeform roots", fid)
+        if feature["type"] == "boolean":
+            target_id, tool_id = params.get("target_feature_id"), params.get("tool_feature_id")
+            if (target_id not in solid_root_ids or tool_id not in solid_root_ids
+                    or target_id == tool_id
+                    or not {target_id, tool_id} <= set(deps)
+                    or root_dependencies != {target_id, tool_id}):
+                raise GeometryFailure("invalid_dependencies: Boolean operands must be independent native roots", fid)
+            if target_id in consumed_roots or tool_id in consumed_roots or target_id in consumed_tools or tool_id in consumed_tools:
+                raise GeometryFailure("invalid_dependencies: a Boolean operand body is already consumed", fid)
+            if any(item is not feature and tool_id in item.get("depends_on", []) for item in features):
+                raise GeometryFailure("invalid_dependencies: Boolean tool body has dependent features", fid)
+            consumed_tools.add(tool_id)
+            if params.get("operation") == "split":
+                consumed_roots.add(target_id)
+        if feature["type"] != "boolean" and root_dependencies.intersection(consumed_tools | consumed_roots):
+            raise GeometryFailure("invalid_dependencies: a consumed Boolean body cannot have dependent features", fid)
+        if target_definition_id is not None and root_dependencies:
+            raise GeometryFailure("invalid_dependencies: imported-part features cannot depend on freeform roots", fid)
+        if root_dependencies and feature["type"] not in (
+                SOLID_ROOT_TYPES | {"cut", "hole", "fillet", "chamfer", "hollow", "draft", "pattern", "mirror", "boolean"}):
+            raise GeometryFailure("invalid_dependencies: unsupported freeform body operation", fid)
+        if (shell_id is not None and feature["type"] != "shell" and fid not in solid_root_ids
+                and target_definition_id is None
+                and shell_id not in deps and not root_dependencies):
             raise GeometryFailure("invalid_dependencies: feature must depend on shell", fid)
         if stock_id is not None and feature is not stocks[0]:
             if feature["type"] not in ("pocket", "counterbore") or stock_id not in deps:
@@ -182,11 +224,143 @@ def _ordered_features(project: dict) -> list[dict]:
             raise GeometryFailure("cyclic_dependency: feature graph must be acyclic")
         ordered.extend(ready)
         complete.update(f["feature_id"] for f in ready)
+    ordered_position = {feature["feature_id"]: index for index, feature in enumerate(ordered)}
+    for feature in features:
+        if feature["type"] != "boolean" or feature["parameters"].get("operation") != "split":
+            continue
+        target_id = feature["parameters"]["target_feature_id"]
+        if any(other["feature_id"] != feature["feature_id"] and target_id in other.get("depends_on", [])
+               and ordered_position[other["feature_id"]] > ordered_position[feature["feature_id"]]
+               for other in features):
+            raise GeometryFailure("invalid_dependencies: split must be the last operation on its target body", feature["feature_id"])
+    consumed_roots.update(consumed_tools)
+    consumed_definitions = {part["definition_id"] for part in project.get("part_definitions", [])
+                            if part.get("source_part_id") in consumed_roots}
+    if (any(part.get("datums") for part in project.get("part_definitions", [])
+            if part.get("definition_id") in consumed_definitions)
+            or any(sketch.get("datum_definition_id") in consumed_definitions for sketch in project.get("sketches", []))):
+        raise GeometryFailure("invalid_dependencies: Boolean-consumed parts cannot own local datums or datum-bound sketches")
+    instances = {item["instance_id"]: item for item in project.get("instances", [])}
+    if any(joint.get("status", "valid") == "valid" and any(
+            instances.get(instance_id) and instances[instance_id].get("definition_id") in consumed_definitions
+            for instance_id in (joint.get("parent_instance_id"), joint.get("child_instance_id")))
+           for joint in project.get("joints", [])):
+        raise GeometryFailure("invalid_dependencies: Boolean-consumed parts cannot have valid assembly joints")
+    definitions_by_source = {part.get("source_part_id"): part for part in project.get("part_definitions", [])
+                             if part.get("source_part_id") in consumed_roots}
+    for root_id in consumed_roots:
+        definition = definitions_by_source.get(root_id)
+        if definition is None:
+            continue
+        placements = [item for item in project.get("instances", []) if item.get("definition_id") == definition["definition_id"]]
+        if (len(placements) != 1 or placements[0].get("parent_instance_id") is not None
+                or placements[0].get("pose", {}).get("translation_mm", [0, 0, 0]) != [0, 0, 0]
+                or placements[0].get("pose", {}).get("rotation_xyzw", [0, 0, 0, 1]) != [0, 0, 0, 1]):
+            raise GeometryFailure("invalid_dependencies: Boolean operands must each have one unplaced native instance", root_id)
+    body_owners = {root_id: root_id for root_id in solid_root_ids}
+    if shell_id:
+        body_owners[shell_id] = shell_id
+    for feature in ordered:
+        fid = feature["feature_id"]
+        if fid in body_owners:
+            continue
+        deps = feature.get("depends_on", [])
+        if feature["type"] == "boolean":
+            target_owner = body_owners.get(feature["parameters"]["target_feature_id"])
+            tool_owner = body_owners.get(feature["parameters"]["tool_feature_id"])
+            dependency_owners = {body_owners[item] for item in deps if item in body_owners}
+            if (target_owner not in solid_root_ids or tool_owner not in solid_root_ids or target_owner == tool_owner
+                    or dependency_owners != {target_owner, tool_owner}):
+                raise GeometryFailure("invalid_dependencies: Boolean operands cannot cross unsupported part bodies", fid)
+            body_owners[fid] = target_owner
+            continue
+        dependency_owners = {body_owners[item] for item in deps if item in body_owners}
+        if feature.get("target_definition_id") is not None:
+            if dependency_owners:
+                raise GeometryFailure("invalid_dependencies: imported-part features cannot depend on native bodies", fid)
+            continue
+        if len(dependency_owners) > 1:
+            raise GeometryFailure("invalid_dependencies: features cannot cross part-body ownership", fid)
+        if feature["type"] in ("component", "lid", "locator", "snap_fit"):
+            if dependency_owners.intersection(solid_root_ids):
+                raise GeometryFailure("invalid_dependencies: separate part features cannot depend on a freeform body", fid)
+            if shell_id is None and feature["type"] != "component":
+                raise GeometryFailure("invalid_dependencies: this feature requires a shell", fid)
+            continue
+        owner = next(iter(dependency_owners), None)
+        if owner in solid_root_ids:
+            if owner not in deps or feature["type"] not in (
+                    SOLID_ROOT_TYPES | {"cut", "hole", "fillet", "chamfer", "hollow", "draft", "pattern", "mirror"}):
+                raise GeometryFailure("invalid_dependencies: freeform features must name exactly one root body", fid)
+            params = feature.get("parameters")
+            target = params.get("target_feature_id") if isinstance(params, dict) else None
+            if any(body_owners.get(item) != owner for item in deps if item in body_owners):
+                raise GeometryFailure("invalid_dependencies: features cannot cross part-body ownership", fid)
+            if target and body_owners.get(target) != owner:
+                raise GeometryFailure("invalid_dependencies: geometric targets must belong to the same part body", fid)
+            body_owners[fid] = owner
+        elif shell_id and shell_id in deps:
+            body_owners[fid] = shell_id
+        elif not solid_root_ids:
+            continue
+        elif shell_id is None:
+            raise GeometryFailure("invalid_dependencies: freeform features must depend on their solid root", fid)
+    instances = {item.get("instance_id"): item for item in project.get("instances", [])}
+    definitions = {item.get("definition_id"): item for item in project.get("part_definitions", [])}
+    for feature in ordered:
+        params, kind = feature.get("parameters") or {}, feature["type"]
+        binding = None
+        if kind in ("fillet", "chamfer") and params.get("edge_set") == "selected":
+            binding = ("edge", params.get("edge_reference_id"), params.get("edge_fingerprint"),
+                       params.get("edge_part_id"), params.get("topology_design_version"), params.get("target_feature_id"))
+        elif ((kind in ("fillet", "chamfer") and params.get("edge_set") == "face")
+              or kind == "draft" or kind == "hollow" and params.get("face_reference_id")):
+            binding = ("face", params.get("face_reference_id"), params.get("face_fingerprint"),
+                       params.get("face_part_id"), params.get("face_topology_design_version"), params.get("target_feature_id"))
+        if binding is None:
+            continue
+        topology_kind, reference_id, fingerprint, part_id, version, target_id = binding
+        if (not isinstance(part_id, str) or not isinstance(target_id, str) or type(version) is not int
+                or version < 1 or version > project.get("current_version", 0)
+                or reference_id != brep_reference_id(version, part_id, topology_kind, fingerprint)
+                or target_id not in feature.get("depends_on", [])):
+            raise GeometryFailure("invalid_topology_reference: target must be version-bound to its body", feature["feature_id"])
+        instance = instances.get(part_id)
+        definition = definitions.get(instance.get("definition_id")) if instance else None
+        if definition is None or definition.get("source_part_id") != target_id:
+            raise GeometryFailure("invalid_topology_reference: selected topology belongs to another body", feature["feature_id"])
     return ordered
 
 
 def _parameters(feature: dict) -> dict:
     fid, kind, params = feature["feature_id"], feature["type"], feature.get("parameters")
+    if not isinstance(params, dict):
+        raise GeometryFailure("invalid_parameters: parameters must be an object", fid)
+    legacy = {
+        "revolve": ({"sketch_id", "angle_degrees", "axis", "axis_position"},
+                    {"operation": "add", "target_feature_id": ""}),
+        "sweep": ({"profile_sketch_id", "path_sketch_id"}, {"operation": "add", "target_feature_id": ""}),
+        "loft": ({"section_sketch_ids", "ruled"}, {"operation": "add", "target_feature_id": ""}),
+        "hollow": ({"target_feature_id", "thickness"}, {
+            "direction": "inward", "face_reference_id": "", "face_fingerprint": "",
+            "face_part_id": "", "face_topology_design_version": 0,
+        }),
+        "pattern": ({"target_feature_id", "count", "spacing", "axis"}, {
+            "mode": "linear", "row_count": 1, "row_spacing": 10, "datum_id": "", "angle_degrees": 360,
+        }),
+    }
+    if kind in legacy and set(params) == legacy[kind][0]:
+        params = {**params, **legacy[kind][1]}
+    if kind in ("fillet", "chamfer"):
+        old = {"target_feature_id", "size", "edge_set"}
+        edge = old | {"edge_reference_id", "edge_fingerprint", "edge_part_id", "topology_design_version"}
+        face_defaults = {"face_reference_id": "", "face_fingerprint": "", "face_part_id": "",
+                         "face_topology_design_version": 0}
+        if set(params) == old:
+            params = {**params, "edge_reference_id": "", "edge_fingerprint": "", "edge_part_id": "",
+                      "topology_design_version": 0, **face_defaults}
+        elif set(params) == edge:
+            params = {**params, **face_defaults}
     if not isinstance(params, dict) or set(params) != _PARAMETERS[kind]:
         raise GeometryFailure(f"invalid_parameters: required keys are {sorted(_PARAMETERS[kind])}", fid)
     for key, value in params.items():
@@ -200,8 +374,9 @@ def _parameters(feature: dict) -> dict:
             if value not in ("front", "back", "left", "right") or (value in ("left", "right") and kind not in ("locator", "flange")):
                 raise GeometryFailure("invalid_parameters: unsupported side", fid)
         elif key == "direction":
-            if value not in ("up", "down"):
-                raise GeometryFailure("invalid_parameters: direction must be up or down", fid)
+            allowed = ("inward", "outward") if kind == "hollow" else ("up", "down")
+            if value not in allowed:
+                raise GeometryFailure(f"invalid_parameters: direction must be one of {allowed}", fid)
         elif key == "shape":
             if value not in ("hole", "slot"):
                 raise GeometryFailure("invalid_parameters: sheet cutout shape must be hole or slot", fid)
@@ -218,11 +393,63 @@ def _parameters(feature: dict) -> dict:
             if not isinstance(value, bool):
                 raise GeometryFailure("invalid_parameters: ruled must be boolean", fid)
         elif key == "target_feature_id":
-            if not isinstance(value, str) or not value:
+            if not isinstance(value, str) or (not value and not (kind in ("revolve", "sweep", "loft") and params["operation"] == "add")):
                 raise GeometryFailure("invalid_parameters: target_feature_id must be a nonempty string", fid)
+        elif key == "tool_feature_id":
+            if not isinstance(value, str) or not value:
+                raise GeometryFailure("invalid_parameters: tool_feature_id must be a nonempty string", fid)
+        elif key == "operation":
+            allowed = ("fuse", "common", "cut", "split") if kind == "boolean" else ("add", "cut")
+            if kind not in ("boolean", "revolve", "sweep", "loft") or value not in allowed:
+                raise GeometryFailure("invalid_parameters: unsupported operation", fid)
+        elif key == "mode":
+            if kind != "pattern" or value not in ("linear", "rectangular", "circular"):
+                raise GeometryFailure("invalid_parameters: unsupported pattern mode", fid)
         elif key == "edge_set":
-            if value != "all":
-                raise GeometryFailure("invalid_parameters: edge_set must be all", fid)
+            if value not in ("all", "selected", "face"):
+                raise GeometryFailure("invalid_parameters: edge_set must be all, selected or face", fid)
+        elif key == "edge_reference_id":
+            if not isinstance(value, str) or (value and (not value.startswith("brep_") or len(value) != 69
+                    or any(c not in "0123456789abcdef" for c in value[5:]))):
+                raise GeometryFailure("invalid_parameters: edge_reference_id must be a B-rep reference ID", fid)
+        elif key == "edge_fingerprint":
+            if not isinstance(value, str) or (value and (len(value) != 64 or any(c not in "0123456789abcdef" for c in value))):
+                raise GeometryFailure("invalid_parameters: edge_fingerprint must be a SHA-256 fingerprint", fid)
+        elif key == "edge_part_id":
+            if not isinstance(value, str) or len(value) > 100:
+                raise GeometryFailure("invalid_parameters: edge_part_id must be a part ID", fid)
+        elif key == "face_reference_id":
+            if not isinstance(value, str) or value and (len(value) != 69 or not value.startswith("brep_")
+                    or any(char not in "0123456789abcdef" for char in value[5:])):
+                raise GeometryFailure("invalid_parameters: face_reference_id must be a B-rep reference ID", fid)
+        elif key == "face_fingerprint":
+            if not isinstance(value, str) or value and (len(value) != 64
+                    or any(char not in "0123456789abcdef" for char in value)):
+                raise GeometryFailure("invalid_parameters: face_fingerprint must be a SHA-256 fingerprint", fid)
+        elif key == "face_part_id":
+            if not isinstance(value, str) or len(value) > 100:
+                raise GeometryFailure("invalid_parameters: face_part_id must be a part ID", fid)
+        elif key in ("axis_datum_id", "neutral_plane_datum_id"):
+            if not isinstance(value, str) or not value or len(value) > 100:
+                raise GeometryFailure(f"invalid_parameters: {key} must be a datum ID", fid)
+        elif key == "datum_id":
+            if not isinstance(value, str) or len(value) > 100:
+                raise GeometryFailure("invalid_parameters: datum_id must be a datum ID", fid)
+        elif key == "topology_design_version":
+            if type(value) is not int or value < 0:
+                raise GeometryFailure("invalid_parameters: topology_design_version must be a nonnegative integer", fid)
+        elif key == "face_topology_design_version":
+            if type(value) is not int or value < 0:
+                raise GeometryFailure("invalid_parameters: face_topology_design_version must be a nonnegative integer", fid)
+        elif key in ("count", "row_count"):
+            low = 2 if key == "count" else 1
+            if type(value) is not int or not low <= value <= 100:
+                raise GeometryFailure(f"invalid_parameters: {key} must be between {low} and 100", fid)
+        elif key == "angle_degrees":
+            if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                    or kind == "draft" and (value == 0 or abs(value) >= 10)
+                    or kind in ("revolve", "pattern") and not 0 < value <= 360):
+                raise GeometryFailure("invalid_parameters: angle_degrees is outside the supported range", fid)
         elif key == "reverse":
             if not isinstance(value, bool):
                 raise GeometryFailure("invalid_parameters: reverse must be boolean", fid)
@@ -237,6 +464,42 @@ def _parameters(feature: dict) -> dict:
             raise GeometryFailure(f"invalid_parameters: {key} must be finite numeric mm", fid)
         elif key not in ("x", "y", "z", "axis_position", "offset") and (value < 0 or (value == 0 and key not in ("gap", "corner_radius", "draft_angle", "hole_clearance", "min_engagement_length", "seal_groove_width", "seal_groove_depth", "clearance", "position", "counterbore_diameter", "counterbore_depth", "corner_relief"))):
             raise GeometryFailure(f"invalid_parameters: {key} must be positive", fid)
+    if kind in ("fillet", "chamfer"):
+        edge_data = (params["edge_reference_id"], params["edge_fingerprint"], params["edge_part_id"])
+        face_data = (params["face_reference_id"], params["face_fingerprint"], params["face_part_id"])
+        if params["edge_set"] == "selected":
+            if (not all(edge_data) or params["topology_design_version"] < 1 or any(face_data)
+                    or params["face_topology_design_version"]):
+                raise GeometryFailure("invalid_parameters: selected edge requires a version-bound B-rep reference", fid)
+            if params["edge_reference_id"] != brep_reference_id(params["topology_design_version"], params["edge_part_id"], "edge", params["edge_fingerprint"]):
+                raise GeometryFailure("invalid_parameters: selected edge ID does not match its reference", fid)
+        elif params["edge_set"] == "face":
+            if (not all(face_data) or params["face_topology_design_version"] < 1 or any(edge_data)
+                    or params["topology_design_version"]):
+                raise GeometryFailure("invalid_parameters: selected face requires a version-bound B-rep reference", fid)
+            if params["face_reference_id"] != brep_reference_id(params["face_topology_design_version"], params["face_part_id"], "face", params["face_fingerprint"]):
+                raise GeometryFailure("invalid_parameters: selected face ID does not match its reference", fid)
+        elif any(edge_data) or params["topology_design_version"] or any(face_data) or params["face_topology_design_version"]:
+            raise GeometryFailure("invalid_parameters: all-edge treatment cannot specify a selected topology target", fid)
+    if kind in ("hollow", "draft"):
+        face_data = (params["face_reference_id"], params["face_fingerprint"], params["face_part_id"])
+        if kind == "draft" or any(face_data) or params["face_topology_design_version"]:
+            if not all(face_data) or params["face_topology_design_version"] < 1:
+                raise GeometryFailure("invalid_parameters: selected face requires a version-bound B-rep reference", fid)
+            if params["face_reference_id"] != brep_reference_id(params["face_topology_design_version"], params["face_part_id"], "face", params["face_fingerprint"]):
+                raise GeometryFailure("invalid_parameters: selected face ID does not match its reference", fid)
+    if kind == "pattern" and (
+            params["mode"] == "linear" and params["datum_id"]
+            or params["mode"] == "rectangular" and (not params["datum_id"] or params["row_count"] < 2)
+            or params["mode"] == "circular" and not params["datum_id"]):
+        raise GeometryFailure("invalid_parameters: pattern mode requires a matching datum and counts", fid)
+    if kind == "pattern" and params["mode"] == "rectangular" and params["count"] * params["row_count"] > 100:
+        raise GeometryFailure("invalid_parameters: rectangular pattern is limited to 100 total instances", fid)
+    if kind in ("revolve", "sweep", "loft"):
+        if params["operation"] == "cut" and not params["target_feature_id"]:
+            raise GeometryFailure("invalid_parameters: subtractive profile requires a target feature", fid)
+        if params["operation"] == "add" and params["target_feature_id"]:
+            raise GeometryFailure("invalid_parameters: additive profile cannot declare a cut target", fid)
     return params
 
 
@@ -405,6 +668,20 @@ def _valid(shape: cq.Shape, feature_id: str, solids: int = 1) -> cq.Shape:
     return shape
 
 
+def _split_part_id(feature_id: str, index: int) -> str:
+    return f"split_{sha256(feature_id.encode()).hexdigest()[:24]}_{index + 1}"
+
+
+def _split_solids(shape: cq.Shape, feature_id: str) -> list[cq.Solid]:
+    solids = shape.Solids()
+    if (len(solids) < 2 or not shape.isValid()
+            or any(solid.isNull() or not solid.isValid() or not math.isfinite(solid.Volume()) or solid.Volume() <= EPS
+                   for solid in solids)):
+        raise GeometryFailure("invalid_split: operation must produce at least two valid solids", feature_id)
+    return sorted(solids, key=lambda solid: tuple(round(value, 6) for side in ("min", "max")
+                                                   for value in _bbox(solid)[side]) + (round(solid.Volume(), 6),))
+
+
 def _require_each_cut_profile_intersects(body: cq.Shape, cutter: cq.Compound, feature_id: str) -> None:
     for profile in cutter.Solids():
         volume = body.intersect(profile).Volume()
@@ -412,13 +689,74 @@ def _require_each_cut_profile_intersects(body: cq.Shape, cutter: cq.Compound, fe
             raise GeometryFailure("invalid_cut: every polygon must remove target material", feature_id)
 
 
-def _plane_for_sketch(report: dict, origin) -> cq.Plane:
-    plane_axes = {
+def _sketch_plane_axes(plane: str):
+    return {
         "XY": ((1, 0, 0), (0, 0, 1)),
         "XZ": ((1, 0, 0), (0, -1, 0)),
         "YZ": ((0, 1, 0), (1, 0, 0)),
+    }.get(plane)
+
+
+def _rotate_by_quaternion(vector, rotation):
+    x, y, z, w = rotation
+    vx, vy, vz = vector
+    dot = x * vx + y * vy + z * vz
+    norm = x * x + y * y + z * z
+    cross = (y * vz - z * vy, z * vx - x * vz, x * vy - y * vx)
+    return tuple(2 * dot * axis + (w * w - norm) * value + 2 * w * cross[index]
+                 for index, (axis, value) in enumerate(zip((x, y, z), vector)))
+
+
+def _datum_sketch_plane_frame(sketch: dict, datum: dict, design_version: int) -> dict:
+    axes = _sketch_plane_axes(sketch["plane"])
+    source = datum.get("topology_source")
+    if (axes is None or datum.get("kind") != "plane"
+            or (source is not None and source.get("design_version", design_version) > design_version)):
+        raise GeometryFailure("invalid_sketch_datum: expected a valid plane datum", f"sketch:{sketch['sketch_id']}")
+    pose = datum.get("pose", {})
+    rotation = pose.get("rotation_xyzw", [0, 0, 0, 1])
+    translation = pose.get("translation_mm", [0, 0, 0])
+    if (len(rotation) != 4 or len(translation) != 3
+            or not math.isclose(math.hypot(*rotation), 1, rel_tol=0, abs_tol=1e-8)):
+        raise GeometryFailure("invalid_sketch_datum: plane pose is not a finite unit frame", f"sketch:{sketch['sketch_id']}")
+    origin_offset = _rotate_by_quaternion(sketch.get("origin", [0, 0, 0]), rotation)
+    return {
+        "origin_mm": [translation[index] + origin_offset[index] for index in range(3)],
+        "x_dir": list(_rotate_by_quaternion(axes[0], rotation)),
+        "normal": list(_rotate_by_quaternion(axes[1], rotation)),
     }
-    x_dir, normal = plane_axes[report["plane"]]
+
+
+def _datum_frame(datum: dict, expected_kind: str, design_version: int, feature_id: str):
+    source = datum.get("topology_source")
+    pose = datum.get("pose", {})
+    rotation = pose.get("rotation_xyzw", [0, 0, 0, 1])
+    translation = pose.get("translation_mm", [0, 0, 0])
+    if (datum.get("kind") != expected_kind or datum.get("status") != "valid"
+            or source is not None and source.get("design_version", design_version) > design_version
+            or len(rotation) != 4 or len(translation) != 3
+            or any(type(value) not in (int, float) or not math.isfinite(value) for value in (*rotation, *translation))
+            or not math.isclose(math.hypot(*rotation), 1, rel_tol=0, abs_tol=1e-8)):
+        raise GeometryFailure(f"invalid_datum: expected a current valid {expected_kind} datum", feature_id)
+    x_axis = _rotate_by_quaternion((1, 0, 0), rotation)
+    y_axis = _rotate_by_quaternion((0, 1, 0), rotation)
+    z_axis = _rotate_by_quaternion((0, 0, 1), rotation)
+    return cq.Vector(*translation), cq.Vector(*x_axis), cq.Vector(*y_axis), cq.Vector(*z_axis)
+
+
+def _datum_cache_key(datum: dict | None):
+    return None if datum is None else {key: datum.get(key) for key in ("datum_id", "kind", "pose", "status", "invalid_reason")}
+
+
+def _plane_for_sketch(report: dict, origin) -> cq.Plane:
+    frame = report.get("plane_frame")
+    if frame is not None:
+        return cq.Plane(origin=cq.Vector(*frame["origin_mm"]), xDir=cq.Vector(*frame["x_dir"]),
+                        normal=cq.Vector(*frame["normal"]))
+    axes = _sketch_plane_axes(report["plane"])
+    if axes is None:
+        raise GeometryFailure("invalid_sketch_plane: unsupported plane", f"sketch:{report.get('sketch_id', '')}")
+    x_dir, normal = axes
     return cq.Plane(origin=cq.Vector(*origin), xDir=cq.Vector(*x_dir), normal=cq.Vector(*normal))
 
 
@@ -1609,7 +1947,7 @@ def _export_fdm_part(shape: cq.Shape, output_dir: Path, design_version: int, def
 def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: list[dict] | None = None,
                    clearance_threshold_mm: float = 1.0, max_surface_motion_mm: float = 1.0,
                    mesh_instance_id: str | None = None) -> dict:
-    """Build one enclosure; failures return diagnostics and never a fabricated mesh."""
+    """Build versioned parametric bodies; failures return diagnostics, never fabricated geometry."""
     result = {
         "protocol_version": PROTOCOL_VERSION, "design_version": project.get("current_version"),
         "status": "geometry_failure",
@@ -1633,11 +1971,40 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
         process = project.get("spec", {}).get("process", "injection_molding")
         step_sources = _project_step_sources(project, output_dir)
         sketches = {}
+        sketch_consumers = set()
+        unused_invalid_datum_sketches = set()
+        for feature in project.get("features", []):
+            sketch_consumers.update(value for value in feature.get("parameters", {}).values()
+                                    if isinstance(value, str) and value in {item.get("sketch_id") for item in project.get("sketches", [])})
+            sketch_consumers.update(value for value in feature.get("parameters", {}).get("section_sketch_ids", [])
+                                    if isinstance(value, str))
+        datums = {(definition.get("definition_id"), datum.get("datum_id")): datum
+                  for definition in project.get("part_definitions", [])
+                  for datum in definition.get("datums", [])}
         for sketch in project.get("sketches", []):
             report, wires = solve_sketch(sketch, return_wires=True)
+            datum_definition_id = sketch.get("datum_definition_id")
+            datum_id = sketch.get("datum_id")
+            if datum_definition_id is not None or datum_id is not None:
+                datum = datums.get((datum_definition_id, datum_id))
+                try:
+                    if datum is None:
+                        raise GeometryFailure("invalid_sketch_datum: referenced local plane does not exist",
+                                              f"sketch:{sketch['sketch_id']}")
+                    report["plane_frame"] = _datum_sketch_plane_frame(sketch, datum, project["current_version"])
+                    report["datum_definition_id"] = datum_definition_id
+                    report["datum_id"] = datum_id
+                    if datum.get("status") != "valid":
+                        report["diagnostics"].append(datum.get("invalid_reason") or "局部基准来源失效；当前特征保留其原始平面位姿")
+                except GeometryFailure as exc:
+                    if sketch["sketch_id"] in sketch_consumers:
+                        raise
+                    unused_invalid_datum_sketches.add(sketch["sketch_id"])
+                    report["status"] = "invalid_geometry"
+                    report["diagnostics"].append(str(exc))
             result["sketch_reports"].append(report)
             sketches[sketch["sketch_id"]] = (report, wires, report["origin"], sketch)
-            if report["status"] in ("contradictory", "invalid_geometry"):
+            if report["status"] in ("contradictory", "invalid_geometry") and sketch["sketch_id"] not in unused_invalid_datum_sketches:
                 raise GeometryFailure("sketch constraints could not be solved", f"sketch:{report['sketch_id']}")
         features = _ordered_features(project)
         parameters = {f["feature_id"]: _parameters(f) for f in features}
@@ -1648,7 +2015,18 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
         sheet_feature = next((f for f in features if f["type"] == "sheet_blank"
                               and f.get("target_definition_id") is None), None)
         sheet_id = sheet_feature["feature_id"] if sheet_feature else None
-        base_id = shell_id or stock_id or sheet_id
+        solid_roots = [f for f in features if f["type"] in SOLID_ROOT_TYPES
+                       and parameters[f["feature_id"]].get("operation", "add") == "add"
+                       and f.get("target_definition_id") is None and not f.get("depends_on")]
+        solid_root_ids = {feature["feature_id"] for feature in solid_roots}
+        definitions_by_source = {item.get("source_part_id"): item for item in project.get("part_definitions", [])
+                                if item.get("source_part_id")}
+        datums_by_source = {
+            source_id: {datum.get("datum_id"): datum for datum in definition.get("datums", [])}
+            for source_id, definition in definitions_by_source.items()
+        }
+        base_features = ([shell_feature] if shell_feature else []) + ([stock_feature] if stock_feature else [])
+        base_features += ([sheet_feature] if sheet_feature else []) + solid_roots
         shell = parameters[shell_id] if shell_id else (parameters[stock_id] if stock_id else ({
             "length": parameters[sheet_id]["length"], "width": parameters[sheet_id]["width"],
             "height": parameters[sheet_id]["thickness"], "thickness": parameters[sheet_id]["thickness"],
@@ -1685,8 +2063,23 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
             elif feature["type"] == "loft":
                 sketch_ids = parameters[active_id]["section_sketch_ids"]
             sketch_data = [sketches[sketch_id][3] for sketch_id in sketch_ids if sketch_id in sketches]
+            datum_snapshots = [_datum_cache_key(datums.get((sketch.get("datum_definition_id"), sketch.get("datum_id"))))
+                               for sketch in sketch_data if sketch.get("datum_id")]
             data = [active_id, feature["type"], parameters[active_id], sketch_data,
                     [keys[d] for d in feature.get("depends_on", [])]]
+            if datum_snapshots:
+                data.append(datum_snapshots)
+            target_parameters = parameters[active_id]
+            if feature["type"] in ("pattern", "draft"):
+                target_root = (target_parameters.get("target_feature_id") if feature["type"] == "draft"
+                               else next((dependency for dependency in feature.get("depends_on", [])
+                                          if dependency in solid_root_ids or dependency == shell_id), None))
+                target_datums = datums_by_source.get(target_root, {})
+                datum_ids = ([target_parameters["datum_id"]] if feature["type"] == "pattern"
+                             and target_parameters["datum_id"] else
+                             [target_parameters["axis_datum_id"], target_parameters["neutral_plane_datum_id"]]
+                             if feature["type"] == "draft" else [])
+                data.append([_datum_cache_key(target_datums.get(datum_id)) for datum_id in datum_ids])
             target_definition_id = feature.get("target_definition_id")
             if target_definition_id:
                 data.append(target_definition_id)
@@ -1697,7 +2090,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 data.append(connection_data)
             key = sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
             keys[active_id] = key
-            if feature["type"] in ("fillet", "chamfer", "hollow", "pattern", "mirror", "locator", "snap_fit"):
+            if feature["type"] in ("fillet", "chamfer", "hollow", "draft", "pattern", "mirror", "boolean", "locator", "snap_fit"):
                 shapes[active_id] = None
                 continue
             if key not in _SHAPES or active_id in invalidated:
@@ -1716,102 +2109,267 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 _SHAPES.move_to_end(key)
             shapes[active_id] = _SHAPES[key]
 
-        body = shapes[base_id] if base_id else None
-        modifiers = [f for f in features if f.get("target_definition_id") is None and f["type"] in ("fillet", "chamfer")]
-        modifiers.extend(f for f in features if f.get("target_definition_id") is None and f["type"] in (
-            "boss", "rib", "opening", "extrude", "cut", "hole", "revolve", "sweep", "loft", "hollow",
-            "pattern", "mirror", "pocket", "counterbore", "flange", "sheet_cutout"))
-        aggregate_key = "body:" + keys[base_id] if base_id else None
-        for feature in modifiers:
-            active_id = feature["feature_id"]
-            aggregate_key = sha256((aggregate_key + keys[active_id]).encode()).hexdigest()
-            if aggregate_key in _SHAPES and active_id not in invalidated:
-                body = _SHAPES[aggregate_key]
-                _SHAPES.move_to_end(aggregate_key)
+        body_root_ids = {feature["feature_id"] for feature in base_features}
+        modifier_types = {"fillet", "chamfer", "boss", "rib", "opening", "extrude", "cut", "hole", "revolve",
+                          "sweep", "loft", "hollow", "pattern", "mirror", "boolean", "pocket", "counterbore", "flange", "sheet_cutout"}
+        modifier_types.add("draft")
+        modifiers_by_root = {root_id: [] for root_id in body_root_ids}
+        for feature in features:
+            if (feature["feature_id"] in body_root_ids or feature.get("target_definition_id") is not None
+                    or feature["type"] not in modifier_types):
                 continue
-            if feature["type"] in ("fillet", "chamfer"):
-                p = parameters[active_id]
-                if p["target_feature_id"] != shell_id:
-                    raise GeometryFailure("unsupported_edge_target: edge treatments currently target the shell body", active_id)
-                edges = body.Edges()
-                if not edges:
-                    raise GeometryFailure("empty_edge_selection: no edges match the semantic selector", active_id)
-                body = body.fillet(p["size"], edges) if feature["type"] == "fillet" else body.chamfer(p["size"], None, edges)
-                body = body.clean()
-            elif feature["type"] == "hollow":
-                p = parameters[active_id]
-                source = shapes.get(p["target_feature_id"])
-                source_feature = next((item for item in features if item["feature_id"] == p["target_feature_id"]), None)
-                if source is None or source_feature is None or source_feature["type"] != "extrude":
-                    raise GeometryFailure("unsupported_hollow_target: hollow currently requires an extruded solid", active_id)
-                sketch = sketches[parameters[p["target_feature_id"]]["sketch_id"]]
-                if sketch[0]["plane"] != "XY" or parameters[p["target_feature_id"]]["reverse"]:
-                    raise GeometryFailure("unsupported_hollow_orientation: hollow requires a positive Z extrusion", active_id)
-                try:
-                    hollowed = cq.Workplane("XY").newObject([source]).faces(">Z").shell(-p["thickness"]).val()
-                    _valid(hollowed, active_id)
-                    if hollowed.Volume() >= source.Volume() - EPS:
-                        raise GeometryFailure("hollow_failure: thickness did not remove interior material", active_id)
-                    body = body.cut(source).fuse(hollowed).clean()
-                except Exception as exc:
-                    if isinstance(exc, GeometryFailure):
-                        raise
-                    raise GeometryFailure(f"hollow_failure: {type(exc).__name__}: {exc}", active_id) from exc
-                if body.Volume() <= 0:
-                    raise GeometryFailure("hollow_failure: operation removed all material", active_id)
-            elif feature["type"] in ("pattern", "mirror"):
-                p = parameters[active_id]
-                source = shapes.get(p["target_feature_id"])
-                if source is None:
-                    raise GeometryFailure("invalid_pattern_source: target must produce a solid feature", active_id)
-                before = body.Volume()
-                if feature["type"] == "pattern":
-                    delta = {"x": cq.Vector(p["spacing"], 0, 0), "y": cq.Vector(0, p["spacing"], 0),
-                             "z": cq.Vector(0, 0, p["spacing"])}[p["axis"]]
-                    for index in range(1, p["count"]):
-                        body = body.fuse(source.translate(delta.multiply(index))).clean()
-                else:
-                    axis = {"XY": (0, 0, p["offset"]), "XZ": (0, p["offset"], 0),
-                            "YZ": (p["offset"], 0, 0)}[p["plane"]]
-                    body = body.fuse(source.mirror(p["plane"], axis)).clean()
-                if body.Volume() <= before + EPS:
-                    raise GeometryFailure("empty_pattern: operation did not add material", active_id)
-            elif feature["type"] in ("opening", "cut", "hole", "pocket", "counterbore", "sheet_cutout"):
-                before = body.Volume()
-                cutter = shapes[active_id]
-                if feature["type"] == "cut" and isinstance(cutter, cq.Compound):
-                    _require_each_cut_profile_intersects(body, cutter, active_id)
-                body = body.cut(cutter).clean()
-                if before - body.Volume() <= EPS:
-                    raise GeometryFailure("invalid_cut: profile does not remove material", active_id)
-            else:
-                body = body.fuse(shapes[active_id]).clean()
-            _valid(body, active_id)
-            _cache_put(aggregate_key, body)
-            if active_id not in result["recomputed_feature_ids"]:
-                result["recomputed_feature_ids"].append(active_id)
+            if feature["type"] == "boolean":
+                target_id = parameters[feature["feature_id"]]["target_feature_id"]
+                if target_id not in solid_root_ids:
+                    raise GeometryFailure("invalid_dependencies: Boolean target must be a native solid root", feature["feature_id"])
+                modifiers_by_root[target_id].append(feature)
+                continue
+            owners = body_root_ids.intersection(feature.get("depends_on", []))
+            if len(owners) != 1:
+                raise GeometryFailure("invalid_dependencies: body features must identify exactly one part root", feature["feature_id"])
+            modifiers_by_root[next(iter(owners))].append(feature)
+        for root_id, modifiers in modifiers_by_root.items():
+            if not any(feature["type"] == "boolean" for feature in modifiers):
+                modifiers_by_root[root_id] = [feature for feature in modifiers if feature["type"] in ("fillet", "chamfer")]
+                modifiers_by_root[root_id].extend(feature for feature in modifiers if feature["type"] not in ("fillet", "chamfer"))
 
-        for feature in modifiers:
-            if feature["type"] != "boss":
-                continue
-            active_id = feature["feature_id"]
-            p = parameters[active_id]
-            bore = cq.Solid.makeCylinder(p["hole_diameter"] / 2, p["height"], cq.Vector(p["x"], p["y"], shell["floor_thickness"]))
-            tolerance = max(EPS, bore.Volume() * 1e-9)
-            obstruction = body.intersect(bore).Volume()
-            if not math.isfinite(obstruction):
-                raise GeometryFailure("boss_hole_check_failed: non-finite material volume inside declared bore", active_id)
-            if obstruction > tolerance:
-                related = [
-                    f["feature_id"] for f in modifiers
-                    if f["type"] in ("boss", "rib") and f["feature_id"] != active_id
-                    and shapes[f["feature_id"]].intersect(bore).Volume() > tolerance
-                ]
-                raise GeometryFailure(
-                    f"blocked_boss_hole: declared blind bore contains {obstruction:.8g} mm³ of material; "
-                    f"related features: {', '.join(related or [shell_id])}; move or resize the conflicting structure",
-                    active_id,
-                )
+        bodies, aggregate_keys = {}, {}
+
+        def build_body(root_id, modifiers):
+            body = shapes[root_id]
+            aggregate_key = "body:" + keys[root_id]
+            for feature in modifiers:
+                active_id = feature["feature_id"]
+                aggregate_key = sha256((aggregate_key + keys[active_id]).encode()).hexdigest()
+                if aggregate_key in _SHAPES and active_id not in invalidated:
+                    body = _SHAPES[aggregate_key]
+                    _SHAPES.move_to_end(aggregate_key)
+                    continue
+                if feature["type"] == "boolean":
+                    p = parameters[active_id]
+                    if p["target_feature_id"] != root_id:
+                        raise GeometryFailure("invalid_boolean_target: operation must modify its declared target body", active_id)
+                    tool = shapes.get(p["tool_feature_id"])
+                    if tool is None:
+                        raise GeometryFailure("invalid_boolean_tool: tool must produce a native solid", active_id)
+                    before = body.Volume()
+                    if p["operation"] == "fuse":
+                        body = body.fuse(tool).clean()
+                        if body.Volume() <= before + EPS:
+                            raise GeometryFailure("empty_fuse: tool did not add material to the target", active_id)
+                    elif p["operation"] == "common":
+                        body = body.intersect(tool).clean()
+                        if body.isNull() or body.Volume() <= EPS:
+                            raise GeometryFailure("empty_common: bodies do not produce a nonempty intersection", active_id)
+                    else:
+                        body = body.cut(tool).clean()
+                        if body.isNull() or before - body.Volume() <= EPS:
+                            raise GeometryFailure("empty_cut: tool did not remove target material", active_id)
+                        if p["operation"] == "split":
+                            body = cq.Compound.makeCompound(_split_solids(body, active_id))
+                    if body.isNull() or not body.isValid() or not math.isfinite(body.Volume()) or body.Volume() <= EPS:
+                        raise GeometryFailure("invalid_boolean_result: operation produced an invalid or empty body", active_id)
+                elif feature["type"] in ("fillet", "chamfer"):
+                    p = parameters[active_id]
+                    if p["target_feature_id"] != root_id:
+                        raise GeometryFailure("unsupported_edge_target: edge treatments must target the current part root", active_id)
+                    edges = body.Edges()
+                    if p["edge_set"] == "selected":
+                        edges = [edge for edge in edges
+                                 if sha256(_edge_topology_signature(edge)[0].encode()).hexdigest() == p["edge_fingerprint"]]
+                        if len(edges) != 1:
+                            raise GeometryFailure("stale_edge_reference: selected B-rep edge cannot be restored uniquely", active_id)
+                    elif p["edge_set"] == "face":
+                        faces = [face for face in body.Faces()
+                                 if sha256(_face_topology_signature(face)[0].encode()).hexdigest() == p["face_fingerprint"]]
+                        if len(faces) != 1:
+                            raise GeometryFailure("stale_face_reference: selected B-rep face cannot be restored uniquely", active_id)
+                        edges = list({
+                            _edge_topology_signature(edge)[0]: edge for edge in faces[0].Edges()
+                        }.values())
+                    if not edges:
+                        raise GeometryFailure("empty_edge_selection: no edges match the semantic selector", active_id)
+                    body = body.fillet(p["size"], edges) if feature["type"] == "fillet" else body.chamfer(p["size"], None, edges)
+                    body = body.clean()
+                elif feature["type"] == "hollow":
+                    p = parameters[active_id]
+                    selected_face = bool(p["face_reference_id"])
+                    if selected_face:
+                        if p["target_feature_id"] != root_id:
+                            raise GeometryFailure("invalid_hollow_target: opening face must belong to its target body", active_id)
+                        source = body
+                        opening_faces = [face for face in source.Faces()
+                                         if sha256(_face_topology_signature(face)[0].encode()).hexdigest() == p["face_fingerprint"]]
+                        if len(opening_faces) != 1:
+                            raise GeometryFailure("stale_face_reference: opening B-rep face cannot be restored uniquely", active_id)
+                    else:
+                        source = shapes.get(p["target_feature_id"])
+                        source_feature = next((item for item in features if item["feature_id"] == p["target_feature_id"]), None)
+                        if source is None or source_feature is None or source_feature["type"] != "extrude":
+                            raise GeometryFailure("unsupported_hollow_target: legacy hollow requires an extruded solid", active_id)
+                        sketch = sketches[parameters[p["target_feature_id"]]["sketch_id"]]
+                        if sketch[0]["plane"] != "XY" or parameters[p["target_feature_id"]]["reverse"]:
+                            raise GeometryFailure("unsupported_hollow_orientation: legacy hollow requires a positive Z extrusion", active_id)
+                        opening_faces = cq.Workplane("XY").newObject([source]).faces(">Z").vals()
+                    if len(source.Solids()) != 1:
+                        raise GeometryFailure("unsupported_hollow_target: hollow requires one solid body", active_id)
+                    try:
+                        signed_thickness = p["thickness"] * (1 if p["direction"] == "outward" else -1)
+                        before = source.Volume()
+                        hollowed = source.hollow(opening_faces, signed_thickness)
+                        _valid(hollowed, active_id)
+                        volume_change = hollowed.Volume() - before
+                        if abs(volume_change) <= EPS:
+                            raise GeometryFailure("hollow_failure: thickness did not change the target solid", active_id)
+                        if p["direction"] == "outward":
+                            old_box, new_box = source.BoundingBox(), hollowed.BoundingBox()
+                            if not any(new < old - EPS for new, old in ((new_box.xmin, old_box.xmin),
+                                    (new_box.ymin, old_box.ymin), (new_box.zmin, old_box.zmin))) and not any(
+                                    new > old + EPS for new, old in ((new_box.xmax, old_box.xmax),
+                                    (new_box.ymax, old_box.ymax), (new_box.zmax, old_box.zmax))):
+                                raise GeometryFailure("hollow_failure: outward thickness did not expand the target", active_id)
+                        body = hollowed.clean() if selected_face else body.cut(source).fuse(hollowed).clean()
+                    except Exception as exc:
+                        if isinstance(exc, GeometryFailure):
+                            raise
+                        raise GeometryFailure(f"hollow_failure: {type(exc).__name__}: {exc}", active_id) from exc
+                    if body.Volume() <= 0:
+                        raise GeometryFailure("hollow_failure: operation removed all material", active_id)
+                elif feature["type"] == "draft":
+                    p = parameters[active_id]
+                    if p["target_feature_id"] != root_id:
+                        raise GeometryFailure("invalid_draft_target: selected face must belong to the target body", active_id)
+                    faces = [face for face in body.Faces()
+                             if sha256(_face_topology_signature(face)[0].encode()).hexdigest() == p["face_fingerprint"]]
+                    if len(faces) != 1:
+                        raise GeometryFailure("stale_face_reference: draft B-rep face cannot be restored uniquely", active_id)
+                    target_datums = datums_by_source.get(root_id, {})
+                    axis_datum = target_datums.get(p["axis_datum_id"])
+                    neutral_datum = target_datums.get(p["neutral_plane_datum_id"])
+                    if axis_datum is None or neutral_datum is None:
+                        raise GeometryFailure("invalid_datum: draft axis or neutral plane does not exist", active_id)
+                    _, _, _, pull_direction = _datum_frame(axis_datum, "axis", project["current_version"], active_id)
+                    neutral_origin, _, _, neutral_normal = _datum_frame(
+                        neutral_datum, "plane", project["current_version"], active_id)
+                    before = body.Volume()
+                    try:
+                        operation = BRepOffsetAPI_DraftAngle()
+                        operation.Init(body.wrapped)
+                        operation.Add(faces[0].wrapped, gp_Dir(*pull_direction.toTuple()),
+                                      math.radians(p["angle_degrees"]),
+                                      gp_Pln(gp_Pnt(*neutral_origin.toTuple()), gp_Dir(*neutral_normal.toTuple())), True)
+                        if not operation.AddDone():
+                            raise GeometryFailure("draft_failure: OCCT could not apply the selected-face draft", active_id)
+                        operation.Build()
+                        if not operation.IsDone():
+                            raise GeometryFailure("draft_failure: OCCT did not build a drafted solid", active_id)
+                        body = _valid(cq.Shape.cast(operation.Shape()).clean(), active_id)
+                    except Exception as exc:
+                        if isinstance(exc, GeometryFailure):
+                            raise
+                        raise GeometryFailure(f"draft_failure: {type(exc).__name__}: {exc}", active_id) from exc
+                    if abs(body.Volume() - before) <= EPS:
+                        raise GeometryFailure("draft_failure: draft did not change the target solid", active_id)
+                elif feature["type"] in ("pattern", "mirror"):
+                    p = parameters[active_id]
+                    source = shapes.get(p["target_feature_id"])
+                    if source is None:
+                        raise GeometryFailure("invalid_pattern_source: target must produce a solid feature", active_id)
+                    before = body.Volume()
+                    source_feature = next(item for item in features if item["feature_id"] == p["target_feature_id"])
+                    source_is_cut = (source_feature["type"] in ("opening", "cut", "hole", "pocket", "counterbore", "sheet_cutout")
+                                     or source_feature["type"] in ("revolve", "sweep", "loft")
+                                     and parameters[source_feature["feature_id"]]["operation"] == "cut")
+
+                    def apply_pattern_copy(copy):
+                        nonlocal body
+                        previous = body.Volume()
+                        body = body.cut(copy).clean() if source_is_cut else body.fuse(copy).clean()
+                        changed = previous - body.Volume() if source_is_cut else body.Volume() - previous
+                        if changed <= EPS:
+                            raise GeometryFailure("empty_pattern: repeated feature did not change the target body", active_id)
+
+                    if feature["type"] == "pattern":
+                        if p["mode"] == "linear":
+                            delta = {"x": cq.Vector(p["spacing"], 0, 0), "y": cq.Vector(0, p["spacing"], 0),
+                                     "z": cq.Vector(0, 0, p["spacing"])}[p["axis"]]
+                            for index in range(1, p["count"]):
+                                apply_pattern_copy(source.translate(delta.multiply(index)))
+                        elif p["mode"] == "rectangular":
+                            datum = datums_by_source.get(root_id, {}).get(p["datum_id"])
+                            if datum is None:
+                                raise GeometryFailure("invalid_datum: rectangular pattern plane does not exist", active_id)
+                            origin, x_axis, y_axis, _ = _datum_frame(datum, "plane", project["current_version"], active_id)
+                            for column in range(p["count"]):
+                                for row in range(p["row_count"]):
+                                    if column == row == 0:
+                                        continue
+                                    delta = x_axis.multiply(column * p["spacing"]) + y_axis.multiply(row * p["row_spacing"])
+                                    apply_pattern_copy(source.translate(delta))
+                        else:
+                            datum = datums_by_source.get(root_id, {}).get(p["datum_id"])
+                            if datum is None:
+                                raise GeometryFailure("invalid_datum: circular pattern axis does not exist", active_id)
+                            origin, _, _, axis = _datum_frame(datum, "axis", project["current_version"], active_id)
+                            denominator = p["count"] if math.isclose(p["angle_degrees"], 360) else p["count"] - 1
+                            for index in range(1, p["count"]):
+                                angle = p["angle_degrees"] * index / denominator
+                                apply_pattern_copy(source.rotate(origin.toTuple(), (origin + axis).toTuple(), angle))
+                    else:
+                        axis = {"XY": (0, 0, p["offset"]), "XZ": (0, p["offset"], 0),
+                                "YZ": (p["offset"], 0, 0)}[p["plane"]]
+                        apply_pattern_copy(source.mirror(p["plane"], axis))
+                    if (source_is_cut and before - body.Volume() <= EPS
+                            or not source_is_cut and body.Volume() <= before + EPS):
+                        raise GeometryFailure("empty_pattern: operation did not change the target body", active_id)
+                elif (feature["type"] in ("opening", "cut", "hole", "pocket", "counterbore", "sheet_cutout")
+                      or feature["type"] in ("revolve", "sweep", "loft") and parameters[active_id]["operation"] == "cut"):
+                    before = body.Volume()
+                    if (feature["type"] in ("revolve", "sweep", "loft")
+                            and parameters[active_id]["target_feature_id"] != root_id):
+                        raise GeometryFailure("invalid_cut_target: profile must cut its declared target body", active_id)
+                    cutter = shapes[active_id]
+                    if feature["type"] == "cut" and isinstance(cutter, cq.Compound):
+                        _require_each_cut_profile_intersects(body, cutter, active_id)
+                    body = body.cut(cutter).clean()
+                    if before - body.Volume() <= EPS:
+                        raise GeometryFailure("invalid_cut: profile does not remove material", active_id)
+                else:
+                    body = body.fuse(shapes[active_id]).clean()
+                _valid(body, active_id, len(body.Solids()) if feature["type"] == "boolean" else 1)
+                _cache_put(aggregate_key, body)
+                if active_id not in result["recomputed_feature_ids"]:
+                    result["recomputed_feature_ids"].append(active_id)
+
+            if root_id == shell_id:
+                for feature in modifiers:
+                    if feature["type"] != "boss":
+                        continue
+                    active_id = feature["feature_id"]
+                    p = parameters[active_id]
+                    bore = cq.Solid.makeCylinder(p["hole_diameter"] / 2, p["height"],
+                                                 cq.Vector(p["x"], p["y"], shell["floor_thickness"]))
+                    tolerance = max(EPS, bore.Volume() * 1e-9)
+                    obstruction = body.intersect(bore).Volume()
+                    if not math.isfinite(obstruction):
+                        raise GeometryFailure("boss_hole_check_failed: non-finite material volume inside declared bore", active_id)
+                    if obstruction > tolerance:
+                        related = [f["feature_id"] for f in modifiers
+                                   if f["type"] in ("boss", "rib") and f["feature_id"] != active_id
+                                   and shapes[f["feature_id"]].intersect(bore).Volume() > tolerance]
+                        raise GeometryFailure(
+                            f"blocked_boss_hole: declared blind bore contains {obstruction:.8g} mm³ of material; "
+                            f"related features: {', '.join(related or [root_id])}; move or resize the conflicting structure",
+                            active_id,
+                        )
+            return body, aggregate_key
+
+        for root in base_features:
+            root_id = root["feature_id"]
+            bodies[root_id], aggregate_keys[root_id] = build_body(root_id, modifiers_by_root[root_id])
+        body = bodies.get(shell_id)
+        shell_modifiers = modifiers_by_root.get(shell_id, [])
+        aggregate_key = aggregate_keys.get(shell_id)
 
         connection_features = [f for f in features if f["type"] in ("locator", "snap_fit")]
         connection_key = aggregate_key
@@ -1833,7 +2391,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 actual = body.intersect(cutter).Volume()
                 if abs(actual - expected) > max(1e-5, expected * 1e-4):
                     raise GeometryFailure("locator_hole_wall: locating hole must pass only through a supported top-wall section", locator_id)
-                for feature in modifiers:
+                for feature in shell_modifiers:
                     if feature["type"] in ("boss", "rib") and shapes[feature["feature_id"]].intersect(cutter).Volume() > EPS:
                         raise GeometryFailure("locator_hole_obstructed: locating hole crosses a boss or rib", locator_id)
                 body = body.cut(cutter).clean()
@@ -1850,7 +2408,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     raise GeometryFailure("snap_fit_overlaps_opening: clip window conflicts with a side opening", snap_id)
                 if body.intersect(window).Volume() <= EPS:
                     raise GeometryFailure("snap_fit_window: shell window does not remove wall material", snap_id)
-                for feature in modifiers:
+                for feature in shell_modifiers:
                     if feature["type"] in ("boss", "rib") and shapes[feature["feature_id"]].intersect(window).Volume() > EPS:
                         raise GeometryFailure("snap_fit_obstructed: shell window crosses a boss or rib", snap_id)
                 body = body.cut(window).clean()
@@ -1864,6 +2422,9 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
             body = _SHAPES[connection_key]
             _SHAPES.move_to_end(connection_key)
             aggregate_key = connection_key
+        if shell_id:
+            bodies[shell_id] = body
+            aggregate_keys[shell_id] = aggregate_key
 
         targeted_features = {}
         for feature in features:
@@ -1914,19 +2475,28 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
             imported_bodies[definition_id] = imported_body
 
         base_parts = []
-        if shell_id:
-            active_id = shell_id
-            base_parts.append((shell_id, shell_feature.get("name", "下壳"), "manufactured",
-                               [shell_id] + [f["feature_id"] for f in modifiers]
-                               + [f["feature_id"] for f in locator_features + snap_features], body))
-        elif stock_id:
-            active_id = stock_id
-            base_parts.append((stock_id, stock_feature.get("name", "CNC 毛坯"), "manufactured",
-                               [stock_id] + [f["feature_id"] for f in modifiers], body))
-        elif sheet_id:
-            active_id = sheet_id
-            base_parts.append((sheet_id, sheet_feature.get("name", "钣金毛坯"), "manufactured",
-                               [sheet_id] + [f["feature_id"] for f in modifiers], body))
+        consumed_tools = {parameters[feature["feature_id"]]["tool_feature_id"]
+                          for feature in features if feature["type"] == "boolean"}
+        split_by_target = {parameters[feature["feature_id"]]["target_feature_id"]: feature
+                          for feature in features if feature["type"] == "boolean"
+                          and parameters[feature["feature_id"]]["operation"] == "split"}
+        for root in base_features:
+            root_id = root["feature_id"]
+            feature_ids = [root_id] + [feature["feature_id"] for feature in modifiers_by_root[root_id]]
+            feature_ids.extend(parameters[feature["feature_id"]]["tool_feature_id"]
+                               for feature in modifiers_by_root[root_id] if feature["type"] == "boolean")
+            if root_id in consumed_tools:
+                continue
+            if root_id in split_by_target:
+                split_feature = split_by_target[root_id]
+                for index, solid in enumerate(_split_solids(bodies[root_id], split_feature["feature_id"])):
+                    source_id = _split_part_id(split_feature["feature_id"], index)
+                    base_parts.append((source_id, f"{split_feature.get('name', '拆分零件')} · {index + 1}",
+                                       "manufactured", [split_feature["feature_id"]], solid))
+                continue
+            if root_id == shell_id:
+                feature_ids.extend(feature["feature_id"] for feature in locator_features + snap_features)
+            base_parts.append((root_id, root.get("name", "参数化零件"), "manufactured", feature_ids, bodies[root_id]))
         for feature in features:
             active_id = feature["feature_id"]
             if feature["type"] not in ("lid", "component"):

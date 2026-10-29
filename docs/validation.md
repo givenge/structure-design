@@ -1,5 +1,35 @@
 # 本轮验证记录
 
+## 2026-10-29：GitHub CI 按改动范围选择回归套件
+
+- 新增变更分类器与单一聚合 `test` job：文档变更跳过代码套件；后端测试文件只跑对应模块，公共夹具/共享领域代码跑完整后端；后端应用源文件还跑浏览器关键流程；solver-only 只跑 solver 基线；前端变更跑 Vitest、生产构建和浏览器流程；仅 E2E 变更跑浏览器流程。工作流、依赖/测试脚本、未知根配置及手动 `workflow_dispatch` 仍执行完整回归。保留名为 `test` 的汇总状态，供现有 branch protection 使用。
+- 变更分类器 `python3 -m unittest scripts.test_ci_changed_tests -v` → **13 passed**，覆盖路径分类、push/PR SHA 范围及手动全量；另对 docs-only、frontend、backend materials、共享后端夹具和 solver-only 路径做选择器冒烟检查，结果符合预期；Ruby YAML parser 成功解析 workflow；`py_compile` 与 `git diff --check` 通过。
+- 未运行全套产品测试或 GitHub Actions。工作流改动本身会触发全套，所以首轮 Actions 是安全基线；本地未推送，尚无远端 Actions 结果。后续依据首轮和局部提交结果修正映射。
+
+## 2026-10-29：GitHub Actions 数据库版本断言修复
+
+- 最近连续失败的 CI 运行（40802360199、40802640709、40803600075、40803758336、40807968206、40808620439）都在后端测试阶段失败；466 项通过、2 项失败。两个失败分别来自 test_backup.py 和 test_store_migrations.py：SQLite 当前结构版本为6，旧测试仍把6写死为“不支持版本”，并将当前版本号断言硬编码为6。CI workflow 本身配置正常，失败不是 GitHub runner 或磁盘问题。
+- 未移除 CI。将“未知版本”改为 DATABASE_VERSION+1，并把当前版本断言改为引用 DATABASE_VERSION；后续 schema 版本升级不必手工同步这些值。提交 3e3a768、43767bf 已推送到 main。
+- 定向命令 sh scripts/test-backend.sh -q --tb=short backend/tests/test_backup.py::test_version_one_database_can_be_backed_up_before_account_migration backend/tests/test_backup.py::test_unknown_database_version_is_not_backed_up backend/tests/test_store_migrations.py::test_unsupported_database_version_is_rejected_without_changes backend/tests/test_store_migrations.py::test_new_database_initializes_current_structure_and_wal backend/tests/test_store_migrations.py::test_shared_schema_module_needs_only_standard_library → **6 passed /3.16s**。
+- 第一轮重复执行 40812766506 已请求取消；最终修复提交的完整 GitHub CI 运行 40813012994 已完成且 conclusion 为 success。workflow 仍覆盖完整后端、solver、前端、生产构建和 Playwright 浏览器流程。失败的旧运行约耗时14–15分钟。
+
+## 2026-10-29：通用自由形参数化根实体
+
+- 空白项目可从无依赖的 extrude、revolve、sweep 或 loft 草图特征生成一个制造零件；后续 extrude/cut/hole 等通用操作必须显式依赖该根特征。服务层同步创建 PartDefinition/PartInstance，最终 STEP 回读保持有效单实体。Agent 指引现在要求先检查通用特征能否组合，不会只因缺少“三通”语义特征便宣称无法建模。
+- 前端 blank 项目默认提供自由形零件入口，矩形/圆形截面可选择 XY/XZ/YZ 草图面与拉伸方向；已有壳体/CNC/钣金项目入口保留。P2.6 作为通用建模基础能力验收；生产代码无三通/管件专用特征。
+- 真实 CAD 回归以主管圆柱、垂直支管和两路圆孔切除组成管件概念体，检查 OCCT 有效、单实体体积变化、PartDefinition 来源特征及 STEP 回读；该回归不计算内部空腔连通性、流体性能或双卡压接口适配。
+- 定向命令 sh scripts/test-backend.sh -q --tb=short backend/tests/test_requirements.py::test_blank_project_can_create_a_freeform_part_and_compose_sketch_features backend/tests/test_requirements.py::test_blank_project_first_shell_produces_real_step_geometry backend/tests/test_requirements.py::test_blank_cnc_stock_pocket_and_counterbore_produce_real_step backend/tests/test_sketch_features.py → **19 passed /1 Starlette-httpx 弃用提醒 /114.81s**；根类型回归 sh scripts/test-backend.sh -q --tb=short backend/tests/test_requirements.py::test_blank_project_can_use_each_other_sketch_solid_as_its_root → **3 passed /1 warning /3.31s**；领域和导入回归 sh scripts/test-backend.sh -q --tb=short backend/tests/test_domain_service.py backend/tests/test_step_import.py::test_import_preserves_step_tree_geometry_name_and_original_file → **44 passed /1 warning /3.71s**。
+- 前端 cd frontend && npm run build 成功（最终构建 1.46s）；后端相关文件 py_compile 成功，git diff --check 通过。保留现有 Zod 注释提示和 Three.js chunk >500 kB 提示。未部署 ARM、未修改生产项目库。尚未支持同项目多个原生自由形零件体；流道连通、压接配合、密封和承压检查仍未实现。
+
+## 2026-10-29：P2.7 多个原生参数化零件体
+
+- `Project.graph` 与 CAD worker 都按特征依赖建立根体归属：每个自由形根 ID 标识一个制造零件；后续实体操作必须直接依赖且只归属一个根，跨根依赖、跨根 `target_feature_id` 和 STEP 目标与本地根混用都会拒绝。多个原生根允许与一个 shell 同存；CNC stock 和钣金 blank 继续走各自的专用工艺约束，无数据库/API schema 迁移。
+- CAD 以每个根独立构建和缓存聚合体，根 A 重算不会让根 B 的 primitive 或聚合特征进入 `recomputed_feature_ids`。生成的 PartDefinition/PartInstance 沿用现有来源 ID 同步；可以追加同一定义的独立实例。隔离集成用例覆盖 shell + 两个原生根、每根自身切孔、跨根拒绝（领域模型与 worker）、B 件副本、整装 STEP 四实体读回，以及只更新 A 根并确认 B 根未重算。
+- 前端 AddFeature 提供实体归属选择，可选现有 shell/自由形根、STEP 目标，或“新建独立零件”；默认从当前选中实例推导根体。浏览器关键流程从现有外壳项目通过对话框创建两个新拉伸根，分别保存版本并核对实体数。Agent 与机械设计技能要求每个特征归属单一根、禁止跨根特征引用。
+- 验证命令与结果：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_requirements.py backend/tests/test_cad.py backend/tests/test_sketch_features.py backend/tests/test_assembly.py` → **72 passed /1 warning /200.14s**；`cd frontend && npm test -- --run` → **160 passed /6 files**；`cd frontend && npm run build` → 成功（1.46s）；`cd frontend && npm run test:e2e` → **1 passed /21.2s**；`python3 -m py_compile backend/app/cad.py backend/app/domain.py backend/app/service.py backend/app/agent.py backend/app/rules.py backend/tests/test_requirements.py`、`git diff --check` → 通过。构建保留既有 Zod 注释警告和 Three.js >500 kB 提示。
+- 定向重跑修复了一个兼容性回归：壳体螺柱盲孔校验要求 edge-treatment 特征按原有顺序先于螺柱融合；每个 body 现在保留该顺序，`test_shell_edge_treatments_produce_real_geometry_and_reject_bad_sizes` 的 fillet/chamfer 两例均通过。
+- 仅使用测试脚本隔离数据目录和 Playwright 临时库；未读写 `.local-data/`，未部署或修改 ARM 生产项目。P2.7 已验收；此能力不检查流道连通、压接配合、密封、承压或制造级接口适配。
+
 ## 2026-10-29：ARM 全流程验收与网页使用手册
 
 - 生产工作台：创建新的演示外壳项目，不修改既有生产项目。模板生成有效 OCCT 实体。远程模型将下壳参数改为 180 × 120 × 45 mm、壁厚 2.4 mm、外圆角 6 mm，写入 v2；同版报告如实指出装配总高 47.2 mm 超过原项目约束。将演示项目尺寸约束暂存为 200 × 140 × 60 mm 并保存到 v3 后，报告显示 **25 通过、0 需修改、8 未验证**。v3 包含两件制造实体，工程图/强度/密封等未验证项保持未验证。操作日志显示 `已下载 STEP · v3`；没有独立读取/校验下载文件的字节内容。演示项目已归档，原有项目与管理员数据未改。
@@ -2010,3 +2040,60 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 登录浏览器测得视口外层 `viewport-lazy-frame` 高 **480 px**，但内层 `.viewport-wrap` 是普通 block，因 `flex: 1` 在非 flex 父级下不生效而高度为 **0 px**；WebGL canvas 因此是 CSS **1108×0 px**。控制台没有 WebGL 错误。修复在 [styles.css](../frontend/src/styles.css)：让懒加载 frame 成为 column flex 容器，内层视口按剩余高度布局。
 - 提交 `413d692` 已推送并部署到 ARM 服务；本机 `cd frontend && npm run build` 成功（1.42s），远端 `make build` 成功（4.96s），systemd restart 后 active，health 200。已登录 Chrome 页面刷新后 canvas 为 **CSS 1108×480 px / backing 2216×960 px**，实际能看见下壳、盖板和 PCB 包络；仍是原保存设计 **v20**，未修改模型数据，控制台没有错误。
 - GitHub Actions `40797640238` 成功：后端 **468 passed /0 skipped /1 warning**、solver baselines **19 tests OK**、Vitest **160 passed /6 files**、前端构建及 Playwright **1 passed /30.7s**。
+
+## 2026-10-29：P2.8 参数化草图编辑器
+
+- 工作台工具栏新增“草图”入口。独立编辑器可新建/选择草图，编辑名称、XY/XZ/YZ 基准面与全局 mm 原点，新增/修改/删除直线、三点圆弧和圆，切换构造几何，并新增/编辑/删除 schema 已支持的固定、点、重合、角度、长度、间距、半径、方向角和圆弧角约束。圆不提供后端不支持的点约束；删除被约束引用的实体时会确认并一并移除关联约束。
+- 输入留在本地草稿，前端 `sketchSchema` 按后端模型校验标识、点/半径范围、弧退化、约束值、数量和实体引用；有效草图经 `create_sketch`/`update_sketch` 进入既有待保存队列。暂存后编辑器自动关闭，顶栏“保存版本”以原有 `expected_version` CAS 一次提交并由真实 CAD worker 重建。编辑器只显示 `geometry.design_version === project.current_version` 的求解报告；草稿/待保存时明确标记报告仍对应已保存修订。
+- 浏览器端到端验收 `cd frontend && npm run test:e2e` → **1 passed /35.5s**。流程创建 XZ 草图，添加 line/arc/circle 和 construction 状态，修改尺寸与实体引用，保存版本并核对 solver 的欠约束状态、3 个自由度及闭合轮廓数；重新打开修改圆半径，删除约束及圆实体，验证关联约束同步移除并再次保存。真实求解器独立定向结果为 **underconstrained /3 DOF /2 wires /1 closed wire**。
+- 后端既有草图契约/冲突测试 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch.py` → **4 passed /1 Starlette-httpx deprecation warning /7.29s**，含矛盾约束拒绝和当前修订保持。`cd frontend && npm run typecheck` 通过；`cd frontend && npm test -- --run` → **163 passed /6 files**；`cd frontend && npm run build` 成功（1.58s）。构建保留 Zod 注释位置提醒和 Three.js chunk **508.45 kB** 的既有体积提醒。`git diff --check` 通过。
+- 范围限制：编辑器使用坐标表单，不支持在 3D 视口直接绘制；只支持 XY/XZ/YZ 平面，不支持任意 datum 或 face/edge 绑定；未保存草稿不预先运行求解器。任意局部基准与面/边驱动特征列为下一项 P2.9。代码未提交，也未部署 ARM。
+
+## 2026-10-29：P2.9 局部 Datum 与修订绑定的面/边特征
+
+- 草图可引用 `(datum_definition_id, datum_id)`，关联一个物理 `PartDefinition` 内有效的 plane datum；worker 将草图坐标按基准局部位姿变换为世界平面 frame。工作台可在视口选择当前唯一平面面并创建带 `topology_source` 的 plane datum；基准与草图进入同一待保存队列。面基准创建现在只暂存 Datum，不隐式修改当前草图，避免把已有特征引用的草图意外改绑到另一零件定义。
+- 后端真实 API/CAD 回归 `test_local_face_datum_drives_real_sketch_cut_and_requires_reselection_when_face_changes` 覆盖 `cut` 与 `hole`：从壳体底面唯一平面 B-rep 建立 Datum，经元数据修订后重签引用；局部圆草图输出非标准平面 frame，两种特征均造成精确体积下降并生成可由 CadQuery 读回的有效 STEP。切除改变来源面的 fingerprint 后，基准及报告如实失效；新草图再用失效 datum 返回409，版本保持不变。
+- 全边 fillet/chamfer 继续支持；新增 `edge_set="selected"`，每个特征绑定一条可选的当前 B-rep 边，记录 reference ID、fingerprint、零件和来源修订。创建时服务端确认来源修订当前、边唯一可选、目标是该零件根且特征直接依赖该根；CAD 重建在操作前的目标实体上按精确指纹唯一取回，不依赖边序号。编辑已有选边特征的尺寸会保留原选择来源；如果上游几何使该 fingerprint 消失或变为歧义，CAD 明确失败并保留上一版/STEP。
+- `test_selected_brep_edge_drives_real_edge_treatment_and_rejects_stale_reference` 通过真实 shell 上的 fillet 与 chamfer、保存后更新尺寸、STEP 有效性/实体数、过期引用409，以及上游 corner radius 改动使旧边失配时的原版本/STEP 字节保持。完整定向后端 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch.py backend/tests/test_assembly.py` → **15 passed /1 Starlette-httpx deprecation warning /56.46s**。
+- 浏览器 Playwright `cd frontend && npm run test:e2e` → **1 passed /39.9s**；在隔离临时项目中实际视口选面、创建基准、将新草图绑定到该 Datum、统一保存并检查真实 worker 的全局平面原点/法向。`cd frontend && npm test -- --run` → **167 passed /7 files**；`npm run typecheck`、`npm run build`、`.venv/bin/python -m py_compile backend/app/domain.py backend/app/cad.py backend/app/service.py backend/tests/test_sketch.py`、`git diff --check` 均通过。构建保留既有 Zod 注释定位提示和 Three.js **508.45 kB** chunk 提醒。
+- 限制：选定边每个特征一次一条；只对参数化 shell/自由形根开放该目标，STEP 导入件边操作及曲面 datum 尚未实现。当前六位小数拓扑指纹仅用于精确唯一重获，不做近似重绑定；用户应在失效后重新选择。没有修改/部署 ARM，没有提交或推送。
+
+## 2026-10-29：P2.10 原生根体布尔运算与拆分
+
+- `boolean` 参数显式绑定两个独立的原生自由形根体。Fuse/Common/Cut 将真实 OCCT 结果写入目标体并从装配中消耗工具体；Split 使用差集切分目标，要求至少两个有效实体，并将每个实体生成为稳定 ID 的独立 `PartDefinition`/`PartInstance`。相同根外的零件不参与运算，局部参数变化只重算其目标/布尔依赖链。删除某个拆分件实例后，重算不恢复该实例；其来源定义保留，用户仍可重新实例化。
+- 领域模型和 worker 都验证布尔操作只能依赖两个不同的原生根；拒绝无相交差集、重复消耗工具和第三根体跨接。工具体必须没有后续特征且只有一个恒等位姿实例；Split 的目标体也要求单个恒等实例、不能拥有局部 datum 或有效装配关节，并且 Split 之后不得再修改目标体。当前不支持 shell/STEP 目标、已附加特征的工具、重复/已放置工具或跨体合并局部基准。
+- `backend/tests/test_cad.py` 用实际 CadQuery/OCP 建立圆柱和分割刀，分别完成 Fuse/Common/Cut/Split；四种结果均验证实体有效、实体数与 STEP 回读体积一致。另测无材料相交失败、工具重复/错误跨根依赖拒绝、独立第三根体保持不变、受影响特征重算以及 Split 实例删除后的重复重建。
+- 后端回归：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_cad.py backend/tests/test_domain_service.py backend/tests/test_assembly.py backend/tests/test_sketch.py` → **95 passed /1 Starlette-httpx deprecation warning /102.25s**；最终 P2.10 定向复验 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_cad.py -k 'native_boolean or boolean_consumption or boolean_rejects or boolean_rebuild'` → **7 passed /4.95s**。
+
+## 2026-10-29：P2.11 通用实体操作补全
+
+- **选面实体操作**：CAD worker 使用修订/零件绑定的面指纹唯一恢复抽壳开口面；向内和向外厚度均生成真实 OCCT 壳体。向内壁厚无法保留实体时拒绝；向外操作要求包围盒确实扩张。fillet/chamfer 可处理唯一选定面的全部边界；保留 P2.9 单边模式和全边模式。选面拔模通过 OCP `BRepOffsetAPI_DraftAngle` 使用同一零件的局部 +Z axis datum 与 neutral plane datum，OCCT Add/Build 失败或结果无变化拒绝。领域/API/CAD worker 均检查目标零件、依赖、当前可选拓扑引用、指纹和版本；参数/几何错误原子失败。
+- **轮廓切除**：revolve、sweep、loft 默认仍为 additive，旧参数通过默认值兼容；`operation=cut` 必须显式引用同一目标根体并直接依赖。最终目标体执行真实 cutter 差集；轮廓未移除材料、切到其它体或退化时拒绝。三个特征的单实体真实 STEP 均已回读并核对体积。
+- **阵列**：保留旧线性全局轴模式；增加同一零件局部 XY 平面 datum 矩形阵列、局部 +Z datum 轴圆周阵列。圆周默认360°，数量包括原件；矩形总数限制100。阵列目标须是该零件内已有实体特征；加料副本融合，孔/切除副本执行差集。真实 OCCT/STEP 回归覆盖矩形、圆周加料与圆周孔切除，错误 datum 类型、重复/无实体变化会拒绝。
+- **版本/兼容与界面**：新参数经严格 domain schema 进入 capability，CAD worker 对手工/旧 payload 做相同边界校验。历史 revolve/sweep/loft 使用 `operation=add`；旧 hollow 保持原正 Z 拉伸体顶面；旧 pattern 保持 linear；旧 edge treatment payload 自动补空 face refs。工作台增加拓扑选择、阵列类型、datum 选择和切除模式。浏览器验证新选面圆角流程。
+- 定向 CAD 回归：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py -k 'selected_opening_face or face_edge_treatment or selected_face_draft or current_face_target or revolve_sweep_and_loft or datum_rectangular or circular_datum_pattern'` → **12 passed**；完整 `backend/tests/test_sketch_features.py` → **28 passed /1 Starlette-httpx deprecation warning /111.90s**。
+- 兼容/依赖回归：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_cad.py::test_native_boolean_operations_are_valid_and_round_trip_step backend/tests/test_cad.py::test_boolean_consumption_syncs_definitions_and_split_creates_stable_parts backend/tests/test_cad.py::test_boolean_rejects_noop_cut_and_reused_tool backend/tests/test_cad.py::test_boolean_rebuild_is_local_and_preserves_unrelated_native_body backend/tests/test_requirements.py::test_blank_project_can_create_a_freeform_part_and_compose_sketch_features backend/tests/test_requirements.py::test_blank_project_can_use_each_other_sketch_solid_as_its_root backend/tests/test_sketch.py::test_selected_brep_edge_drives_real_edge_treatment_and_rejects_stale_reference backend/tests/test_sketch.py::test_local_face_datum_drives_real_sketch_cut_and_requires_reselection_when_face_changes` → **15 passed /1 warning /29.84s**。
+- 前端 `cd frontend && npm test -- --run` → **167 passed /7 files**；`cd frontend && npm run build` → 成功（Vite 1.64s）。Playwright `cd frontend && npm run test:e2e` → **1 passed /47.1s**，验证真实视口面选择并打开选面边界圆角编辑。`python3 -m py_compile backend/app/domain.py backend/app/cad.py backend/app/service.py backend/app/rules.py backend/tests/test_sketch_features.py`、`git diff --check` 通过。
+- 既有 Starlette/httpx 弃用提醒、Zod PURE 注释提醒和 Three.js 508.45 kB chunk 提示仍存在。选面/边操作当前只面向原生 shell/自由形零件，不支持 STEP 导入 B-rep；拔模支持单面与单 axis/neutral-plane datum，不能替代模流/侧抽/制造性检查。Topo 指纹沿用当前六位小数签名，仅能在重建后唯一匹配时恢复。未部署、未提交或推送；隔离测试库已由测试脚本清理，未访问 `.local-data/`。
+- 前端：`cd frontend && npm test -- --run` → **167 passed /7 files**；`npm run typecheck` 通过；`npm run build` 成功（1.57s）。构建仍提示 Zod 源码注释位置及 Three.js chunk 508.45 kB。Playwright `cd frontend && npm run test:e2e` → **1 passed /45.6s**；浏览器真实创建两个参数化根并提交 Fuse，确认装配实例从6降为5且精确 STEP 实体仍为4（两个不相连的实体保留为同一结果零件中的两实体 Compound）。布尔选择框增加明确 aria-label 供辅助技术读取。
+- `.venv/bin/python -m py_compile backend/app/domain.py backend/app/cad.py backend/app/service.py backend/tests/test_cad.py` 与 `git diff --check` 通过。`docs/contract.md`、机械产品设计 skill、开发计划已同步。未提交、未推送、未部署 ARM。下一条按依赖顺序为 P2.11 通用实体操作补全。
+
+## 2026-10-29：P5.5 装配配合求解
+
+- `Project` 增加版本化 `AssemblyMate` 与 `MateSolveReport`；支持 plane-plane、point-plane、point/frame 原点、frame-frame 重合，以及同轴、距离和角度。领域模型与前端 Zod 对实例、基准所有权/类型、配合参数、报告版本做一致校验。`create_mate/update_mate/delete_mate` 支持直接工具和 `apply_design_changes` 批量 CAS；前端三种写入加入统一“保存版本”草稿队列。删除基准/实例会保留并失效相关 mate；所有配合/基准/实例变更及其它设计版本提交都会清除旧解报告。
+- SciPy `least_squares` 对最多16个移动实体/256个约束求解，使用有限差分 Jacobian 计算局部自由度与冗余。点面重合以有符号法向距离作单一约束；角度残差用 `atan2(|a×b|,a·b)`，避免平行初始轴下 `acos` 有限差分失去梯度。只有优化成功、位置误差≤1e-4 mm、角误差≤1e-4°、局部满秩且无冗余时写回未锁实例；欠约束/过约束/冲突时保持所有原位姿。未知锁定实例和超限输入返回422。
+- 后端定向 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_assembly.py -k 'mate'` → **12 passed、7 deselected /61.92s**（含 Starlette/httpx 弃用提醒）。覆盖 direct/batch CRUD、批量 CAS、点面两种方向、点/平面/框架重合、同轴/距离/角度欠约束、求解位姿与锁定保护、冲突/重复约束、坏锁定输入、删除 Datum 失效，以及新解的 `prepare_dynamics` 同版输入；求解后的三实体 STEP 可由 CadQuery 回读。`prepare_dynamics` 只验证输入构造，未运行 Chrono 子进程。
+- 前端 `cd frontend && npm test -- --run` → **167 passed /7 files**；`npm run build` 成功（1.50s）。Playwright `cd frontend && npm run test:e2e` → **1 passed /56.4s**，从基准创建、框架配合、固定锚点到求解成功，并继续完成原有 CAD/STEP 浏览器流程。`python3 -m py_compile backend/app/assembly_mates.py backend/app/domain.py backend/app/service.py backend/tests/test_assembly.py`、`git diff --check` 通过。构建保留已有 Zod 注释位置及 Three.js 508.45 kB chunk 提示。
+- `docs/contract.md`、`skills/mechanical-product-design/SKILL.md` 和 `docs/development-plan.md` 已更新。局部满秩不证明非线性约束全局唯一；mates 只求初始装配位姿，Chrono 运动仍由 `Project.joints` 定义。未部署、提交或推送；未执行真实 PyChrono 任务。
+
+## 2026-10-29：P1.7 项目生命周期边界验收
+
+- 已有 ARM 临时实例/UI 记录覆盖项目创建、成员角色选择、viewer/editor、归档隐藏、恢复和项目删除。本轮补充隔离 `TestClient` 后端测试 `backend/tests/test_project_management.py`：queued task 与 running analysis 分别使归档及删除返回 `project_busy`；归档项目从列表隐藏，工具写入返回 `project_archived` 且版本不变，恢复后允许写入。
+- 删除测试创建版本 CAD 文件、失败分析工件和任务附件包；删除 API 返回 `artifact_cleanup_pending=false`，并确认工程目录、analysis 目录、附件目录及项目/versions/operations/tasks/analysis/members/archive 数据均已清理。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_project_management.py` → **4 passed /4.54s**（Starlette/httpx 弃用提醒）。测试只使用临时数据目录和 fake geometry；未读取或修改 ARM/`.local-data/` 数据。P1.7 验收完成；P1.8 仍待账户删除边界测试，P8.1 独立卷阻塞未变。
+
+## 2026-10-29：P1.8 用户安全管理边界验收
+
+- 隔离 `TestClient` 回归覆盖管理员删除拒绝、项目所有者账户删除拒绝、queued task/running analysis 期间删除拒绝。密码重置后目标用户旧 session 立即失效，新密码可登录，执行重置的管理员 session 仍有效。
+- 普通 editor 账户删除后，其 project membership、sessions、tasks/task events/task steps、analysis runs 及分析工件目录、任务附件包均移除；项目仍可读取且版本工件保留，项目级 operations 记录数不变。
+- `sh scripts/test-backend.sh -q --tb=short backend/tests/test_project_management.py backend/tests/test_user_management.py` → **9 passed /3.31s**（Starlette/httpx 弃用提醒）；两个新增测试文件 `py_compile` 和 `git diff --check` 通过。全部使用临时 `TestClient` 数据库及 fake geometry，未读写 ARM 生产数据。P1.7/P1.8 已验收；仅 P8.1 独立持久卷仍受外部环境限制。

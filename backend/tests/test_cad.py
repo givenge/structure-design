@@ -11,7 +11,8 @@ import cadquery as cq
 import pytest
 
 from app.cad import _SHAPES, _bbox, _check_trajectory, _part, build_geometry
-from app.domain import GeometryPart
+from app.domain import GeometryPart, Project
+from app.service import DesignService
 
 
 @pytest.fixture
@@ -33,6 +34,35 @@ def _trajectory_state(part_id, shape, translation_mm=(0, 0, 0), rotation=(0, 0, 
 
 def _trajectory_sample(time_s, *bodies):
     return {"time_s": time_s, "bodies": list(bodies)}
+
+
+def _boolean_project(operation, *, tool_x=4.5):
+    sketches = [
+        {"sketch_id": "target-profile", "name": "目标圆柱截面", "plane": "XY", "origin": [0, 0, 0],
+         "entities": [{"entity_id": "circle", "type": "circle", "center": [0, 0], "radius": 5}], "constraints": []},
+        {"sketch_id": "tool-profile", "name": "工具截面", "plane": "XY", "origin": [0, 0, 0],
+         "entities": [{"entity_id": "circle", "type": "circle", "center": [tool_x, 0], "radius": 5}], "constraints": []},
+    ]
+    if operation == "split":
+        sketches[1] = {"sketch_id": "tool-profile", "name": "分割刀截面", "plane": "XY", "origin": [0, 0, 0],
+                      "entities": [
+                          {"entity_id": "bottom", "type": "line", "start": [-1, -10], "end": [1, -10]},
+                          {"entity_id": "right", "type": "line", "start": [1, -10], "end": [1, 10]},
+                          {"entity_id": "top", "type": "line", "start": [1, 10], "end": [-1, 10]},
+                          {"entity_id": "left", "type": "line", "start": [-1, 10], "end": [-1, -10]},
+                      ], "constraints": []}
+    return {
+        "schema_version": "1.0", "units": "mm", "current_version": 1,
+        "spec": {"process": "injection_molding"}, "features": [
+            {"feature_id": "target", "name": "目标体", "type": "extrude",
+             "parameters": {"sketch_id": "target-profile", "length": 10, "reverse": False}, "depends_on": []},
+            {"feature_id": "tool", "name": "工具体", "type": "extrude",
+             "parameters": {"sketch_id": "tool-profile", "length": 10, "reverse": False}, "depends_on": []},
+            {"feature_id": "operation", "name": "布尔结果", "type": "boolean",
+             "parameters": {"operation": operation, "target_feature_id": "target", "tool_feature_id": "tool"},
+             "depends_on": ["target", "tool"]},
+        ], "sketches": sketches, "part_definitions": [], "instances": [], "step_imports": [],
+    }
 
 
 def test_exact_step_roundtrip_and_real_preview(enclosure, tmp_path):
@@ -420,3 +450,114 @@ def test_export_io_failure_is_distinct_from_geometry_failure(enclosure, tmp_path
     assert "FileExistsError" in result["diagnostics"][0]
     assert not result["exact"]["valid"] and not result["parts"]
     assert destination.read_text() == "preserve this file"
+
+
+@pytest.mark.parametrize(("operation", "expected_solids"), [
+    ("fuse", 1), ("common", 1), ("cut", 1), ("split", 2),
+])
+def test_native_boolean_operations_are_valid_and_round_trip_step(tmp_path, operation, expected_solids):
+    _SHAPES.clear()
+    result = build_geometry(_boolean_project(operation), tmp_path / operation)
+    assert result["status"] == "success", result["diagnostics"]
+    assert result["exact"]["valid"] and result["exact"]["solid_count"] == expected_solids
+    assert len(result["parts"]) == expected_solids
+    assert all(part["solid_count"] == 1 for part in result["parts"])
+    assert all(part["part_id"] != "tool" for part in result["parts"])
+    restored = cq.importers.importStep(str(tmp_path / operation / "model.step")).val()
+    assert restored.isValid() and len(restored.Solids()) == expected_solids
+    assert restored.Volume() == pytest.approx(result["exact"]["volume_mm3"], rel=1e-7)
+
+
+def test_boolean_consumption_syncs_definitions_and_split_creates_stable_parts(tmp_path):
+    split_data = _boolean_project("split")
+    split_project = Project.model_validate({"template_id": "blank", "features": split_data["features"],
+                                            "sketches": split_data["sketches"]})
+    split_geometry = build_geometry(split_project.model_dump(), tmp_path / "split-first")
+    assert split_geometry["status"] == "success", split_geometry["diagnostics"]
+    DesignService._sync_part_instances(split_project, split_geometry)
+    split_project.geometry = split_geometry
+    split_project = Project.model_validate(split_project.model_dump())
+    split_ids = [item.source_part_id for item in split_project.part_definitions]
+    assert len(split_ids) == 2 and len(set(split_ids)) == 2
+    assert "target" not in split_ids and "tool" not in split_ids
+    assert len(split_project.instances) == 2
+
+    repeated = build_geometry(split_project.model_dump(), tmp_path / "split-repeat")
+    assert repeated["status"] == "success", repeated["diagnostics"]
+    assert {part["part_id"] for part in repeated["parts"]} == {item.instance_id for item in split_project.instances}
+    split_project.instances.pop()
+    removed = build_geometry(split_project.model_dump(), tmp_path / "split-one-instance")
+    assert removed["status"] == "success", removed["diagnostics"]
+    assert len(removed["parts"]) == 1
+    DesignService._sync_part_instances(split_project, removed)
+    split_project.geometry = removed
+    split_project = Project.model_validate(split_project.model_dump())
+    rebuilt = build_geometry(split_project.model_dump(), tmp_path / "split-one-instance-again")
+    assert rebuilt["status"] == "success", rebuilt["diagnostics"]
+    assert len(rebuilt["parts"]) == 1
+
+    fuse_data = _boolean_project("fuse")
+    fuse_project = Project.model_validate({"template_id": "blank", "features": fuse_data["features"],
+                                            "sketches": fuse_data["sketches"]})
+    fused = build_geometry(fuse_project.model_dump(), tmp_path / "fuse-sync")
+    assert fused["status"] == "success", fused["diagnostics"]
+    DesignService._sync_part_instances(fuse_project, fused)
+    fuse_project.geometry = fused
+    fuse_project = Project.model_validate(fuse_project.model_dump())
+    assert [item.source_part_id for item in fuse_project.part_definitions] == ["target"]
+    assert [item.instance_id for item in fuse_project.instances] == ["target"]
+
+
+def test_boolean_rejects_noop_cut_and_reused_tool(tmp_path):
+    no_op = build_geometry(_boolean_project("cut", tool_x=50), tmp_path / "no-op")
+    assert no_op["status"] == "geometry_failure"
+    assert any("empty_cut" in item for item in no_op["diagnostics"])
+
+    reused = _boolean_project("fuse")
+    reused["features"].append({"feature_id": "operation-again", "name": "重复布尔", "type": "boolean",
+                               "parameters": {"operation": "cut", "target_feature_id": "target", "tool_feature_id": "tool"},
+                               "depends_on": ["target", "tool"]})
+    with pytest.raises(ValueError, match="boolean tool body must not have dependent features"):
+        Project.model_validate({"template_id": "blank", "features": reused["features"],
+                                "sketches": reused["sketches"]})
+
+    cross_body = _boolean_project("fuse")
+    cross_body["features"].append({"feature_id": "unrelated", "name": "无关根体", "type": "extrude",
+                                   "parameters": {"sketch_id": "unrelated-profile", "length": 3, "reverse": False},
+                                   "depends_on": []})
+    cross_body["sketches"].append({"sketch_id": "unrelated-profile", "name": "无关截面", "plane": "XY",
+                                   "origin": [0, 0, 0], "entities": [
+                                       {"entity_id": "other-circle", "type": "circle", "center": [40, 0], "radius": 2}],
+                                   "constraints": []})
+    cross_body["features"][2]["depends_on"].append("unrelated")
+    with pytest.raises(ValueError, match="combine two independent native solid roots"):
+        Project.model_validate({"template_id": "blank", "features": cross_body["features"],
+                                "sketches": cross_body["sketches"]})
+    invalid_worker = build_geometry(cross_body, tmp_path / "cross-body")
+    assert invalid_worker["status"] == "geometry_failure"
+    assert any("Boolean operands must be independent native roots" in item for item in invalid_worker["diagnostics"])
+
+
+def test_boolean_rebuild_is_local_and_preserves_unrelated_native_body(tmp_path):
+    _SHAPES.clear()
+    project = _boolean_project("fuse")
+    project["features"].append({"feature_id": "unrelated", "name": "未参与零件", "type": "extrude",
+                                "parameters": {"sketch_id": "unrelated-profile", "length": 3, "reverse": False},
+                                "depends_on": []})
+    project["sketches"].append({"sketch_id": "unrelated-profile", "name": "未参与圆柱", "plane": "XY",
+                                "origin": [0, 0, 0], "entities": [
+                                    {"entity_id": "other-circle", "type": "circle", "center": [40, 0], "radius": 2}],
+                                "constraints": []})
+    first = build_geometry(project, tmp_path / "first")
+    assert first["status"] == "success", first["diagnostics"]
+    unrelated = next(item for item in first["parts"] if item["part_id"] == "unrelated")
+
+    changed = deepcopy(project)
+    changed.update(current_version=2, invalidated_feature_ids=["target", "operation"])
+    changed["features"][0]["parameters"]["length"] = 12
+    rebuilt = build_geometry(changed, tmp_path / "rebuilt")
+    assert rebuilt["status"] == "success", rebuilt["diagnostics"]
+    assert {item["part_id"] for item in rebuilt["parts"]} == {"target", "unrelated"}
+    assert rebuilt["recomputed_feature_ids"] == ["target", "operation"]
+    assert next(item for item in rebuilt["parts"] if item["part_id"] == "unrelated")["volume_mm3"] == pytest.approx(
+        unrelated["volume_mm3"])

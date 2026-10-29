@@ -253,10 +253,27 @@ class Interference(StrictModel):
     volume_mm3: float = Field(ge=0)
 
 
+class SketchPlaneFrame(StrictModel):
+    origin_mm: list[float] = Field(min_length=3, max_length=3)
+    x_dir: list[float] = Field(min_length=3, max_length=3)
+    normal: list[float] = Field(min_length=3, max_length=3)
+
+    @model_validator(mode="after")
+    def orthonormal(self):
+        x_length, n_length = math.hypot(*self.x_dir), math.hypot(*self.normal)
+        dot = sum(left * right for left, right in zip(self.x_dir, self.normal))
+        if not math.isclose(x_length, 1, rel_tol=0, abs_tol=1e-8) or not math.isclose(n_length, 1, rel_tol=0, abs_tol=1e-8) or abs(dot) > 1e-8:
+            raise ValueError("Sketch plane axes must be orthonormal")
+        return self
+
+
 class SketchSolveReport(StrictModel):
     sketch_id: str
     plane: Literal["XY", "XZ", "YZ"]
     origin: list[float] = Field(min_length=3, max_length=3)
+    plane_frame: SketchPlaneFrame | None = None
+    datum_definition_id: str | None = None
+    datum_id: str | None = None
     status: Literal["fully_constrained", "underconstrained", "contradictory", "invalid_geometry"]
     degrees_of_freedom: int = Field(ge=0)
     entity_count: int = Field(ge=0)
@@ -453,11 +470,19 @@ class Pose(StrictModel):
         return self
 
 
+class BrepDatumSource(StrictModel):
+    part_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    reference_id: str = Field(min_length=69, max_length=69, pattern=r"^brep_[a-f0-9]{64}$")
+    fingerprint: str = Field(min_length=64, max_length=64, pattern=r"^[a-f0-9]{64}$")
+    design_version: int = Field(ge=1)
+
+
 class Datum(StrictModel):
     datum_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     name: str = Field(min_length=1, max_length=100)
     kind: Literal["point", "axis", "plane", "frame"]
     pose: Pose = Field(default_factory=Pose)
+    topology_source: BrepDatumSource | None = None
     status: Literal["valid", "invalid"] = "valid"
     invalid_reason: str | None = Field(default=None, min_length=1, max_length=1000)
 
@@ -465,6 +490,8 @@ class Datum(StrictModel):
     def status_reason(self):
         if (self.status == "invalid") != bool(self.invalid_reason and self.invalid_reason.strip()):
             raise ValueError("Datum validity must match its invalid_reason")
+        if self.topology_source is not None and self.kind != "plane":
+            raise ValueError("B-rep face datum source is valid only for planes")
         return self
 
 
@@ -558,6 +585,47 @@ class Joint(StrictModel):
                          or (self.limits.upper is not None and position > self.limits.upper))):
                 raise ValueError("Joint position drive must remain inside its limits")
         return self
+
+
+class AssemblyMate(StrictModel):
+    mate_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    name: str = Field(min_length=1, max_length=100)
+    kind: Literal["coincident", "coaxial", "distance", "angle"]
+    parent_instance_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    child_instance_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    parent_datum_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    child_datum_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    value: float | None = Field(default=None, ge=0, le=1_000_000)
+    status: Literal["valid", "invalid"] = "valid"
+    invalid_reason: str | None = Field(default=None, min_length=1, max_length=1000)
+
+    @model_validator(mode="after")
+    def kind_and_value(self):
+        if (self.status == "invalid") != bool(self.invalid_reason and self.invalid_reason.strip()):
+            raise ValueError("Mate validity must match its invalid_reason")
+        if (self.kind in ("distance", "angle")) != (self.value is not None):
+            raise ValueError("Distance and angle mates require a value; other mates do not")
+        if self.kind == "angle" and self.value is not None and self.value > 180:
+            raise ValueError("Mate angle must be between 0 and 180 degrees")
+        return self
+
+
+class MateResidual(StrictModel):
+    mate_id: str
+    position_error_mm: float | None = Field(default=None, ge=0)
+    angle_error_degrees: float | None = Field(default=None, ge=0, le=180)
+
+
+class MateSolveReport(StrictModel):
+    status: Literal["solved", "underconstrained", "overconstrained", "conflict", "no_mates", "invalid"]
+    source_version: int = Field(ge=1)
+    design_version: int = Field(ge=1)
+    locked_instance_ids: list[str] = Field(default_factory=list, max_length=128)
+    degrees_of_freedom: int = Field(ge=0, le=768)
+    maximum_position_error_mm: float = Field(ge=0)
+    maximum_angle_error_degrees: float = Field(ge=0, le=180)
+    residuals: list[MateResidual] = Field(default_factory=list, max_length=2000)
+    diagnostics: list[str] = Field(default_factory=list, max_length=20)
 
 
 class StepImport(StrictModel):
@@ -769,17 +837,93 @@ class RevolveParameters(StrictModel):
     angle_degrees: float = Field(gt=0, le=360)
     axis: Literal["x", "y"] = "y"
     axis_position: float = Field(ge=-10000, le=10000, default=0)
+    operation: Literal["add", "cut"] = "add"
+    target_feature_id: str = Field(default="", max_length=100, pattern=r"^(?:|[a-zA-Z0-9_-]+)$")
+
+    @model_validator(mode="after")
+    def cut_target(self):
+        if self.operation == "cut" and not self.target_feature_id:
+            raise ValueError("A subtractive revolve requires a target feature")
+        if self.operation == "add" and self.target_feature_id:
+            raise ValueError("An additive revolve cannot declare a cut target")
+        return self
 
 
 class EdgeTreatmentParameters(StrictModel):
     target_feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     size: float = Field(gt=0, le=1000)
-    edge_set: Literal["all"] = "all"
+    edge_set: Literal["all", "selected", "face"] = "all"
+    edge_reference_id: str = Field(default="", pattern=r"^(?:|brep_[a-f0-9]{64})$")
+    edge_fingerprint: str = Field(default="", pattern=r"^(?:|[a-f0-9]{64})$")
+    edge_part_id: str = Field(default="", max_length=100, pattern=r"^(?:|[A-Za-z0-9_-]+)$")
+    topology_design_version: int = Field(default=0, ge=0)
+    face_reference_id: str = Field(default="", pattern=r"^(?:|brep_[a-f0-9]{64})$")
+    face_fingerprint: str = Field(default="", pattern=r"^(?:|[a-f0-9]{64})$")
+    face_part_id: str = Field(default="", max_length=100, pattern=r"^(?:|[A-Za-z0-9_-]+)$")
+    face_topology_design_version: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def selected_topology(self):
+        edge_values = (self.edge_reference_id, self.edge_fingerprint, self.edge_part_id)
+        face_values = (self.face_reference_id, self.face_fingerprint, self.face_part_id)
+        if self.edge_set == "selected":
+            if (not all(edge_values) or self.topology_design_version < 1 or any(face_values)
+                    or self.face_topology_design_version):
+                raise ValueError("A selected edge requires a version-bound B-rep reference")
+            if self.edge_reference_id != brep_reference_id(self.topology_design_version, self.edge_part_id,
+                                                            "edge", self.edge_fingerprint):
+                raise ValueError("Selected edge ID must match its part, version and fingerprint")
+        elif self.edge_set == "face":
+            if (not all(face_values) or self.face_topology_design_version < 1 or any(edge_values)
+                    or self.topology_design_version):
+                raise ValueError("A selected face requires a version-bound B-rep reference")
+            if self.face_reference_id != brep_reference_id(self.face_topology_design_version, self.face_part_id,
+                                                            "face", self.face_fingerprint):
+                raise ValueError("Selected face ID must match its part, version and fingerprint")
+        elif any(edge_values) or self.topology_design_version or any(face_values) or self.face_topology_design_version:
+            raise ValueError("All-edge treatment cannot also specify a selected B-rep target")
+        return self
 
 
 class HollowParameters(StrictModel):
     target_feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     thickness: float = Field(gt=0, le=1000)
+    direction: Literal["inward", "outward"] = "inward"
+    face_reference_id: str = Field(default="", pattern=r"^(?:|brep_[a-f0-9]{64})$")
+    face_fingerprint: str = Field(default="", pattern=r"^(?:|[a-f0-9]{64})$")
+    face_part_id: str = Field(default="", max_length=100, pattern=r"^(?:|[A-Za-z0-9_-]+)$")
+    face_topology_design_version: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def selected_opening_face(self):
+        values = (self.face_reference_id, self.face_fingerprint, self.face_part_id)
+        if any(values) or self.face_topology_design_version:
+            if not all(values) or self.face_topology_design_version < 1:
+                raise ValueError("A selected opening face requires a version-bound B-rep reference")
+            if self.face_reference_id != brep_reference_id(self.face_topology_design_version, self.face_part_id,
+                                                            "face", self.face_fingerprint):
+                raise ValueError("Selected opening face ID must match its part, version and fingerprint")
+        return self
+
+
+class DraftParameters(StrictModel):
+    target_feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    angle_degrees: float = Field(gt=-10, lt=10)
+    face_reference_id: str = Field(min_length=69, max_length=69, pattern=r"^brep_[a-f0-9]{64}$")
+    face_fingerprint: str = Field(min_length=64, max_length=64, pattern=r"^[a-f0-9]{64}$")
+    face_part_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    face_topology_design_version: int = Field(ge=1)
+    axis_datum_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    neutral_plane_datum_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+
+    @model_validator(mode="after")
+    def selected_face_matches(self):
+        if self.angle_degrees == 0:
+            raise ValueError("Draft angle must be nonzero")
+        if self.face_reference_id != brep_reference_id(self.face_topology_design_version, self.face_part_id,
+                                                        "face", self.face_fingerprint):
+            raise ValueError("Selected draft face ID must match its part, version and fingerprint")
+        return self
 
 
 class PatternParameters(StrictModel):
@@ -787,6 +931,23 @@ class PatternParameters(StrictModel):
     count: int = Field(ge=2, le=100)
     spacing: float = Field(gt=0, le=10000)
     axis: Literal["x", "y", "z"] = "x"
+    mode: Literal["linear", "rectangular", "circular"] = "linear"
+    row_count: int = Field(default=1, ge=1, le=100)
+    row_spacing: float = Field(default=10, gt=0, le=10000)
+    datum_id: str = Field(default="", max_length=100, pattern=r"^(?:|[A-Za-z0-9_-]+)$")
+    angle_degrees: float = Field(default=360, gt=0, le=360)
+
+    @model_validator(mode="after")
+    def pattern_datum(self):
+        if self.mode == "linear" and self.datum_id:
+            raise ValueError("Linear patterns do not use a datum")
+        if self.mode == "rectangular" and (not self.datum_id or self.row_count < 2):
+            raise ValueError("A rectangular pattern requires a plane datum and at least two rows")
+        if self.mode == "rectangular" and self.count * self.row_count > 100:
+            raise ValueError("A rectangular pattern is limited to 100 total instances")
+        if self.mode == "circular" and not self.datum_id:
+            raise ValueError("A circular pattern requires an axis datum")
+        return self
 
 
 class MirrorParameters(StrictModel):
@@ -795,19 +956,47 @@ class MirrorParameters(StrictModel):
     offset: float = Field(ge=-10000, le=10000, default=0)
 
 
+class BooleanParameters(StrictModel):
+    operation: Literal["fuse", "common", "cut", "split"]
+    target_feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    tool_feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+
+    @model_validator(mode="after")
+    def distinct_bodies(self):
+        if self.target_feature_id == self.tool_feature_id:
+            raise ValueError("Boolean target and tool must be different bodies")
+        return self
+
+
 class SweepParameters(StrictModel):
     profile_sketch_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     path_sketch_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    operation: Literal["add", "cut"] = "add"
+    target_feature_id: str = Field(default="", max_length=100, pattern=r"^(?:|[a-zA-Z0-9_-]+)$")
+
+    @model_validator(mode="after")
+    def cut_target(self):
+        if self.operation == "cut" and not self.target_feature_id:
+            raise ValueError("A subtractive sweep requires a target feature")
+        if self.operation == "add" and self.target_feature_id:
+            raise ValueError("An additive sweep cannot declare a cut target")
+        return self
 
 
 class LoftParameters(StrictModel):
     section_sketch_ids: list[str] = Field(min_length=2, max_length=8)
     ruled: bool = False
+    operation: Literal["add", "cut"] = "add"
+    target_feature_id: str = Field(default="", max_length=100, pattern=r"^(?:|[a-zA-Z0-9_-]+)$")
 
     @model_validator(mode="after")
     def unique_sections(self):
         if len(self.section_sketch_ids) != len(set(self.section_sketch_ids)):
             raise ValueError("Loft section sketch IDs must be unique")
+        if self.operation == "cut" and not self.target_feature_id:
+            raise ValueError("A subtractive loft requires a target feature")
+        if self.operation == "add" and self.target_feature_id:
+            raise ValueError("An additive loft cannot declare a cut target")
         return self
 
 
@@ -820,10 +1009,13 @@ PARAMETERS = {
     "sheet_cutout": SheetMetalCutoutParameters,
     "extrude": SketchFeatureParameters, "cut": SketchFeatureParameters, "hole": SketchFeatureParameters,
     "revolve": RevolveParameters, "fillet": EdgeTreatmentParameters, "chamfer": EdgeTreatmentParameters,
-    "hollow": HollowParameters,
+    "hollow": HollowParameters, "draft": DraftParameters,
     "pattern": PatternParameters, "mirror": MirrorParameters,
+    "boolean": BooleanParameters,
     "sweep": SweepParameters, "loft": LoftParameters,
 }
+
+SOLID_ROOT_TYPES = frozenset(("extrude", "revolve", "sweep", "loft"))
 
 
 SketchPoint2 = Annotated[list[float], Field(min_length=2, max_length=2)]
@@ -910,6 +1102,8 @@ class Sketch(StrictModel):
     name: str = Field(min_length=1, max_length=100)
     plane: Literal["XY", "XZ", "YZ"] = "XY"
     origin: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    datum_definition_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    datum_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
     entities: list[SketchEntity] = Field(min_length=1, max_length=64)
     constraints: list[SketchConstraint] = Field(default_factory=list, max_length=128)
     created_at: str = Field(default_factory=now)
@@ -917,6 +1111,8 @@ class Sketch(StrictModel):
 
     @model_validator(mode="after")
     def references(self):
+        if (self.datum_definition_id is None) != (self.datum_id is None):
+            raise ValueError("Sketch plane datum must reference both a definition and a datum")
         if any(abs(value) > 10000 for value in self.origin):
             raise ValueError("Sketch datum origin must be within ±10000 mm")
         ids = [entity.entity_id for entity in self.entities]
@@ -1101,6 +1297,8 @@ class Project(StrictModel):
     part_definitions: list[PartDefinition] = Field(default_factory=list, max_length=1000)
     instances: list[PartInstance] = Field(default_factory=list, max_length=128)
     joints: list[Joint] = Field(default_factory=list, max_length=1000)
+    mates: list[AssemblyMate] = Field(default_factory=list, max_length=2000)
+    mate_solution: MateSolveReport | None = None
     step_imports: list[StepImport] = Field(default_factory=list, max_length=8)
     drawing_annotations: list[DrawingAnnotation] = Field(default_factory=list, max_length=500)
     assembly: list[dict[str, Any]] = Field(default_factory=list)
@@ -1119,10 +1317,16 @@ class Project(StrictModel):
         if any(feature.type in ("extrude", "cut") and feature.parameters["sketch_id"] not in sketch_ids for feature in self.features):
             raise ValueError("Sketch feature references a missing sketch")
         feature_ids = {feature.feature_id for feature in self.features}
-        if any(feature.type in ("fillet", "chamfer", "hollow", "pattern", "mirror") and feature.parameters["target_feature_id"] not in feature_ids for feature in self.features):
+        if any(feature.type in ("fillet", "chamfer", "hollow", "draft", "pattern", "mirror")
+               and feature.parameters["target_feature_id"] not in feature_ids for feature in self.features):
             raise ValueError("Geometric feature references a missing target feature")
-        if any(feature.type in ("hollow", "pattern", "mirror") and feature.parameters["target_feature_id"] not in feature.depends_on for feature in self.features):
+        if any(feature.type in ("hollow", "draft", "pattern", "mirror")
+               and feature.parameters["target_feature_id"] not in feature.depends_on for feature in self.features):
             raise ValueError("Hollow, pattern and mirror features must depend on their source feature")
+        if any(feature.type in ("revolve", "sweep", "loft")
+               and feature.parameters["operation"] == "cut"
+               and feature.parameters["target_feature_id"] not in feature.depends_on for feature in self.features):
+            raise ValueError("Subtractive revolve, sweep and loft features must depend on their target body")
         sketch_references = []
         for feature in self.features:
             if feature.type in ("extrude", "cut", "hole", "revolve"):
@@ -1134,11 +1338,99 @@ class Project(StrictModel):
         if any(sketch_id not in sketch_ids for sketch_id in sketch_references):
             raise ValueError("Solid feature references a missing sketch")
         definitions = {part.definition_id: part for part in self.part_definitions}
+        instance_definitions = {instance.instance_id: instance.definition_id for instance in self.instances}
+        for feature in self.features:
+            parameters = feature.parameters
+            binding = None
+            if feature.type in ("fillet", "chamfer") and parameters["edge_set"] == "selected":
+                binding = ("edge", parameters["edge_reference_id"], parameters["edge_fingerprint"],
+                           parameters["edge_part_id"], parameters["topology_design_version"])
+            elif ((feature.type in ("fillet", "chamfer") and parameters["edge_set"] == "face")
+                  or feature.type == "draft"
+                  or feature.type == "hollow" and parameters["face_reference_id"]):
+                binding = ("face", parameters["face_reference_id"], parameters["face_fingerprint"],
+                           parameters["face_part_id"], parameters["face_topology_design_version"])
+            if binding is None:
+                continue
+            kind, reference_id, fingerprint, part_id, version = binding
+            definition = definitions.get(instance_definitions.get(part_id))
+            if (version > self.current_version or definition is None
+                    or definition.source_part_id != parameters["target_feature_id"]
+                    or parameters["target_feature_id"] not in feature.depends_on):
+                raise ValueError(f"Selected {kind} must belong to the feature's target part and a prior design version")
+            if version == self.current_version:
+                part = next((item for item in (self.geometry or {}).get("parts", [])
+                             if item.get("part_id") == part_id), None)
+                reference = next((item for item in (part or {}).get("topology_refs", [])
+                                  if item.get("reference_id") == reference_id), None)
+                if (self.geometry is None or self.geometry.get("design_version") != self.current_version
+                        or reference is None or reference.get("kind") != kind or not reference.get("selectable")
+                        or reference.get("fingerprint") != fingerprint):
+                    raise ValueError(f"Selected {kind} must match a unique B-rep target in the current geometry")
+        for feature in self.features:
+            parameters = feature.parameters
+            if feature.type == "pattern" and parameters["mode"] in ("rectangular", "circular"):
+                expected_kind = "plane" if parameters["mode"] == "rectangular" else "axis"
+                datum_ids = [(parameters["datum_id"], expected_kind)]
+            elif feature.type == "draft":
+                datum_ids = [(parameters["axis_datum_id"], "axis"),
+                             (parameters["neutral_plane_datum_id"], "plane")]
+            else:
+                continue
+            owner_definitions = [part for part in self.part_definitions if part.source_part_id in feature.depends_on]
+            if len(owner_definitions) != 1:
+                raise ValueError("Datum-driven feature must depend on exactly one native body")
+            for datum_id, expected_kind in datum_ids:
+                datum = next((item for item in owner_definitions[0].datums if item.datum_id == datum_id), None)
+                if datum is None or datum.kind != expected_kind or datum.status != "valid":
+                    raise ValueError(f"Feature requires a valid {expected_kind} datum on its target body")
+                if datum.topology_source is not None and datum.topology_source.design_version != self.current_version:
+                    raise ValueError("Datum-driven feature cannot use a stale topology datum")
+        for definition in self.part_definitions:
+            for datum in definition.datums:
+                source = datum.topology_source
+                if source is None or datum.status != "valid" or self.geometry is None:
+                    continue
+                part = next((item for item in self.geometry.get("parts", []) if item.get("part_id") == source.part_id), None)
+                reference = next((item for item in (part or {}).get("topology_refs", [])
+                                  if item.get("reference_id") == source.reference_id), None)
+                if (instance_definitions.get(source.part_id) != definition.definition_id
+                        or source.design_version != self.current_version
+                        or self.geometry.get("design_version") != self.current_version
+                        or reference is None or reference.get("kind") != "face"
+                        or reference.get("fingerprint") != source.fingerprint
+                        or reference.get("design_version") != self.current_version
+                        or not reference.get("selectable")):
+                    raise ValueError("Valid datum must reference a unique selectable current-revision B-rep face on its own part")
+        for sketch in self.sketches:
+            if sketch.datum_id is None:
+                continue
+            definition = definitions.get(sketch.datum_definition_id)
+            datum = next((item for item in definition.datums if item.datum_id == sketch.datum_id), None) if definition else None
+            if definition is None or definition.kind == "reference" or (datum is not None and datum.kind != "plane"):
+                raise ValueError("Sketch plane must reference a plane datum on a physical part definition")
+            if datum is None or datum.status != "valid":
+                continue
+            for feature in self.features:
+                parameter_sketch_ids = {value for value in feature.parameters.values()
+                                        if isinstance(value, str) and value in sketch_ids}
+                parameter_sketch_ids.update(value for value in feature.parameters.get("section_sketch_ids", [])
+                                             if isinstance(value, str))
+                if sketch.sketch_id in parameter_sketch_ids:
+                    owner_definition_id = feature.target_definition_id
+                    if owner_definition_id is None:
+                        owners = [part.definition_id for part in self.part_definitions
+                                  if part.source_part_id in feature.depends_on]
+                        owner_definition_id = owners[0] if len(owners) == 1 else None
+                    if owner_definition_id != sketch.datum_definition_id:
+                        raise ValueError("Sketch feature target must match its local datum definition")
         generated_kinds = {
             feature.feature_id: "reference" if feature.type == "component" else "manufactured"
             for feature in self.features
             if feature.type in ("shell", "lid", "component", "stock")
             or feature.type == "sheet_blank" and feature.target_definition_id is None
+            or feature.type in SOLID_ROOT_TYPES and feature.parameters.get("operation", "add") == "add"
+            and feature.target_definition_id is None and not feature.depends_on
         }
         if any(part.source_part_id in generated_kinds
                and part.kind != generated_kinds[part.source_part_id]
@@ -1326,6 +1618,34 @@ class Project(StrictModel):
             allowed_datums = {"frame"} if joint.kind == "fixed" else {"axis", "frame"}
             if parent_datum.kind not in allowed_datums or child_datum.kind not in allowed_datums:
                 raise ValueError("Joint datum kinds do not match the joint type")
+        if len({mate.mate_id for mate in self.mates}) != len(self.mates):
+            raise ValueError("Mate IDs must be unique within a project")
+        for mate in self.mates:
+            if mate.status == "invalid":
+                continue
+            parent = instances.get(mate.parent_instance_id)
+            child = instances.get(mate.child_instance_id)
+            if parent is None or child is None or parent.instance_id == child.instance_id:
+                raise ValueError("Valid mates must connect two different current instances")
+            parent_definition, child_definition = definitions[parent.definition_id], definitions[child.definition_id]
+            if parent_definition.kind == "reference" or child_definition.kind == "reference":
+                raise ValueError("Mates must connect physical parts")
+            parent_datum = next((datum for datum in parent_definition.datums if datum.datum_id == mate.parent_datum_id), None)
+            child_datum = next((datum for datum in child_definition.datums if datum.datum_id == mate.child_datum_id), None)
+            if (parent_datum is None or child_datum is None
+                    or parent_datum.status != "valid" or child_datum.status != "valid"):
+                raise ValueError("Valid mates must reference current valid datums on both parts")
+            if mate.kind == "coincident":
+                allowed = ({"plane", "point"} if "plane" in (parent_datum.kind, child_datum.kind)
+                           else {"point", "frame"})
+            elif mate.kind in ("coaxial", "angle"):
+                allowed = {"axis", "plane", "frame"} if mate.kind == "angle" else {"axis", "frame"}
+            else:
+                allowed = {"point", "frame"}
+            if parent_datum.kind not in allowed or child_datum.kind not in allowed:
+                raise ValueError("Mate datum kinds do not match the mate type")
+        if self.mate_solution is not None and self.mate_solution.design_version != self.current_version:
+            raise ValueError("Mate solve report must belong to the current design version")
         for instance in self.instances:
             if instance.parent_instance_id is not None:
                 parent = instances.get(instance.parent_instance_id)
@@ -1439,6 +1759,11 @@ class Project(StrictModel):
         shells = [f for f in self.features if f.type == "shell"]
         stocks = [f for f in self.features if f.type == "stock"]
         sheet_blanks = [f for f in self.features if f.type == "sheet_blank" and f.target_definition_id is None]
+        solid_roots = [f for f in self.features if f.type in SOLID_ROOT_TYPES
+                       and f.parameters.get("operation", "add") == "add"
+                       and f.target_definition_id is None and not f.depends_on]
+        if solid_roots and (stocks or sheet_blanks):
+            raise ValueError("Freeform roots cannot be mixed with CNC stock or sheet metal blanks")
         if self.spec.process == "cnc" and not stocks and (shells or self.step_imports or self.features):
             raise ValueError("CNC currently requires a stock-based machining model")
         if self.spec.process == "sheet_metal" and not sheet_blanks and (shells or stocks or self.step_imports or self.features):
@@ -1462,6 +1787,120 @@ class Project(StrictModel):
                     continue
                 if feature.type not in ("pocket", "counterbore") or stocks[0].feature_id not in feature.depends_on:
                     raise ValueError("CNC stock currently accepts only dependent pocket and counterbore features")
+            return self
+        if solid_roots:
+            if len(shells) > 1:
+                raise ValueError("Only one shell base is supported")
+            shell = shells[0] if shells else None
+            roots = {root.feature_id for root in solid_roots}
+            body_operations = SOLID_ROOT_TYPES | {"cut", "hole", "fillet", "chamfer", "hollow", "draft", "pattern", "mirror", "boolean"}
+            body_owners = {root_id: root_id for root_id in roots}
+            if shell:
+                if shell.depends_on:
+                    raise ValueError("Shell must be a root feature")
+                body_owners[shell.feature_id] = shell.feature_id
+            feature_by_id = {feature.feature_id: feature for feature in self.features}
+            ordered_ids = dependency_order(self.features)
+            positions = {feature_id: index for index, feature_id in enumerate(ordered_ids)}
+            consumed_tools = {}
+            consumed_roots = set()
+            # shortcut: Boolean operands are native freeform roots and tools have no modifiers; add body snapshots to extend this.
+            for feature in self.features:
+                if feature.type != "boolean":
+                    continue
+                target_id = feature.parameters["target_feature_id"]
+                tool_id = feature.parameters["tool_feature_id"]
+                if (target_id not in roots or tool_id not in roots
+                        or target_id == tool_id or not {target_id, tool_id} <= set(feature.depends_on)
+                        or roots.intersection(feature.depends_on) != {target_id, tool_id}):
+                    raise ValueError(f"{feature.feature_id} must combine two independent native solid roots")
+                if (target_id in consumed_roots or tool_id in consumed_roots
+                        or target_id in consumed_tools or tool_id in consumed_tools):
+                    raise ValueError("A boolean operand body cannot be consumed by more than one operation")
+                consumed_tools[tool_id] = feature.feature_id
+                if feature.parameters["operation"] == "split":
+                    consumed_roots.add(target_id)
+                for other in self.features:
+                    if other is not feature and tool_id in other.depends_on:
+                        raise ValueError("A boolean tool body must not have dependent features")
+                    if (feature.parameters["operation"] == "split" and other is not feature
+                            and other.feature_id != target_id and target_id in other.depends_on
+                            and positions[other.feature_id] > positions[feature.feature_id]):
+                        raise ValueError("A split must be the last operation on its target body")
+            consumed_roots.update(consumed_tools)
+            consumed_definitions = {item.definition_id for item in self.part_definitions
+                                    if item.source_part_id in consumed_roots}
+            if (any(item.datums for item in self.part_definitions if item.definition_id in consumed_definitions)
+                    or any(item.datum_definition_id in consumed_definitions for item in self.sketches)):
+                raise ValueError("Boolean-consumed parts cannot own local datums or datum-bound sketches")
+            instances_by_id = {item.instance_id: item for item in self.instances}
+            if any(joint.status == "valid" and any(
+                    instances_by_id.get(instance_id)
+                    and instances_by_id[instance_id].definition_id in consumed_definitions
+                    for instance_id in (joint.parent_instance_id, joint.child_instance_id))
+                   for joint in self.joints):
+                raise ValueError("Boolean-consumed parts cannot be connected by a valid assembly joint")
+            for root_id in consumed_roots:
+                definition = next((item for item in self.part_definitions if item.source_part_id == root_id), None)
+                if definition is None:
+                    continue
+                placements = [item for item in self.instances if item.definition_id == definition.definition_id]
+                if (len(placements) != 1 or placements[0].parent_instance_id is not None
+                        or placements[0].pose.model_dump() != Pose().model_dump()):
+                    raise ValueError("Boolean operands must each have one unplaced native part instance")
+            for feature_id in ordered_ids:
+                feature = feature_by_id[feature_id]
+                if feature.feature_id in roots or feature is shell:
+                    continue
+                if feature.type == "boolean":
+                    target_owner = body_owners.get(feature.parameters["target_feature_id"])
+                    tool_owner = body_owners.get(feature.parameters["tool_feature_id"])
+                    if (target_owner not in roots or tool_owner not in roots or target_owner == tool_owner
+                            or {body_owners[item] for item in feature.depends_on if item in body_owners}
+                            != {target_owner, tool_owner}
+                            or not {feature.parameters["target_feature_id"], feature.parameters["tool_feature_id"]}
+                            <= set(feature.depends_on)):
+                        raise ValueError(f"{feature.feature_id} has invalid native Boolean body dependencies")
+                    body_owners[feature.feature_id] = target_owner
+                    continue
+                dependency_owners = {body_owners[item] for item in feature.depends_on if item in body_owners}
+                if len(dependency_owners) > 1:
+                    raise ValueError(f"{feature.feature_id} cannot depend on features from different part bodies")
+                if feature.target_definition_id is not None:
+                    if dependency_owners:
+                        raise ValueError(f"{feature.feature_id} cannot target an imported part and a native body")
+                    continue
+                if feature.type in ("component", "lid", "locator", "snap_fit"):
+                    if dependency_owners.intersection(roots):
+                        raise ValueError(f"{feature.feature_id} cannot depend on a freeform body as a separate part")
+                    if feature.type != "component" or shell:
+                        if shell is None or shell.feature_id not in feature.depends_on:
+                            raise ValueError(f"{feature.feature_id} must depend on shell {shell.feature_id if shell else ''}")
+                    continue
+                if dependency_owners & roots:
+                    owner = next(iter(dependency_owners))
+                    if (feature.type not in body_operations or owner not in feature.depends_on
+                            or shell and shell.feature_id in feature.depends_on):
+                        raise ValueError(f"{feature.feature_id} must depend on exactly one freeform root body")
+                    target = feature.parameters.get("target_feature_id")
+                    if target and body_owners.get(target) != owner:
+                        raise ValueError(f"{feature.feature_id} cannot target a feature from another part body")
+                    body_owners[feature.feature_id] = owner
+                elif shell and shell.feature_id in feature.depends_on:
+                    body_owners[feature.feature_id] = shell.feature_id
+                elif shell is None:
+                    raise ValueError(f"{feature.feature_id} must depend on a supported freeform root body")
+                else:
+                    raise ValueError(f"{feature.feature_id} must depend on shell {shell.feature_id}")
+            if shell:
+                if sum(item.type == "lid" for item in self.features) > 1:
+                    raise ValueError("Only one lid is supported")
+                lids = [item for item in self.features if item.type == "lid"]
+                lid_features = [item for item in self.features if item.type in ("locator", "snap_fit")]
+                if lid_features and (not lids or any(
+                        not {shell.feature_id, lids[0].feature_id} <= set(item.depends_on)
+                        for item in lid_features)):
+                    raise ValueError("Lid locating and snap features require dependencies on both the shell and lid")
             return self
         if self.spec.process == "cnc" and shells:
             raise ValueError("CNC machining features require a stock-based CNC project")

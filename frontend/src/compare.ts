@@ -42,8 +42,8 @@ export function compareProjects(a: Project, b: Project): Difference[] {
   walk("制造规则", a.rule_set, b.rule_set);
   const features = (p: Project) => byId(p.features.map(({ feature_id, name, type, parameters, depends_on }) =>
     ({ feature_id, name, type, parameters, depends_on })), "feature_id");
-  const sketches = (p: Project) => byId(p.sketches.map(({ sketch_id, name, plane, origin, entities, constraints }) =>
-    ({ sketch_id, name, plane, origin, entities, constraints })), "sketch_id");
+  const sketches = (p: Project) => byId(p.sketches.map(({ sketch_id, name, plane, origin, datum_definition_id, datum_id, entities, constraints }) =>
+    ({ sketch_id, name, plane, origin, datum_definition_id, datum_id, entities, constraints })), "sketch_id");
   walk("特征", features(a), features(b));
   walk("草图", sketches(a), sketches(b));
   walk("零件定义", byId(a.part_definitions, "definition_id"), byId(b.part_definitions, "definition_id"));

@@ -1,9 +1,62 @@
 import { describe, expect, it } from "vitest";
-import { parseProject, optimizationSchema, featureSchema, jointSchema, specSchema, dynamicsRunSchema, staticAnalysisRunSchema, drawingAnnotationSchema } from "./schema";
+import { parseProject, optimizationSchema, featureSchema, jointSchema, specSchema, dynamicsRunSchema, staticAnalysisRunSchema, drawingAnnotationSchema, sketchSchema } from "./schema";
 import { manufacturingSettingsSchema, sheetMetalBendDataSchema } from "./materials";
 import { compareProjects } from "./compare";
 import { projectFixture } from "./schema.fixture";
+describe("parameterized sketch input contract", () => {
+  const sketch = {
+    sketch_id: "editable-sketch", name: "编辑草图", plane: "XY" as const, origin: [0, 0, 0] as [number, number, number],
+    datum_definition_id: null, datum_id: null,
+    entities: [{ entity_id: "circle", type: "circle" as const, center: [0, 0] as [number, number], radius: 5, construction: false }],
+    constraints: [{ constraint_id: "radius", kind: "radius" as const, entity_ids: ["circle"], value: 5, positions: null }],
+    created_at: "2026-10-29T00:00:00Z", modified_at: "2026-10-29T00:00:00Z",
+  };
+  it("accepts dimensions and constraints supported by the sketch model", () => {
+    expect(sketchSchema.parse(sketch).constraints[0].kind).toBe("radius");
+  });
+  it("rejects unsupported point constraints on a full circle before staging", () => {
+    expect(() => sketchSchema.parse({ ...sketch, constraints: [
+      { constraint_id: "coincident", kind: "coincident", entity_ids: ["circle", "circle-2"], value: null, positions: null },
+    ] })).toThrow("不存在的草图实体");
+    expect(() => sketchSchema.parse({ ...sketch, constraints: [
+      { constraint_id: "fixed-point", kind: "fixed_point", entity_ids: ["circle"], value: 0.5, positions: null },
+    ] })).toThrow("整圆不支持点约束");
+  });
+  it("rejects zero-length lines and degenerate arcs", () => {
+    expect(() => sketchSchema.parse({ ...sketch, entities: [
+      { entity_id: "line", type: "line", start: [1, 1], end: [1, 1], construction: false },
+    ], constraints: [] })).toThrow("端点不能重合");
+    expect(() => sketchSchema.parse({ ...sketch, entities: [
+      { entity_id: "arc", type: "arc", start: [0, 0], through: [1, 0], end: [2, 0], construction: false },
+    ], constraints: [] })).toThrow("三个不同且不共线");
+  });
+});
 describe("versioned CAD response boundary", () => {
+  it("accepts a face-derived local sketch plane used by a feature on the same native part", () => {
+    const project = projectFixture();
+    const part = project.geometry!.parts[0];
+    const reference = { reference_id: `brep_${"a".repeat(64)}`, fingerprint: "b".repeat(64),
+      design_version: 1, kind: "face" as const, geometry_type: "PLANE", point_mm: [0, 0, 0] as [number, number, number],
+      normal: [0, 0, 1] as [number, number, number], area_mm2: 100, selectable: true };
+    part.topology_refs = [reference];
+    project.part_definitions = [{ definition_id: "shell-definition", name: "下壳", kind: "manufactured",
+      source_part_id: "shell", source_feature_ids: ["shell"], import_id: null, source_node_id: null,
+      source_has_geometry: false, manufacturing: null, datums: [{ datum_id: "floor-plane", name: "底面",
+        kind: "plane", pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] },
+        topology_source: { part_id: part.part_id, reference_id: reference.reference_id,
+          fingerprint: reference.fingerprint, design_version: 1 }, status: "valid", invalid_reason: null }] }];
+    project.instances = [{ instance_id: part.part_id, definition_id: "shell-definition", name: "下壳",
+      pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: null }];
+    project.sketches = [{ sketch_id: "floor-cut-sketch", name: "底面切除", plane: "XY", origin: [0, 0, 0],
+      datum_definition_id: "shell-definition", datum_id: "floor-plane",
+      entities: [{ entity_id: "line", type: "line", start: [0, 0], end: [1, 0], construction: false }],
+      constraints: [], created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z" }];
+    project.features.push({ feature_id: "face-cut", name: "底面切除", type: "cut",
+      parameters: { sketch_id: "floor-cut-sketch", length: 1, reverse: true }, depends_on: ["shell"],
+      target_definition_id: null, status: "valid", diagnostics: [],
+      created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z" });
+    expect(parseProject(project).sketches[0].datum_id).toBe("floor-plane");
+  });
   it("accepts source-tracked drawing tolerances only for current features", () => {
     const project = projectFixture();
     project.drawing_annotations = [{
@@ -71,7 +124,7 @@ describe("versioned CAD response boundary", () => {
       created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
     });
     project.sketches = [{
-      sketch_id: "hole-sketch", name: "孔轮廓", plane: "XY", origin: [0, 0, 0],
+      sketch_id: "hole-sketch", name: "孔轮廓", plane: "XY", origin: [0, 0, 0], datum_definition_id: null, datum_id: null,
       entities: [{ entity_id: "circle", type: "circle", center: [0, 0], radius: 1,
         construction: false }],
       constraints: [{ constraint_id: "radius", kind: "radius", entity_ids: ["circle"],
@@ -91,7 +144,7 @@ describe("versioned CAD response boundary", () => {
       created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
     });
     project.sketches.push({
-      sketch_id: "slot-sketch", name: "矩形槽", plane: "XY", origin: [0, 0, 0],
+      sketch_id: "slot-sketch", name: "矩形槽", plane: "XY", origin: [0, 0, 0], datum_definition_id: null, datum_id: null,
       entities: [
         { entity_id: "left", type: "line", start: [0, 0], end: [0, 4], construction: false },
         { entity_id: "right", type: "line", start: [5, 0], end: [5, 4], construction: false },
@@ -138,7 +191,7 @@ describe("versioned CAD response boundary", () => {
       created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
     });
     project.sketches.push({
-      sketch_id: "arc-sketch", name: "半圆轮廓", plane: "XY", origin: [0, 0, 0],
+      sketch_id: "arc-sketch", name: "半圆轮廓", plane: "XY", origin: [0, 0, 0], datum_definition_id: null, datum_id: null,
       entities: [
         { entity_id: "arc", type: "arc", start: [2, 0], through: [0, 2], end: [-2, 0], construction: false },
         { entity_id: "chord", type: "line", start: [-2, 0], end: [2, 0], construction: false },
@@ -343,13 +396,14 @@ describe("versioned CAD response boundary", () => {
   it("loads version-bound sketch geometry and solver diagnostics", () => {
     const project = projectFixture();
     project.sketches = [{
-      sketch_id: "outline", name: "矩形轮廓", plane: "XY", origin: [0, 0, 0],
+      sketch_id: "outline", name: "矩形轮廓", plane: "XY", origin: [0, 0, 0], datum_definition_id: null, datum_id: null,
       entities: [{ entity_id: "line", type: "line", start: [0, 0], end: [10, 0], construction: false }],
       constraints: [{ constraint_id: "length", kind: "length", entity_ids: ["line"], value: 10, positions: null }],
       created_at: "2026-10-20T00:00:00Z", modified_at: "2026-10-20T00:00:00Z",
     }];
     project.geometry!.sketch_reports = [{
-      sketch_id: "outline", plane: "XY", origin: [0, 0, 0], status: "underconstrained",
+      sketch_id: "outline", plane: "XY", origin: [0, 0, 0], plane_frame: null,
+      datum_definition_id: null, datum_id: null, status: "underconstrained",
       degrees_of_freedom: 2, entity_count: 1, constraint_count: 1, wire_count: 1,
       closed_wire_count: 0, diagnostics: ["草图仍有 2 个自由度"],
     }];
@@ -418,7 +472,7 @@ describe("versioned CAD response boundary", () => {
       import_id: "import-1", source_node_id: `node-${id}`, source_has_geometry: true, manufacturing: null,
       datums: [{ datum_id: `axis-${id}`, name: "Axis", kind: "axis" as const,
         pose: { translation_mm: [0, 0, 0] as [number, number, number], rotation_xyzw: [0, 0, 0, 1] as [number, number, number, number] },
-        status: "valid" as const, invalid_reason: null }],
+        topology_source: null, status: "valid" as const, invalid_reason: null }],
     }));
     project.instances = ["a", "b"].map((id) => ({ instance_id: `instance-${id}`, definition_id: id, name: id,
       pose: { translation_mm: [0, 0, 0] as [number, number, number], rotation_xyzw: [0, 0, 0, 1] as [number, number, number, number] },
@@ -433,6 +487,18 @@ describe("versioned CAD response boundary", () => {
     project.joints[0].invalid_reason = "基准已删除";
     expect(parseProject(project).joints[0].status).toBe("invalid");
     expect(jointSchema.safeParse({ ...project.joints[0], drive: { mode: "force", value: 1 } }).success).toBe(false);
+    project.part_definitions[0].datums.push({ datum_id: "point-a", name: "Point", kind: "point",
+      pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, topology_source: null,
+      status: "valid", invalid_reason: null });
+    project.part_definitions[1].datums.push({ datum_id: "plane-b", name: "Plane", kind: "plane",
+      pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, topology_source: null,
+      status: "valid", invalid_reason: null });
+    project.mates = [{ mate_id: "point-plane", name: "Point on plane", kind: "coincident",
+      parent_instance_id: "instance-a", child_instance_id: "instance-b", parent_datum_id: "point-a",
+      child_datum_id: "plane-b", value: null, status: "valid", invalid_reason: null }];
+    expect(parseProject(project).mates[0].kind).toBe("coincident");
+    project.mates[0].parent_datum_id = "axis-a";
+    expect(() => parseProject(project)).toThrow("有效配合必须引用当前实体实例上的兼容基准");
   });
   it("accepts imported assembly hierarchy and a feature bound to its physical definition", () => {
     const project = projectFixture();
@@ -652,7 +718,7 @@ describe("design version comparison", () => {
     after.name = "装配项目";
     after.design_brief!.request_text = "增加连接轴";
     after.rule_set.material = "铝合金";
-    after.sketches = [{ sketch_id: "profile", name: "轮廓", plane: "XY", origin: [0, 0, 0],
+    after.sketches = [{ sketch_id: "profile", name: "轮廓", plane: "XY", origin: [0, 0, 0], datum_definition_id: null, datum_id: null,
       entities: [], constraints: [], created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T01:00:00Z" }];
     after.part_definitions = [{ definition_id: "generated", name: "支架", kind: "manufactured",
       source_part_id: "bracket", source_feature_ids: ["bracket"], import_id: null, source_node_id: null,

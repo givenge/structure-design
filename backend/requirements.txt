@@ -1,5 +1,6 @@
 cadquery==2.8.0
 matplotlib==3.11.2
+scipy==1.18.1
 fastapi>=0.115,<1
 uvicorn>=0.34,<1
 pydantic>=2.10,<3

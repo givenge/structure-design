@@ -37,6 +37,7 @@ const stagedTools = new Set([
   "update_feature_parameters", "delete_feature", "recompute_model", "create_part_instance",
   "update_part_instance_pose", "delete_part_instance", "update_part_manufacturing", "set_parameter_locks",
   "create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint",
+  "create_mate", "update_mate", "delete_mate",
   "add_drawing_annotation", "delete_drawing_annotation",
 ]);
 type Store = {

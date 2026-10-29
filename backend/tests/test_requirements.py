@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 import pytest
 import cadquery as cq
 import ezdxf
+from pydantic import ValidationError
 
 from app.cad import _fdm_print_shape, _fdm_unsupported_triangles, build_geometry
 from app.artifact_files import snapshot_files
@@ -141,6 +142,197 @@ def test_blank_project_first_shell_produces_real_step_geometry(tmp_path):
     assert shape.isValid()
     assert len(shape.Solids()) == project.geometry["exact"]["solid_count"]
     assert shape.Volume() == pytest.approx(project.geometry["exact"]["volume_mm3"], rel=1e-7)
+
+
+@pytest.mark.integration
+def test_blank_project_can_create_a_freeform_part_and_compose_sketch_features(tmp_path):
+    service = DesignService(Store(tmp_path), build=build_geometry)
+
+    def circle(sketch_id, plane, origin, radius):
+        return {"sketch_id": sketch_id, "name": sketch_id, "plane": plane, "origin": origin,
+                "entities": [{"entity_id": "circle", "type": "circle", "center": [0, 0], "radius": radius}],
+                "constraints": []}
+
+    def apply(project, key, changes):
+        updated, _ = run(service.tool(project.id, "apply_design_changes", project.current_version, {
+            "idempotency_key": key, "changes": changes,
+        }))
+        return updated
+
+    def profile_change(sketch, feature_id, name, kind, length, depends_on, reverse=False):
+        return [
+            {"tool": "create_sketch", "arguments": {"sketch": sketch}},
+            {"tool": "create_feature", "arguments": {"feature": {
+                "feature_id": feature_id, "name": name, "type": kind,
+                "parameters": {"sketch_id": sketch["sketch_id"], "length": length, "reverse": reverse},
+                "depends_on": depends_on,
+            }}},
+        ]
+
+    try:
+        project = run(service.create(template_id="blank", request_text="参数化管件"))
+        project = apply(project, "freeform-root", profile_change(
+            circle("trunk-profile", "YZ", [-30, 0, 0], 8), "trunk", "主管外形", "extrude", 60, []))
+        assert project.geometry["exact"]["valid"] is True
+        assert project.geometry["exact"]["solid_count"] == 1
+        definition = next(item for item in project.part_definitions if item.source_part_id == "trunk")
+        assert project.instances[0].definition_id == definition.definition_id
+        trunk_volume = project.geometry["exact"]["volume_mm3"]
+
+        project = apply(project, "freeform-branch", profile_change(
+            circle("branch-profile", "XZ", [0, 0, 0], 8), "branch", "支管外形", "extrude", 30,
+            ["trunk"], reverse=True))
+        assert project.geometry["exact"]["valid"] is True
+        assert project.geometry["exact"]["solid_count"] == 1
+        branch_volume = project.geometry["exact"]["volume_mm3"]
+        assert branch_volume > trunk_volume
+
+        project = apply(project, "freeform-main-bore", profile_change(
+            circle("main-bore-profile", "YZ", [-30, 0, 0], 6), "main-bore", "主管流道", "cut", 60,
+            ["trunk"]))
+        project = apply(project, "freeform-branch-bore", profile_change(
+            circle("branch-bore-profile", "XZ", [0, 0, 0], 6), "branch-bore", "支管流道", "cut", 30,
+            ["trunk"], reverse=True))
+        step = service.store.artifact_dir(project.id, project.current_version) / "model.step"
+        shape = cq.importers.importStep(str(step)).val()
+        assert project.geometry["exact"]["valid"] is True
+        assert project.geometry["exact"]["solid_count"] == 1
+        assert shape.isValid() and len(shape.Solids()) == 1
+        assert shape.Volume() == pytest.approx(project.geometry["exact"]["volume_mm3"], rel=1e-7)
+        assert project.geometry["exact"]["volume_mm3"] < branch_volume
+        definition = next(item for item in project.part_definitions if item.source_part_id == "trunk")
+        assert {"trunk", "branch", "main-bore", "branch-bore"}.issubset(set(definition.source_feature_ids))
+    finally:
+        run(service.close())
+
+
+@pytest.mark.integration
+def test_project_keeps_multiple_parametric_bodies_owned_recomputable_and_exported_separately(tmp_path):
+    service = DesignService(Store(tmp_path), build=build_geometry)
+
+    def circle(sketch_id, origin, radius):
+        return {"sketch_id": sketch_id, "name": sketch_id, "plane": "XY", "origin": origin,
+                "entities": [{"entity_id": "circle", "type": "circle", "center": [0, 0], "radius": radius}],
+                "constraints": []}
+
+    project = run(service.create(template_id="blank", request_text="包含多个独立参数化零件"))
+    changes = [{"tool": "create_feature", "arguments": {"feature": {
+        "feature_id": "shell-main", "name": "外壳", "type": "shell",
+        "parameters": {"length": 30, "width": 30, "height": 20, "wall_thickness": 2,
+                       "floor_thickness": 2, "corner_radius": 3, "draft_angle": 0},
+        "depends_on": [],
+    }}}]
+    profiles = [
+        ("part-a", "孔板 A", "profile-a", "hole-a", 50, 8, 2, 12),
+        ("part-b", "孔板 B", "profile-b", "hole-b", 85, 6, 1.5, 10),
+    ]
+    for root_id, name, sketch_id, cut_id, x, radius, hole_radius, length in profiles:
+        changes.append({"tool": "create_sketch", "arguments": {"sketch": circle(sketch_id, [x, 0, 0], radius)}})
+        changes.append({"tool": "create_feature", "arguments": {"feature": {
+            "feature_id": root_id, "name": name, "type": "extrude",
+            "parameters": {"sketch_id": sketch_id, "length": length, "reverse": False}, "depends_on": [],
+        }}})
+        hole_sketch_id = f"{sketch_id}-hole"
+        changes.append({"tool": "create_sketch", "arguments": {"sketch": circle(hole_sketch_id, [x, 0, 0], hole_radius)}})
+        changes.append({"tool": "create_feature", "arguments": {"feature": {
+            "feature_id": cut_id, "name": f"{name}通孔", "type": "cut",
+            "parameters": {"sketch_id": hole_sketch_id, "length": length, "reverse": False},
+            "depends_on": [root_id],
+        }}})
+
+    try:
+        project, _ = run(service.tool(project.id, "apply_design_changes", 1, {
+            "idempotency_key": "multiple-native-bodies",
+            "changes": changes,
+        }))
+        assert project.geometry["design_version"] == project.current_version == 2
+        assert project.geometry["exact"]["valid"] is True
+        assert project.geometry["exact"]["solid_count"] == 3
+        definitions = {item.source_part_id: item for item in project.part_definitions if item.source_part_id}
+        assert {"shell-main", "part-a", "part-b"} <= set(definitions)
+        assert definitions["part-a"].source_feature_ids == ["part-a", "hole-a"]
+        assert definitions["part-b"].source_feature_ids == ["part-b", "hole-b"]
+        assert {"shell-main", "part-a", "part-b"} <= {item.instance_id for item in project.instances}
+
+        invalid = project.model_dump(mode="json")
+        invalid["features"].append({
+            "feature_id": "cross-body-cut", "name": "跨零件切除", "type": "cut",
+            "parameters": {"sketch_id": "profile-a-hole", "length": 1, "reverse": False},
+            "depends_on": ["part-a", "part-b"],
+        })
+        with pytest.raises(ValidationError, match="different part bodies"):
+            type(project).model_validate(invalid)
+        invalid_geometry = build_geometry(invalid, tmp_path / "cross-body")
+        assert invalid_geometry["status"] == "geometry_failure"
+        assert "multiple freeform roots" in invalid_geometry["diagnostics"][0]
+
+        project, _ = run(service.tool(project.id, "create_part_instance", project.current_version, {
+            "instance_id": "part-b-copy", "definition_id": definitions["part-b"].definition_id,
+            "name": "孔板 B 副本", "pose": {"translation_mm": [40, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+        }))
+        assert project.geometry["exact"]["solid_count"] == 4
+        parts = {part["part_id"]: part for part in project.geometry["parts"]}
+        assert {"shell-main", "part-a", "part-b", "part-b-copy"} <= set(parts)
+        assert {"part-b", "hole-b"} <= set(parts["part-b-copy"]["feature_ids"])
+        step_path = service.store.artifact_dir(project.id, project.current_version) / "model.step"
+        step = cq.importers.importStep(str(step_path)).val()
+        assert step.isValid() and len(step.Solids()) == 4
+        assert step.Volume() == pytest.approx(project.geometry["exact"]["volume_mm3"], rel=1e-7)
+
+        project, _ = run(service.tool(project.id, "update_feature_parameters", project.current_version, {
+            "feature_id": "part-a", "parameters": {"length": 14},
+        }))
+        recomputed = set(project.geometry["recomputed_feature_ids"])
+        assert {"part-a", "hole-a"} <= recomputed
+        assert not recomputed.intersection({"part-b", "hole-b"})
+        assert project.geometry["exact"]["solid_count"] == 4
+        assert project.current_version == project.geometry["design_version"]
+        step = cq.importers.importStep(str(service.store.artifact_dir(project.id, project.current_version) / "model.step")).val()
+        assert step.isValid() and len(step.Solids()) == 4
+    finally:
+        run(service.close())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("kind", ["revolve", "sweep", "loft"])
+def test_blank_project_can_use_each_other_sketch_solid_as_its_root(tmp_path, kind):
+    service = DesignService(Store(tmp_path), build=build_geometry)
+    circle = lambda sketch_id, plane, origin, radius: {
+        "sketch_id": sketch_id, "name": sketch_id, "plane": plane, "origin": origin,
+        "entities": [{"entity_id": "circle", "type": "circle", "center": [0, 0], "radius": radius}],
+        "constraints": [],
+    }
+    if kind == "revolve":
+        sketches = [circle("profile", "XY", [0, 0, 0], 2)]
+        parameters = {"sketch_id": "profile", "angle_degrees": 360, "axis": "y", "axis_position": 10}
+    elif kind == "sweep":
+        sketches = [
+            circle("profile", "XZ", [0, 0, 0], 3),
+            {"sketch_id": "path", "name": "path", "plane": "XY", "origin": [0, 0, 0],
+             "entities": [{"entity_id": "line", "type": "line", "start": [0, 0], "end": [0, 20]}],
+             "constraints": []},
+        ]
+        parameters = {"profile_sketch_id": "profile", "path_sketch_id": "path"}
+    else:
+        sketches = [circle("section-a", "XY", [0, 0, 0], 5), circle("section-b", "XY", [0, 0, 20], 3)]
+        parameters = {"section_sketch_ids": ["section-a", "section-b"], "ruled": False}
+    changes = [{"tool": "create_sketch", "arguments": {"sketch": sketch}} for sketch in sketches]
+    changes.append({"tool": "create_feature", "arguments": {"feature": {
+        "feature_id": "root", "name": "独立根实体", "type": kind, "parameters": parameters, "depends_on": [],
+    }}})
+    try:
+        project = run(service.create(template_id="blank", request_text="通用参数化零件"))
+        project, _ = run(service.tool(project.id, "apply_design_changes", 1, {
+            "idempotency_key": f"freeform-{kind}",
+            "changes": changes,
+        }))
+        shape = cq.importers.importStep(str(service.store.artifact_dir(project.id, 2) / "model.step")).val()
+        assert project.geometry["exact"]["valid"] is True
+        assert project.geometry["exact"]["solid_count"] == 1
+        assert shape.isValid() and len(shape.Solids()) == 1
+        assert project.part_definitions[0].source_part_id == "root"
+    finally:
+        run(service.close())
 
 
 @pytest.mark.integration

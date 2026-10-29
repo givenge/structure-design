@@ -21,7 +21,7 @@ from pydantic import Field, ValidationError, model_validator
 
 from .artifact_files import file_record
 from .dynamics import AnalysisRun, DynamicsRequest, TrajectoryCheck, prepare_dynamics, run_chrono
-from .domain import MAX_STEP_IMPORT_BYTES, PARAMETERS, Datum, DesignBrief, DrawingAnnotation, ExtractedRequirement, Feature, GeometryResult, Joint, ManufacturingRuleSet, ManufacturingSettings, Material, PartDefinition, PartInstance, Pose, Project, SheetMetalBendData, Sketch, Specification, StepImport, StrictModel, analyze_design_brief, brep_reference_id, default_project, invalidated_features, joint_topology, now
+from .domain import MAX_STEP_IMPORT_BYTES, PARAMETERS, SOLID_ROOT_TYPES, AssemblyMate, Datum, DesignBrief, DrawingAnnotation, ExtractedRequirement, Feature, GeometryResult, Joint, MateSolveReport, ManufacturingRuleSet, ManufacturingSettings, Material, PartDefinition, PartInstance, Pose, Project, SheetMetalBendData, Sketch, Specification, StepImport, StrictModel, analyze_design_brief, brep_reference_id, default_project, invalidated_features, joint_topology, now
 from .materials import material_catalog
 from .project_document import MAX_PROJECT_DOCUMENT_BYTES, ProjectDocument
 from .rules import hard_failures, run_checks
@@ -107,6 +107,7 @@ class DesignChange(StrictModel):
                   "create_part_instance", "update_part_instance_pose", "delete_part_instance",
                   "update_part_manufacturing", "set_parameter_locks",
                   "create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint",
+                  "create_mate", "update_mate", "delete_mate",
                   "add_drawing_annotation", "delete_drawing_annotation"]
     arguments: dict
 
@@ -182,7 +183,27 @@ class DeleteJointArguments(StrictModel):
     confirm: Literal[True]
 
 
-MECHANISM_WRITES = {"create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint"}
+class MateArguments(StrictModel):
+    mate: AssemblyMate
+
+
+class DeleteMateArguments(StrictModel):
+    mate_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    confirm: Literal[True]
+
+
+class SolveAssemblyMatesArguments(StrictModel):
+    locked_instance_ids: list[str] = Field(default_factory=list, max_length=128)
+
+    @model_validator(mode="after")
+    def unique_locked_instances(self):
+        if len(self.locked_instance_ids) != len(set(self.locked_instance_ids)):
+            raise ValueError("Locked instance IDs must be unique")
+        return self
+
+
+MECHANISM_WRITES = {"create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint",
+                    "create_mate", "update_mate", "delete_mate"}
 NO_RECOMPUTE_WRITES = MECHANISM_WRITES | {"set_parameter_locks", "update_design_brief",
                                          "add_drawing_annotation", "delete_drawing_annotation"}
 
@@ -203,6 +224,8 @@ TOOL_ARGUMENTS = {
     "delete_part_instance": DeletePartInstanceArguments,
     "create_datum": DatumArguments, "update_datum": DatumArguments, "delete_datum": DeleteDatumArguments,
     "create_joint": JointArguments, "update_joint": JointArguments, "delete_joint": DeleteJointArguments,
+    "create_mate": MateArguments, "update_mate": MateArguments, "delete_mate": DeleteMateArguments,
+    "solve_assembly_mates": SolveAssemblyMatesArguments,
     "add_drawing_annotation": AddDrawingAnnotationArguments,
     "delete_drawing_annotation": DeleteDrawingAnnotationArguments,
     "generate_candidate": CandidateArguments,
@@ -617,6 +640,7 @@ class DesignService:
             imported_files = geometry.pop("imported_files", [])
             project.geometry = geometry
             self._sync_part_instances(project, geometry, imported_nodes)
+            self._rebind_topology_datums(project)
             for record in imported_files:
                 imported = next((item for item in project.step_imports if item.import_id == record["import_id"]), None)
                 if imported is None:
@@ -661,17 +685,44 @@ class DesignService:
 
     @staticmethod
     def _sync_part_instances(project: Project, geometry: dict, imported_nodes: list[dict] | None = None):
-        root_features = [feature for feature in project.features if feature.type in ("shell", "lid", "component", "stock")
-                         or feature.type == "sheet_blank" and feature.target_definition_id is None]
-        source_names = {feature.feature_id: feature.name for feature in root_features}
-        source_kinds = {feature.feature_id: ("reference" if feature.type == "component" else "manufactured")
-                        for feature in root_features}
+        consumed = {feature.parameters["tool_feature_id"] for feature in project.features if feature.type == "boolean"}
+        consumed.update(feature.parameters["target_feature_id"] for feature in project.features
+                        if feature.type == "boolean" and feature.parameters["operation"] == "split")
+        root_features = [feature for feature in project.features if feature.feature_id not in consumed and (
+            feature.type in ("shell", "lid", "component", "stock")
+            or feature.type == "sheet_blank" and feature.target_definition_id is None
+            or feature.type in SOLID_ROOT_TYPES and feature.parameters.get("operation", "add") == "add"
+            and feature.target_definition_id is None and not feature.depends_on)]
         definitions = {item.definition_id: item for item in project.part_definitions}
         source_by_instance = {item.instance_id: definitions[item.definition_id].source_part_id
                               for item in project.instances if item.definition_id in definitions
                               and definitions[item.definition_id].source_part_id is not None}
         generated = {source_by_instance.get(part["part_id"], part["part_id"]): part
                      for part in geometry.get("parts", [])}
+        source_names = {feature.feature_id: feature.name for feature in root_features}
+        source_kinds = {feature.feature_id: ("reference" if feature.type == "component" else "manufactured")
+                        for feature in root_features}
+        split_features = {feature.feature_id: feature for feature in project.features
+                          if feature.type == "boolean" and feature.parameters["operation"] == "split"}
+        split_sources = {}
+        for part in geometry.get("parts", []):
+            split_id = next((feature_id for feature_id in part.get("feature_ids", [])
+                             if feature_id in split_features), None)
+            if split_id is None:
+                continue
+            source_id = source_by_instance.get(part["part_id"], part["part_id"])
+            sources = split_sources.setdefault(split_id, [])
+            if source_id not in sources:
+                sources.append(source_id)
+        for split_id, source_ids in split_sources.items():
+            for index, source_id in enumerate(source_ids, start=1):
+                source_names[source_id] = f"{split_features[split_id].name} · {index}"
+                source_kinds[source_id] = "manufactured"
+        for definition in project.part_definitions:
+            if (definition.source_part_id and any(item in split_features for item in definition.source_feature_ids)
+                    and not any(instance.definition_id == definition.definition_id for instance in project.instances)):
+                source_names.setdefault(definition.source_part_id, definition.name)
+                source_kinds[definition.source_part_id] = "manufactured"
         project.part_definitions = [item for item in project.part_definitions
                                     if item.source_part_id is None or item.source_part_id in source_names]
         surviving = {item.definition_id for item in project.part_definitions}
@@ -835,6 +886,8 @@ class DesignService:
         if actor_user_id and not self.store.can_write_project(project.id, actor_user_id):
             raise DesignError("permission_revoked", "项目写入权限已撤销", 403)
         project.current_version = expected_version + 1
+        if tool != "solve_assembly_mates":
+            project.mate_solution = None
         dirty = invalidated_features(project.features, set(changed))
         for f in project.features:
             if f.feature_id in dirty:
@@ -866,6 +919,19 @@ class DesignService:
                     if annotation.brep_design_version == expected_version and key in references:
                         annotation.brep_design_version = project.current_version
                         annotation.brep_reference_id = references[key]
+                for definition in project.part_definitions:
+                    for datum in definition.datums:
+                        source = datum.topology_source
+                        if source is None or datum.status != "valid":
+                            continue
+                        rebound = references.get((source.part_id, source.reference_id))
+                        if source.design_version == expected_version and rebound:
+                            source.design_version = project.current_version
+                            source.reference_id = rebound
+                        else:
+                            reason = "来源 B-rep 面在新修订中无法唯一恢复，请重新选择基准面"
+                            datum.status, datum.invalid_reason = "invalid", reason
+                            self._invalidate_datum_joints(project, definition.definition_id, datum.datum_id, reason)
                 if isinstance(project.geometry.get("flat_pattern"), dict):
                     project.geometry["flat_pattern"]["design_version"] = project.current_version
                 if isinstance(project.geometry.get("fdm_print"), dict):
@@ -934,12 +1000,14 @@ class DesignService:
         elif tool == "create_sketch":
             if any(sketch.sketch_id == args.sketch.sketch_id for sketch in project.sketches):
                 raise DesignError("sketch_exists", "草图标识已存在", 409)
+            self._validate_sketch_datum(project, args.sketch)
             project.sketches.append(args.sketch)
         elif tool == "update_sketch":
             index = next((i for i, sketch in enumerate(project.sketches)
                           if sketch.sketch_id == args.sketch.sketch_id), None)
             if index is None:
                 raise DesignError("sketch_not_found", "指定草图不存在", 404)
+            self._validate_sketch_datum(project, args.sketch)
             project.sketches[index] = args.sketch.model_copy(update={"modified_at": now()})
         elif tool == "set_parameter_locks":
             if actor != "user":
@@ -983,6 +1051,8 @@ class DesignService:
                 raise DesignError("annotation_not_found", "图纸标注不存在", 404)
         elif tool == "create_feature":
             feature = Feature.model_validate(args.feature.model_dump(exclude_none=True))
+            self._validate_feature_sketch_datums(project, feature)
+            self._validate_feature_topology(project, feature)
             project.features.append(feature)
             changed.add(feature.feature_id)
         elif tool in ("update_feature_parameters", "delete_feature"):
@@ -1005,7 +1075,10 @@ class DesignService:
                     raise DesignError("parameter_locked", f"这些参数已由用户锁定：{', '.join(locked)}", 409)
                 data = feature.model_dump()
                 data.update(parameters=merge_patch(feature.parameters, args.parameters), modified_at=now())
-                project.features[project.features.index(feature)] = Feature.model_validate(data)
+                updated = Feature.model_validate(data)
+                self._validate_feature_sketch_datums(project, updated)
+                self._validate_feature_topology(project, updated, existing=feature)
+                project.features[project.features.index(feature)] = updated
             changed.add(feature.feature_id)
         elif tool == "recompute_model":
             changed = {feature.feature_id for feature in project.features}
@@ -1014,6 +1087,74 @@ class DesignService:
         elif tool in MECHANISM_WRITES:
             self._apply_mechanism_change(project, tool, args, actor)
         return changed
+
+    @staticmethod
+    def _validate_sketch_datum(project, sketch):
+        if sketch.datum_id is None:
+            return
+        definition = next((item for item in project.part_definitions
+                           if item.definition_id == sketch.datum_definition_id), None)
+        datum = next((item for item in definition.datums if item.datum_id == sketch.datum_id), None) if definition else None
+        if definition is None or definition.kind == "reference" or datum is None or datum.kind != "plane" or datum.status != "valid":
+            raise DesignError("invalid_sketch_datum", "局部草图平面不存在或已失效，请重新选择基准面", 409)
+        if datum.topology_source is not None and datum.topology_source.design_version != project.current_version:
+            raise DesignError("stale_sketch_datum", "局部草图平面的 B-rep 来源属于旧修订，请重新选择基准面", 409)
+
+    @classmethod
+    def _validate_feature_sketch_datums(cls, project, feature):
+        parameters = feature.parameters
+        sketch_ids = [parameters[name] for name in ("sketch_id", "profile_sketch_id", "path_sketch_id")
+                      if isinstance(parameters.get(name), str)]
+        sketch_ids.extend(value for value in parameters.get("section_sketch_ids", []) if isinstance(value, str))
+        for sketch_id in sketch_ids:
+            sketch = next((item for item in project.sketches if item.sketch_id == sketch_id), None)
+            if sketch is None or sketch.datum_id is None:
+                continue
+            cls._validate_sketch_datum(project, sketch)
+            owner_definition_id = feature.target_definition_id
+            if owner_definition_id is None:
+                owners = [part.definition_id for part in project.part_definitions
+                          if part.source_part_id in feature.depends_on]
+                owner_definition_id = owners[0] if len(owners) == 1 else None
+            if owner_definition_id != sketch.datum_definition_id:
+                raise DesignError("sketch_datum_target_mismatch", "使用局部基准面的特征必须归属同一零件定义", 422)
+
+    @staticmethod
+    def _validate_feature_topology(project, feature, existing=None):
+        parameters = feature.parameters
+        binding = None
+        if feature.type in ("fillet", "chamfer") and parameters["edge_set"] == "selected":
+            binding = ("edge", parameters["edge_reference_id"], parameters["edge_fingerprint"],
+                       parameters["edge_part_id"], parameters["topology_design_version"])
+        elif ((feature.type in ("fillet", "chamfer") and parameters["edge_set"] == "face")
+              or feature.type == "draft"
+              or feature.type == "hollow" and parameters["face_reference_id"]):
+            binding = ("face", parameters["face_reference_id"], parameters["face_fingerprint"],
+                       parameters["face_part_id"], parameters["face_topology_design_version"])
+        if binding is None:
+            return
+        kind, reference_id, fingerprint, part_id, version = binding
+        fields = ("edge_reference_id", "edge_fingerprint", "edge_part_id", "topology_design_version") if kind == "edge" else (
+            "face_reference_id", "face_fingerprint", "face_part_id", "face_topology_design_version")
+        if (existing is not None and existing.type == feature.type and all(
+                existing.parameters[key] == parameters[key] for key in fields)):
+            return
+        geometry = project.geometry or {}
+        stale_code, invalid_code = f"stale_{kind}_reference", f"invalid_{kind}_reference"
+        if geometry.get("design_version") != project.current_version or version != project.current_version:
+            raise DesignError(stale_code, f"选定{kind}属于旧修订，请在当前版本重新选择", 409)
+        part = next((item for item in geometry.get("parts", []) if item.get("part_id") == part_id), None)
+        reference = next((item for item in (part or {}).get("topology_refs", [])
+                          if item.get("reference_id") == reference_id), None)
+        instance = next((item for item in project.instances if item.instance_id == part_id), None)
+        definition = next((item for item in project.part_definitions
+                           if instance and item.definition_id == instance.definition_id), None)
+        if (reference is None or reference.get("kind") != kind or not reference.get("selectable")
+                or reference.get("fingerprint") != fingerprint
+                or reference.get("design_version") != project.current_version
+                or definition is None or definition.source_part_id != parameters["target_feature_id"]
+                or parameters["target_feature_id"] not in feature.depends_on):
+            raise DesignError(invalid_code, f"选定{kind}必须是目标零件当前版本中唯一可选的 B-rep 拓扑", 422)
 
     @staticmethod
     def _invalidate_datum_joints(project, definition_id, datum_id, reason):
@@ -1026,6 +1167,43 @@ class DesignService:
             if ((parent and parent.definition_id == definition_id and joint.parent_datum_id == datum_id)
                     or (child and child.definition_id == definition_id and joint.child_datum_id == datum_id)):
                 joint.status, joint.invalid_reason = "invalid", reason
+        for mate in project.mates:
+            if mate.status != "valid":
+                continue
+            parent, child = instances.get(mate.parent_instance_id), instances.get(mate.child_instance_id)
+            if ((parent and parent.definition_id == definition_id and mate.parent_datum_id == datum_id)
+                    or (child and child.definition_id == definition_id and mate.child_datum_id == datum_id)):
+                mate.status, mate.invalid_reason = "invalid", reason
+
+    @classmethod
+    def _rebind_topology_datums(cls, project):
+        parts = {item.get("part_id"): item for item in (project.geometry or {}).get("parts", [])}
+        instances = {item.instance_id: item for item in project.instances}
+        for definition in project.part_definitions:
+            for datum in definition.datums:
+                source = datum.topology_source
+                if source is None or datum.status != "valid":
+                    continue
+                part = parts.get(source.part_id)
+                instance = instances.get(source.part_id)
+                matches = [reference for reference in (part or {}).get("topology_refs", [])
+                           if reference.get("kind") == "face" and reference.get("fingerprint") == source.fingerprint
+                           and reference.get("selectable")]
+                if (instance is None or instance.definition_id != definition.definition_id
+                        or (project.geometry or {}).get("design_version") != project.current_version
+                        or len(matches) != 1):
+                    reason = "来源 B-rep 面在新修订中无法唯一恢复，请重新选择基准面"
+                    datum.status, datum.invalid_reason = "invalid", reason
+                    cls._invalidate_datum_joints(project, definition.definition_id, datum.datum_id, reason)
+                    for sketch in project.sketches:
+                        if sketch.datum_definition_id == definition.definition_id and sketch.datum_id == datum.datum_id:
+                            report = next((item for item in project.geometry.get("sketch_reports", [])
+                                           if item.get("sketch_id") == sketch.sketch_id), None)
+                            if report is not None and reason not in report["diagnostics"]:
+                                report["diagnostics"].append(reason)
+                    continue
+                source.reference_id = matches[0]["reference_id"]
+                source.design_version = project.current_version
 
     @classmethod
     def _apply_mechanism_change(cls, project, tool, args, actor):
@@ -1058,6 +1236,7 @@ class DesignService:
                 cls._invalidate_datum_joints(project, definition.definition_id, datum_id,
                                              "关节所引用的基准已删除，请重新指定")
                 definition.datums.remove(existing)
+            project.mate_solution = None
             return
 
         if tool in ("create_joint", "update_joint"):
@@ -1075,8 +1254,31 @@ class DesignService:
                 project.joints[project.joints.index(existing)] = joint
             return
 
+        if tool in ("create_mate", "update_mate"):
+            mate = args.mate
+            if mate.status != "valid":
+                raise DesignError("invalid_mate", "用户创建或编辑的配合必须有效", 422)
+            existing = next((item for item in project.mates if item.mate_id == mate.mate_id), None)
+            if tool == "create_mate":
+                if existing is not None:
+                    raise DesignError("mate_exists", "配合标识已存在", 409)
+                project.mates.append(mate)
+            elif existing is None:
+                raise DesignError("mate_not_found", "指定配合不存在", 404)
+            else:
+                project.mates[project.mates.index(existing)] = mate
+            project.mate_solution = None
+            return
+
         if actor != "user":
             raise DesignError("confirmation_required", "AI 不可自行确认删除关节", 403)
+        if tool == "delete_mate":
+            existing = next((item for item in project.mates if item.mate_id == args.mate_id), None)
+            if existing is None:
+                raise DesignError("mate_not_found", "指定配合不存在", 404)
+            project.mates.remove(existing)
+            project.mate_solution = None
+            return
         existing = next((item for item in project.joints if item.joint_id == args.joint_id), None)
         if existing is None:
             raise DesignError("joint_not_found", "指定关节不存在", 404)
@@ -1106,12 +1308,14 @@ class DesignService:
             pose = args.pose or (source.pose.model_copy(deep=True) if source and definition.import_id else Pose())
             project.instances.append(PartInstance(instance_id=args.instance_id, definition_id=definition.definition_id,
                                                   name=args.name, pose=pose, parent_instance_id=parent_id))
+            project.mate_solution = None
             return
         instance = next((item for item in project.instances if item.instance_id == args.instance_id), None)
         if instance is None:
             raise DesignError("part_instance_not_found", "指定零件实例不存在", 404)
         if tool == "update_part_instance_pose":
             instance.pose = args.pose
+            project.mate_solution = None
             return
         if actor != "user":
             raise DesignError("confirmation_required", "AI 不可自行确认删除零件实例", 403)
@@ -1134,7 +1338,11 @@ class DesignService:
         for joint in project.joints:
             if joint.status == "valid" and (joint.parent_instance_id in descendants or joint.child_instance_id in descendants):
                 joint.status, joint.invalid_reason = "invalid", "关节连接的零件实例已删除，请重新指定连接对象"
+        for mate in project.mates:
+            if mate.status == "valid" and (mate.parent_instance_id in descendants or mate.child_instance_id in descendants):
+                mate.status, mate.invalid_reason = "invalid", "配合连接的零件实例已删除，请重新指定连接对象"
         project.instances = [item for item in project.instances if item.instance_id not in descendants]
+        project.mate_solution = None
 
     @staticmethod
     def _apply_part_manufacturing(project, args):
@@ -1478,7 +1686,7 @@ class DesignService:
             return project, result
         try:
             if tool == "get_capabilities":
-                hidden_tools = {"delete_part_instance", "delete_datum", "delete_joint",
+                hidden_tools = {"delete_part_instance", "delete_datum", "delete_joint", "delete_mate", "solve_assembly_mates",
                                 "set_parameter_locks", "update_part_manufacturing",
                                 "add_drawing_annotation", "delete_drawing_annotation"}
                 return read_result({"features": {name: parameters.model_json_schema() for name, parameters in sorted(PARAMETERS.items())},
@@ -1498,6 +1706,8 @@ class DesignService:
                 return read_result({"part_definitions": [part.model_dump() for part in project.part_definitions],
                                     "instances": [instance.model_dump() for instance in project.instances],
                                     "joints": [joint.model_dump() for joint in project.joints],
+                                    "mates": [mate.model_dump() for mate in project.mates],
+                                    "mate_solution": project.mate_solution.model_dump() if project.mate_solution else None,
                                     "joint_topology": joint_topology(project.instances, project.joints)})
             if tool == "inspect_geometry":
                 return read_result(project.geometry)
@@ -1512,16 +1722,47 @@ class DesignService:
                 if run["design_version"] != expected_version:
                     raise DesignError("stale_candidates", "候选方案属于旧版本，请重新生成", 409)
                 return read_result(run)
+            if tool == "solve_assembly_mates":
+                if actor != "user":
+                    raise DesignError("confirmation_required", "配合求解会改变零件位姿，只能由用户显式启动", 403)
+                if not project.mates:
+                    return read_result({"status": "no_mates", "source_version": expected_version,
+                                        "design_version": expected_version, "locked_instance_ids": args.locked_instance_ids,
+                                        "degrees_of_freedom": 0, "maximum_position_error_mm": 0,
+                                        "maximum_angle_error_degrees": 0, "residuals": [], "diagnostics": ["项目尚未定义装配配合"]})
+                from .assembly_mates import solve_assembly_mates
+
+                try:
+                    solution = solve_assembly_mates(project, args.locked_instance_ids)
+                except ValueError as exc:
+                    raise DesignError("invalid_mate_solver_input", str(exc), 422) from None
+                report = MateSolveReport.model_validate({**solution["report"],
+                    "source_version": expected_version, "design_version": expected_version + 1})
+                project.mate_solution = report
+                solved = report.status == "solved"
+                if solved:
+                    for instance in project.instances:
+                        if instance.instance_id in solution["poses"]:
+                            instance.pose = Pose.model_validate(solution["poses"][instance.instance_id])
+                    project.geometry = None
+                project.ai_paused = True
+                commit_context = None if task_context is None else {**task_context, "result": report.model_dump(mode="json")}
+                project = await self.commit(project, expected_version, set(), "solve_assembly_mates", actor,
+                    "求解装配配合" if solved else f"记录配合求解状态：{report.status}",
+                    recompute=solved, actor_user_id=actor_user_id, task_context=commit_context)
+                return project, report.model_dump(mode="json")
             if tool == "create_sketch":
                 sketch = args.sketch
                 if any(item.sketch_id == sketch.sketch_id for item in project.sketches):
                     raise DesignError("sketch_exists", "草图标识已存在", 409)
+                self._validate_sketch_datum(project, sketch)
                 project.sketches.append(sketch)
             elif tool == "update_sketch":
                 sketch = args.sketch
                 index = next((i for i, item in enumerate(project.sketches) if item.sketch_id == sketch.sketch_id), None)
                 if index is None:
                     raise DesignError("sketch_not_found", "指定草图不存在", 404)
+                self._validate_sketch_datum(project, sketch)
                 project.sketches[index] = sketch.model_copy(update={"modified_at": now()})
             if tool in ("create_sketch", "update_sketch"):
                 project = Project.model_validate(project.model_dump())
@@ -1539,7 +1780,9 @@ class DesignService:
                     project.ai_paused = True
                 entity_id = (args.datum.datum_id if hasattr(args, "datum") else
                              args.joint.joint_id if hasattr(args, "joint") else
-                             args.datum_id if hasattr(args, "datum_id") else args.joint_id)
+                             args.mate.mate_id if hasattr(args, "mate") else
+                             args.datum_id if hasattr(args, "datum_id") else
+                             args.mate_id if hasattr(args, "mate_id") else args.joint_id)
                 result = {"id": entity_id, "version": expected_version + 1}
                 commit_context = None if task_context is None else {**task_context, "result": result}
                 project = await self.commit(project, expected_version, set(), tool, actor, tool.replace("_", " "),

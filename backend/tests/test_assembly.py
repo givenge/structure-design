@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from app.cad import build_geometry
 from app.domain import Joint, PartDefinition, PartInstance, Project, default_project, joint_topology
+from app.dynamics import DynamicsRequest, prepare_dynamics
 from app.main import create_app
 from auth_helpers import login
 
@@ -245,3 +246,193 @@ def test_joint_topology_marks_a_cycle_as_closed():
     result = joint_topology(instances, joints)
     assert result["components"] == [{"instance_ids": ["a", "b", "c"],
                                      "joint_ids": ["ab", "bc", "ca"], "topology": "closed"}]
+
+
+def _assembly_mate_project(client, url):
+    created = tool(client, url, "create_part_instance", 1, {
+        "instance_id": "lid-moving", "definition_id": "lid", "name": "待配合盖板",
+        "pose": {"translation_mm": [250, 40, 15], "rotation_xyzw": [0, 0, math.sin(math.pi / 4), math.cos(math.pi / 4)]},
+    })
+    assert created.status_code == 200, created.text
+    datums = [
+        ("shell", "shell-frame", "frame", [0, 0, 0], [0, 0, 0, 1]),
+        ("lid", "lid-frame", "frame", [0, 0, 0], [0, 0, 0, 1]),
+        ("shell", "shell-point", "point", [0, 0, 0], [0, 0, 0, 1]),
+        ("lid", "lid-point", "point", [0, 0, 0], [0, 0, 0, 1]),
+        ("shell", "shell-axis", "axis", [0, 0, 0], [0, 0, 0, 1]),
+        ("lid", "lid-axis", "axis", [0, 0, 0], [0, 0, 0, 1]),
+        ("shell", "shell-plane", "plane", [0, 0, 0], [0, 0, 0, 1]),
+        ("lid", "lid-plane", "plane", [0, 0, 0], [0, 0, 0, 1]),
+        ("shell", "shell-frame-offset", "frame", [20, 0, 0], [0, 0, 0, 1]),
+    ]
+    result = tool(client, url, "apply_design_changes", 2, {
+        "idempotency_key": "assembly-mate-datums",
+        "changes": [{"tool": "create_datum", "arguments": {
+            "definition_id": definition_id,
+            "datum": {"datum_id": datum_id, "name": datum_id, "kind": kind,
+                      "pose": {"translation_mm": position, "rotation_xyzw": rotation}},
+        }} for definition_id, datum_id, kind, position, rotation in datums],
+    })
+    assert result.status_code == 200, result.text
+    return result.json()["project"]
+
+
+def _create_mate(client, url, expected_version, mate_id, kind, parent_datum, child_datum, value=None, batch=False):
+    mate = {"mate_id": mate_id, "name": mate_id, "kind": kind,
+            "parent_instance_id": "shell", "child_instance_id": "lid-moving",
+            "parent_datum_id": parent_datum, "child_datum_id": child_datum,
+            "value": value, "status": "valid", "invalid_reason": None}
+    if batch:
+        return tool(client, url, "apply_design_changes", expected_version, {
+            "idempotency_key": f"create-mate-{mate_id}",
+            "changes": [{"tool": "create_mate", "arguments": {"mate": mate}}],
+        })
+    return tool(client, url, "create_mate", expected_version, {"mate": mate})
+
+
+def test_mate_crud_uses_batch_cas_and_versions_the_assembly(tmp_path):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
+        url = f"/api/v1/projects/{project['id']}"
+        _assembly_mate_project(client, url)
+        created = _create_mate(client, url, 3, "batch-mate", "distance", "shell-point", "lid-point", 50, batch=True)
+        assert created.status_code == 200, created.text
+        assert created.json()["project"]["mates"][0]["name"] == "batch-mate"
+        updated_mate = {**created.json()["project"]["mates"][0], "name": "updated batch mate", "value": 75}
+        updated = tool(client, url, "apply_design_changes", 4, {
+            "idempotency_key": "update-batch-mate",
+            "changes": [{"tool": "update_mate", "arguments": {"mate": updated_mate}}],
+        })
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["project"]["mates"][0]["value"] == 75
+        deleted = tool(client, url, "apply_design_changes", 5, {
+            "idempotency_key": "delete-batch-mate",
+            "changes": [{"tool": "delete_mate", "arguments": {"mate_id": "batch-mate", "confirm": True}}],
+        })
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json()["project"]["mates"] == []
+
+
+def test_assembly_mate_solver_writes_only_a_unique_unlocked_pose_and_step_roundtrips(tmp_path):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
+        url = f"/api/v1/projects/{project['id']}"
+        project = _assembly_mate_project(client, url)
+        moving_before = next(item for item in project["instances"] if item["instance_id"] == "lid-moving")["pose"]
+        locked_before = {item["instance_id"]: item["pose"] for item in project["instances"]
+                         if item["instance_id"] in ("shell", "lid")}
+        mate = _create_mate(client, url, 3, "frame-coincidence", "coincident", "shell-frame", "lid-frame", batch=True)
+        assert mate.status_code == 200, mate.text
+        solved = tool(client, url, "solve_assembly_mates", 4, {"locked_instance_ids": ["shell", "lid"]})
+        assert solved.status_code == 200, solved.text
+        project = solved.json()["project"]
+        report = solved.json()["result"]
+        assert report["status"] == "solved" and report["degrees_of_freedom"] == 0
+        assert report["source_version"] == 4 and report["design_version"] == 5
+        poses = {item["instance_id"]: item["pose"] for item in project["instances"]}
+        assert poses["lid-moving"]["translation_mm"] == pytest.approx([0, 0, 0], abs=1e-5)
+        assert poses["lid-moving"]["rotation_xyzw"] == pytest.approx([0, 0, 0, 1], abs=1e-7)
+        assert poses["lid-moving"] != moving_before
+        for instance_id, pose in locked_before.items():
+            assert poses[instance_id] == pose
+        assert project["mate_solution"]["status"] == "solved"
+        step = cq.importers.importStep(str(client.app.state.service.store.artifact_dir(
+            project["id"], project["current_version"]) / "model.step")).val()
+        assert step.isValid() and len(step.Solids()) == project["geometry"]["exact"]["solid_count"] == 3
+        prepared = prepare_dynamics(Project.model_validate(project), DynamicsRequest(
+            expected_version=project["current_version"], duration_s=0.004, time_step_s=0.002), "mate-solve-check")
+        bodies = {body["instance_id"]: body for body in prepared.payload["bodies"]}
+        assert prepared.payload["design_version"] == project["current_version"]
+        assert bodies["lid-moving"]["center_of_mass_m"] == pytest.approx(
+            [value / 1000 for value in next(part["mass_properties"]["center_of_mass_mm"]
+                for part in project["geometry"]["parts"] if part["part_id"] == "lid-moving")])
+        metadata = tool(client, url, "update_design_spec", 5, {"patch": {"min_clearance": 0.75}})
+        assert metadata.status_code == 200, metadata.text
+        assert metadata.json()["project"]["mate_solution"] is None
+        moved_pose = next(item["pose"] for item in project["instances"] if item["instance_id"] == "lid-moving")
+        moved_pose["translation_mm"][0] += 1
+        edited = tool(client, url, "update_part_instance_pose", 6,
+                      {"instance_id": "lid-moving", "pose": moved_pose})
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["project"]["mate_solution"] is None
+
+
+@pytest.mark.parametrize(("kind", "parent_datum", "child_datum", "value", "degrees"), [
+    ("coincident", "shell-point", "lid-point", None, 3),
+    ("coaxial", "shell-axis", "lid-axis", None, 2),
+    ("distance", "shell-point", "lid-point", 50, 5),
+    ("angle", "shell-axis", "lid-plane", 45, 5),
+    ("coincident", "shell-plane", "lid-plane", None, 3),
+    ("coincident", "shell-point", "lid-plane", None, 5),
+    ("coincident", "shell-plane", "lid-point", None, 5),
+])
+def test_each_assembly_mate_reports_dof_without_moving_underconstrained_instances(
+    tmp_path, kind, parent_datum, child_datum, value, degrees,
+):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
+        url = f"/api/v1/projects/{project['id']}"
+        project = _assembly_mate_project(client, url)
+        original = next(item["pose"] for item in project["instances"] if item["instance_id"] == "lid-moving")
+        mate = _create_mate(client, url, 3, "underconstrained-mate", kind, parent_datum, child_datum, value)
+        assert mate.status_code == 200, mate.text
+        response = tool(client, url, "solve_assembly_mates", 4, {"locked_instance_ids": ["shell", "lid"]})
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        assert response.json()["result"]["status"] == "underconstrained"
+        assert response.json()["result"]["degrees_of_freedom"] == degrees
+        assert next(item["pose"] for item in project["instances"] if item["instance_id"] == "lid-moving") == original
+        assert project["mate_solution"]["design_version"] == project["current_version"] == 5
+
+
+@pytest.mark.parametrize("duplicate", [False, True], ids=["conflict", "overconstrained"])
+def test_assembly_mate_conflict_or_redundancy_never_writes_instance_poses(tmp_path, duplicate):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
+        url = f"/api/v1/projects/{project['id']}"
+        project = _assembly_mate_project(client, url)
+        original = next(item["pose"] for item in project["instances"] if item["instance_id"] == "lid-moving")
+        first = _create_mate(client, url, 3, "frame-a", "coincident", "shell-frame", "lid-frame")
+        assert first.status_code == 200, first.text
+        if duplicate:
+            second = _create_mate(client, url, 4, "frame-b", "coincident", "shell-frame", "lid-frame")
+        else:
+            second = _create_mate(client, url, 4, "frame-b", "coincident", "shell-frame-offset", "lid-frame")
+        assert second.status_code == 200, second.text
+        response = tool(client, url, "solve_assembly_mates", 5, {"locked_instance_ids": ["shell", "lid"]})
+        assert response.status_code == 200, response.text
+        report = response.json()["result"]
+        assert report["status"] == ("overconstrained" if duplicate else "conflict")
+        project = response.json()["project"]
+        assert next(item["pose"] for item in project["instances"] if item["instance_id"] == "lid-moving") == original
+        assert project["mate_solution"]["status"] == report["status"]
+
+
+def test_assembly_mate_solver_respects_locked_instance_and_invalidates_mate_on_datum_delete(tmp_path):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
+        url = f"/api/v1/projects/{project['id']}"
+        project = _assembly_mate_project(client, url)
+        mate = _create_mate(client, url, 3, "frame-coincidence", "coincident", "shell-frame", "lid-frame")
+        assert mate.status_code == 200, mate.text
+        invalid_lock = tool(client, url, "solve_assembly_mates", 4, {"locked_instance_ids": ["missing"]})
+        assert invalid_lock.status_code == 422
+        assert invalid_lock.json()["detail"]["code"] == "invalid_mate_solver_input"
+        result = tool(client, url, "solve_assembly_mates", 4, {"locked_instance_ids": ["shell", "lid", "lid-moving"]})
+        assert result.status_code == 200
+        assert result.json()["result"]["status"] == "conflict"
+        assert next(item["pose"]["translation_mm"] for item in result.json()["project"]["instances"]
+                    if item["instance_id"] == "lid-moving") == [250, 40, 15]
+        project = result.json()["project"]
+        removed = tool(client, url, "delete_datum", project["current_version"], {
+            "definition_id": "shell", "datum_id": "shell-frame", "confirm": True,
+        })
+        assert removed.status_code == 200, removed.text
+        project = removed.json()["project"]
+        assert project["mates"][0]["status"] == "invalid"
+        assert project["mate_solution"] is None
