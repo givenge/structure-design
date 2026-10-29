@@ -181,6 +181,54 @@ button.danger {
 .access-list li > span { flex: 1; }
 .access-list small { color: var(--muted); }
 .access-manager .section-label { margin-top: 9px; }
+.management-shell {
+  height: 100dvh;
+  min-height: 500px;
+  display: flex;
+  flex-direction: column;
+  background: #edf1f4;
+  overflow: auto;
+}
+.management-header { flex: none; }
+.management-nav { display: flex; align-items: center; gap: 5px; }
+.management-nav button { padding: 9px 12px; border-radius: 4px; color: #a9bfce; }
+.management-nav button.active, .management-nav button:hover { background: #263e50; color: #f4f8fb; }
+.management-content { width: min(1320px, 100%); margin: 0 auto; padding: 38px 32px 56px; }
+.management-title { display: flex; align-items: end; justify-content: space-between; margin-bottom: 24px; }
+.management-title > div > span, .management-panel-heading > div > span { color: #8095a4; font: 10px "IBM Plex Mono", monospace; letter-spacing: .8px; }
+.management-title h1 { margin: 7px 0 5px; color: var(--navy); font-size: 26px; font-weight: 500; }
+.management-title p { margin: 0; color: #7e8f9b; font-size: 12px; }
+.management-error { margin: 0 0 14px; }
+.project-management-layout { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(340px, .85fr); align-items: start; gap: 16px; }
+.management-panel { min-width: 0; padding: 19px; border: 1px solid #dce3e8; border-radius: 6px; background: var(--paper); }
+.management-panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 27px; margin-bottom: 14px; color: #456174; font-size: 13px; }
+.management-panel-heading > span { color: #81909c; font: 10px "IBM Plex Mono", monospace; }
+.management-panel-heading > div { display: grid; gap: 4px; }
+.management-panel-heading > div > strong { color: #304e62; font-size: 15px; }
+.management-project-group + .management-project-group { margin-top: 23px; }
+.management-group-label, .management-section-heading { padding-bottom: 8px; border-bottom: 1px solid var(--line); color: #8696a1; font-size: 10px; }
+.management-project-row { display: grid; grid-template-columns: minmax(140px, 1fr) auto; align-items: center; gap: 12px; padding: 11px 8px; border-bottom: 1px solid #e9eef1; }
+.management-project-row.selected { background: #eff5f8; box-shadow: inset 2px 0 #5b91b2; }
+.management-project-select { display: grid; justify-items: start; gap: 5px; min-width: 0; text-align: left; white-space: normal; }
+.management-project-select strong { overflow-wrap: anywhere; color: #38566b; font-size: 12px; font-weight: 500; }
+.management-project-select span { color: #8b9aa5; font-size: 10px; }
+.management-project-actions { display: flex; align-items: center; gap: 10px; }
+.management-project-actions .secondary, .management-project-actions .danger { padding: 6px 8px; font-size: 10px; }
+.management-project-actions .text-button { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; }
+.management-open-button { margin: 0 0 23px; }
+.management-section-heading { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.management-section-heading strong { color: #456174; font-size: 12px; font-weight: 500; }
+.management-section-heading span { font-size: 9px; }
+.management-member-form { display: grid; grid-template-columns: minmax(90px, 1fr) 110px auto; gap: 7px; }
+.management-member-form input, .management-member-form select { min-width: 0; padding: 8px; border: 1px solid var(--line); border-radius: 4px; background: white; font-size: 10px; }
+.management-member-form .primary { padding: 8px; font-size: 10px; }
+.management-member-list { margin-bottom: 0; }
+.users-management-layout { display: grid; grid-template-columns: minmax(260px, .75fr) minmax(350px, 1fr); align-items: start; gap: 16px; }
+.users-create-form { display: grid; gap: 12px; }
+.users-create-form .stacked-label { gap: 6px; }
+.users-create-form input { padding: 9px; border: 1px solid var(--line); border-radius: 4px; background: white; }
+.users-create-form .primary { justify-self: start; padding: 9px 13px; border-radius: 4px; }
+.management-user-list { margin: 0; }
 .app-shell {
   height: 100dvh;
   display: flex;
@@ -2951,4 +2999,24 @@ button.danger {
 .error-banner > span {
   white-space: pre-line;
   overflow-wrap: anywhere;
+}
+@media (max-width: 900px) {
+  .project-management-layout, .users-management-layout { grid-template-columns: 1fr; }
+  .management-project-list { order: 0; }
+}
+@media (max-width: 760px) {
+  .management-shell { min-height: 100dvh; height: auto; }
+  .management-header { height: auto; min-height: 66px; padding: 10px 13px; gap: 8px; flex-wrap: wrap; }
+  .management-header .brand { min-width: 105px; }
+  .management-header .management-nav { order: 3; flex-basis: 100%; }
+  .management-header .header-actions { gap: 5px; }
+  .management-header .header-actions .header-button { font-size: 10px; padding: 6px; }
+  .management-content { padding: 25px 13px 35px; }
+  .management-title h1 { font-size: 22px; }
+  .management-panel { padding: 14px; }
+  .management-project-row { grid-template-columns: 1fr; gap: 8px; }
+  .management-project-actions { flex-wrap: wrap; }
+  .management-member-form { grid-template-columns: 1fr 100px; }
+  .management-member-form .primary { grid-column: 1 / -1; justify-self: start; }
+  .management-section-heading { gap: 8px; }
 }

@@ -18,7 +18,7 @@
 
 当前实现只有 `/api/v1` 产品路由，提供项目、任务、材料目录与文件接口。不存在第二套 Project 路由或旧格式转换入口。所有项目接口都必须检查会话与项目成员权限。
 
-数据库结构版本为5，包含账号、会话、项目成员、持久任务、任务事件、步骤和统一分析记录表；`analysis_type` 当前取 `dynamics` 或 `static`。数据库结构变更是本机运行数据管理，不等于产品接口或设计数据格式版本。涉及数据库修改时，先通过项目备份工具创建并验证备份；设计快照提交仍要求 `current_version == expected_version + 1`。
+数据库结构版本为6，包含账号、会话、项目成员、持久任务、任务事件、步骤、统一分析记录和项目归档记录；`analysis_type` 当前取 `dynamics` 或 `static`。数据库结构变更是本机运行数据管理，不等于产品接口或设计数据格式版本。涉及数据库修改时，先通过项目备份工具创建并验证备份；设计快照提交仍要求 `current_version == expected_version + 1`。
 
 ## 后续契约规则
 
@@ -218,6 +218,9 @@ Project 另有 `rule_set: {rule_set_id, version, source, process, material, wall
 - `POST /api/v1/auth/setup` 仅在尚无账户时创建首位管理员；密码至少12字符。初始化时为已有项目授予该管理员 owner 权限。
 - `POST /api/v1/auth/login` 验证账号密码并返回随机会话 token；`GET /api/v1/auth/me` 返回当前账号；`POST /api/v1/auth/logout` 撤销当前会话。
 - `GET /api/v1/admin/users` 与 `POST /api/v1/admin/users` 仅管理员可用。新账户由管理员创建，初始密码至少12字符。密码使用 scrypt 摘要保存；会话库只存 token 的 SHA-256 摘要。
+- `GET /api/v1/project-management` 返回当前账号有权访问的项目，包括 `archived_at`；管理员返回全部项目。项目管理页提供成员角色分配、归档/恢复和删除。
+- `PATCH /api/v1/projects/{id}/archive`（owner/管理员）接受 `{"archived": true|false}`。归档项目从 `GET /api/v1/projects` 和工作区切换列表隐藏；直接读取仍按成员权限执行，写入需先恢复。排队/运行任务或分析期间不允许归档。
+- `DELETE /api/v1/projects/{id}`（owner/管理员）永久删除项目修订、操作、候选、成员、任务、分析和关联工程/附件文件；运行中任务或分析期间拒绝删除。文件路径必须位于私有工件目录内；响应 `artifact_cleanup_pending` 表示有文件清理失败。
 - 会话有效期12小时；浏览器仅在 `sessionStorage` 暂存 token。到期后需重新登录。默认仅 loopback 可访问；配置 `STRUCTURE_ALLOWED_ORIGINS` 后仅额外允许列出的 HTTPS Origin 及对应 Host。跨站 `Sec-Fetch-Site` 请求仍拒绝，受保护 API 仍要求自定义会话头。
 - 创建项目的账号自动成为 owner。owner 可通过 `GET/PUT/DELETE /api/v1/projects/{id}/members` 查看、添加/更新和移除成员，角色仅可分配 editor 或 viewer；owner 不可通过该入口降级或移除。管理员可访问全部项目及管理成员。
 - owner/editor 可修改项目；viewer 只能读取项目、历史、操作、任务、BOM 和工程文件。项目列表按成员过滤；无成员关系时项目接口返回404，viewer 写入返回403。Agent 配置仅管理员可读写。Agent 工具写入和 CAD 提交前重新检查发起人的项目权限，成员被移除后在途请求不能继续提交。

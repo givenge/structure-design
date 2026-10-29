@@ -4,7 +4,7 @@ import re
 import sqlite3
 
 
-DATABASE_VERSION = 5
+DATABASE_VERSION = 6
 SCHEMA_V1 = (
     "CREATE TABLE projects (id TEXT PRIMARY KEY, version INTEGER NOT NULL)",
     """CREATE TABLE versions (
@@ -69,6 +69,9 @@ SCHEMA_V4 = (
 SCHEMA_V5 = (
     "ALTER TABLE analysis_runs ADD COLUMN analysis_type TEXT NOT NULL DEFAULT 'dynamics' CHECK(analysis_type IN ('dynamics','static'))",
 )
+SCHEMA_V6 = (
+    "CREATE TABLE project_archives (project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, archived_at TEXT NOT NULL)",
+)
 
 
 def _schema_layout(db):
@@ -88,7 +91,7 @@ def matches_schema_v1(db: sqlite3.Connection) -> bool:
 
 def matches_current_schema(db: sqlite3.Connection) -> bool:
     with closing(sqlite3.connect(":memory:")) as reference:
-        for statement in (*SCHEMA_V1, *SCHEMA_V2, *SCHEMA_V3, *SCHEMA_V4, *SCHEMA_V5):
+        for statement in (*SCHEMA_V1, *SCHEMA_V2, *SCHEMA_V3, *SCHEMA_V4, *SCHEMA_V5, *SCHEMA_V6):
             reference.execute(statement)
         return _schema_layout(db) == _schema_layout(reference)
 
@@ -114,6 +117,13 @@ def matches_schema_v4(db: sqlite3.Connection) -> bool:
         return _schema_layout(db) == _schema_layout(reference)
 
 
+def matches_schema_v5(db: sqlite3.Connection) -> bool:
+    with closing(sqlite3.connect(":memory:")) as reference:
+        for statement in (*SCHEMA_V1, *SCHEMA_V2, *SCHEMA_V3, *SCHEMA_V4, *SCHEMA_V5):
+            reference.execute(statement)
+        return _schema_layout(db) == _schema_layout(reference)
+
+
 def matches_known_schema(db: sqlite3.Connection) -> bool:
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version == DATABASE_VERSION:
@@ -124,4 +134,6 @@ def matches_known_schema(db: sqlite3.Connection) -> bool:
         return matches_schema_v3(db)
     if version == 4:
         return matches_schema_v4(db)
+    if version == 5:
+        return matches_schema_v5(db)
     return version in (0, 1) and matches_schema_v1(db)

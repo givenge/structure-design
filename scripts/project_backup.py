@@ -94,7 +94,7 @@ def _database_paths(database, source_directory):
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise BackupError("Database integrity check failed")
-        if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2, 3, 4, DATABASE_VERSION):
+        if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2, 3, 4, 5, DATABASE_VERSION):
             raise BackupError("Unsupported database version; update the backup tool before continuing")
         if not matches_known_schema(db):
             raise BackupError("Unsupported database schema")

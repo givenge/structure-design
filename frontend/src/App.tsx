@@ -49,6 +49,7 @@ import {
   Move3D,
   TriangleAlert,
   UserPlus,
+  Users,
   X,
 } from "lucide-react";
 import { z } from "zod";
@@ -72,6 +73,8 @@ import {
   type StaticAnalysisRequest,
   type DrawingAnnotation,
   type Project,
+  type ProjectManagementSummary,
+  projectManagementSummarySchema,
   fdmPrintSettingsSchema,
 } from "./schema";
 import {
@@ -2525,87 +2528,215 @@ function AuthGate({
   );
 }
 
-function AccessManager({ onClose }: { onClose: () => void }) {
+type ManagementPageName = "workbench" | "projects" | "users";
+const memberSchema = z.array(z.object({ id: z.string(), username: z.string(), role: z.enum(["owner", "editor", "viewer"]) }));
+const accountSchema = z.array(z.object({ id: z.string(), username: z.string(), is_admin: z.boolean() }).passthrough());
+
+function ManagementHeader({ page, onPage }: { page: ManagementPageName; onPage: (page: ManagementPageName) => void }) {
   const state = useDesign();
-  const { project, user } = state;
-  const role = state.projects.find((item) => item.id === project?.id)?.role;
-  const canManageProject = !!user?.is_admin || role === "owner";
-  const [members, setMembers] = useState<{ id: string; username: string; role: "owner" | "editor" | "viewer" }[]>([]);
-  const [accounts, setAccounts] = useState<{ id: string; username: string; is_admin: boolean }[]>([]);
-  const [accountUsername, setAccountUsername] = useState("");
-  const [accountPassword, setAccountPassword] = useState("");
+  return <header className="app-header management-header">
+    <a className="brand" href="/" onClick={(event) => { event.preventDefault(); onPage("workbench"); }}>
+      <span className="brand-mark"><Box size={25} strokeWidth={1.6} /></span>
+      <strong>构形<span>FORM / ENGINEERING</span></strong>
+    </a>
+    <nav className="management-nav" aria-label="管理页面">
+      <button className={page === "projects" ? "active" : ""} onClick={() => onPage("projects")}><FolderOpen size={14} />项目管理</button>
+      {state.user?.is_admin && <button className={page === "users" ? "active" : ""} onClick={() => onPage("users")}><Users size={14} />用户管理</button>}
+    </nav>
+    <div className="header-actions">
+      <button className="header-button" onClick={() => onPage("workbench")}><ChevronRight size={14} />工作台</button>
+      <span className="user-chip">{state.user?.username}</span>
+      <button className="icon-button" title="退出登录" aria-label="退出登录" disabled={!!state.busy} onClick={() => void state.logout()}><LogOut size={15} /></button>
+    </div>
+  </header>;
+}
+
+function ProjectManagementPage({ onPage, onOpenProject }: {
+  onPage: (page: ManagementPageName) => void;
+  onOpenProject: (id: string) => Promise<void>;
+}) {
+  const state = useDesign();
+  const [projects, setProjects] = useState<ProjectManagementSummary[]>([]);
+  const [selectedId, setSelectedId] = useState(state.project?.id ?? "");
+  const [members, setMembers] = useState<z.infer<typeof memberSchema>>([]);
   const [memberUsername, setMemberUsername] = useState("");
   const [memberRole, setMemberRole] = useState<"editor" | "viewer">("editor");
   const [error, setError] = useState("");
-  const memberSchema = z.array(z.object({ id: z.string(), username: z.string(), role: z.enum(["owner", "editor", "viewer"]) }));
-  const accountSchema = z.array(z.object({ id: z.string(), username: z.string(), is_admin: z.boolean() }).passthrough());
-  async function reload() {
+  const [loading, setLoading] = useState(true);
+  const [workingId, setWorkingId] = useState("");
+  async function reloadProjects() {
+    setLoading(true);
     try {
-      if (user?.is_admin) setAccounts(accountSchema.parse(await request("/admin/users")));
-      if (project && canManageProject)
-        setMembers(memberSchema.parse(await request(`/projects/${encodeURIComponent(project.id)}/members`)));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "无法读取权限信息");
-    }
+      const list = z.array(projectManagementSummarySchema).parse(await request("/project-management"));
+      setProjects(list);
+      setSelectedId((current) => list.some((project) => project.id === current) ? current : list[0]?.id ?? "");
+      setError("");
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "无法读取项目列表"); }
+    finally { setLoading(false); }
   }
-  useEffect(() => { void reload(); }, [project?.id, user?.id, canManageProject]);
-  async function createAccount(event: FormEvent) {
-    event.preventDefault();
+  useEffect(() => { void reloadProjects(); }, [state.user?.id]);
+  const selectedProject = projects.find((project) => project.id === selectedId);
+  const canManageSelected = !!state.user?.is_admin || selectedProject?.role === "owner";
+  useEffect(() => {
+    let cancelled = false;
+    if (!selectedProject || !canManageSelected) { setMembers([]); return; }
+    void request(`/projects/${encodeURIComponent(selectedProject.id)}/members`)
+      .then((response) => { if (!cancelled) setMembers(memberSchema.parse(response)); })
+      .catch((cause: unknown) => { if (!cancelled) setError(cause instanceof Error ? cause.message : "无法读取项目成员"); });
+    return () => { cancelled = true; };
+  }, [selectedProject?.id, canManageSelected]);
+  const activeTask = (projectId: string) => state.activeTaskProjectId === projectId && ["queued", "running"].includes(state.taskStatus ?? "");
+  const blockedByLocalState = (projectId: string) => !!state.busy || (state.project?.id === projectId && (state.pendingChanges.length > 0 || activeTask(projectId)));
+  async function changeArchive(project: ProjectManagementSummary, archived: boolean) {
+    const action = archived ? "归档" : "恢复";
+    if (archived && !window.confirm(`归档“${project.name}”？归档后项目会从工作项目列表隐藏，可随时恢复。`)) return;
+    setWorkingId(project.id);
     try {
-      await request("/admin/users", { method: "POST", body: JSON.stringify({ username: accountUsername, password: accountPassword }) });
-      setAccountUsername(""); setAccountPassword(""); setError(""); await reload();
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "创建账户失败"); }
+      await request(`/projects/${encodeURIComponent(project.id)}/archive`, { method: "PATCH", body: JSON.stringify({ archived }) });
+      if (state.project?.id === project.id && !state.unloadProject())
+        setError(`项目已${action}，但当前工作台状态仍在使用；关闭任务或处理待保存修改后重新打开管理页。`);
+      await Promise.all([state.refreshProjects(), reloadProjects()]);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : `${action}项目失败`); }
+    finally { setWorkingId(""); }
+  }
+  async function deleteProject(project: ProjectManagementSummary) {
+    if (!window.confirm(`永久删除“${project.name}”及其全部版本、操作记录、分析结果和文件？此操作无法撤销。`)) return;
+    setWorkingId(project.id);
+    try {
+      const result = z.object({ deleted: z.literal(true), artifact_cleanup_pending: z.boolean() }).parse(
+        await request(`/projects/${encodeURIComponent(project.id)}`, { method: "DELETE" }),
+      );
+      if (state.project?.id === project.id && !state.unloadProject())
+        setError("项目已删除，但当前工作台状态仍在使用；请返回后刷新页面。");
+      if (selectedId === project.id) setSelectedId("");
+      await Promise.all([state.refreshProjects(), reloadProjects()]);
+      if (result.artifact_cleanup_pending) setError("项目已删除，但部分工程文件未能清理；请检查服务端存储权限。");
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "删除项目失败"); }
+    finally { setWorkingId(""); }
   }
   async function saveMember(event: FormEvent) {
     event.preventDefault();
-    if (!project) return;
+    if (!selectedProject) return;
     try {
-      await request(`/projects/${encodeURIComponent(project.id)}/members`, { method: "PUT", body: JSON.stringify({ username: memberUsername, role: memberRole }) });
-      setMemberUsername(""); setError(""); await reload();
+      await request(`/projects/${encodeURIComponent(selectedProject.id)}/members`, { method: "PUT", body: JSON.stringify({ username: memberUsername, role: memberRole }) });
+      setMemberUsername(""); setError("");
+      setMembers(memberSchema.parse(await request(`/projects/${encodeURIComponent(selectedProject.id)}/members`)));
     } catch (cause) { setError(cause instanceof Error ? cause.message : "更新成员失败"); }
   }
-  return (
-    <Modal title="账号与项目成员" onClose={onClose}>
-      <div className="modal-content access-manager">
-        {user?.is_admin && (
-          <>
-            <div className="section-label">管理员创建账户</div>
-            <form className="access-form" onSubmit={createAccount}>
-              <input required minLength={3} maxLength={32} aria-label="新用户名" placeholder="用户名" value={accountUsername} onChange={(event) => setAccountUsername(event.target.value)} />
-              <input required minLength={12} maxLength={256} type="password" autoComplete="new-password" aria-label="初始密码" placeholder="初始密码（至少 12 位）" value={accountPassword} onChange={(event) => setAccountPassword(event.target.value)} />
-              <button className="primary" disabled={!!state.busy}><UserPlus size={14} />创建账户</button>
-            </form>
-            <ul className="access-list">
-              {accounts.map((account) => <li key={account.id}><span>{account.username}</span><small>{account.is_admin ? "管理员" : "普通账户"}</small></li>)}
-            </ul>
-          </>
-        )}
-        {project && canManageProject && (
-          <>
-            <div className="section-label">{project.name} · 项目成员</div>
-            <form className="access-form" onSubmit={saveMember}>
-              <input required minLength={3} maxLength={32} aria-label="成员用户名" placeholder="已创建的用户名" value={memberUsername} onChange={(event) => setMemberUsername(event.target.value)} />
-              <select aria-label="项目角色" value={memberRole} onChange={(event) => setMemberRole(event.target.value as "editor" | "viewer")}>
-                <option value="editor">编辑者</option><option value="viewer">查看者</option>
-              </select>
-              <button className="primary" disabled={!!state.busy}><UserPlus size={14} />添加或更新</button>
-            </form>
-            <ul className="access-list">
-              {members.map((member) => <li key={member.id}>
-                <span>{member.username}</span><small>{member.role === "owner" ? "所有者" : member.role === "editor" ? "编辑者" : "查看者"}</small>
-                {member.role !== "owner" && <button className="text-button" aria-label={`移除 ${member.username}`} onClick={async () => {
-                  try { await request(`/projects/${encodeURIComponent(project.id)}/members/${encodeURIComponent(member.username)}`, { method: "DELETE" }); await reload(); }
-                  catch (cause) { setError(cause instanceof Error ? cause.message : "移除成员失败"); }
-                }}>移除</button>}
-              </li>)}
-            </ul>
-          </>
-        )}
-        {error && <p className="warning-text" role="alert">{error}</p>}
+  async function removeMember(username: string) {
+    if (!selectedProject) return;
+    try {
+      await request(`/projects/${encodeURIComponent(selectedProject.id)}/members/${encodeURIComponent(username)}`, { method: "DELETE" });
+      setMembers(memberSchema.parse(await request(`/projects/${encodeURIComponent(selectedProject.id)}/members`)));
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "移除成员失败"); }
+  }
+  const projectRows = (archived: boolean) => projects.filter((project) => !!project.archived_at === archived).map((project) => {
+    const canManage = !!state.user?.is_admin || project.role === "owner";
+    const blocked = blockedByLocalState(project.id);
+    return <article key={project.id} className={`management-project-row ${selectedId === project.id ? "selected" : ""}`}>
+      <button className="management-project-select" onClick={() => setSelectedId(project.id)}>
+        <strong>{project.name}</strong>
+        <span>v{project.current_version} · {project.role === "admin" ? "管理员" : project.role === "owner" ? "所有者" : project.role === "editor" ? "编辑者" : "查看者"}</span>
+      </button>
+      <div className="management-project-actions">
+        {!archived && <button className="secondary" disabled={!!state.busy} onClick={() => void onOpenProject(project.id)}>打开</button>}
+        {canManage && <button className="text-button" disabled={blocked || workingId === project.id} onClick={() => void changeArchive(project, !archived)}>
+          {archived ? <RotateCcw size={13} /> : <FolderOpen size={13} />}{archived ? "恢复" : "归档"}
+        </button>}
+        {canManage && <button className="danger" disabled={blocked || workingId === project.id} onClick={() => void deleteProject(project)}><Trash2 size={13} />删除</button>}
       </div>
-      <footer><button className="secondary" onClick={onClose}>完成</button></footer>
-    </Modal>
-  );
+    </article>;
+  });
+  return <div className="management-shell">
+    <ManagementHeader page="projects" onPage={onPage} />
+    <main className="management-content">
+      <div className="management-title"><div><span>WORKSPACE / PROJECTS</span><h1>项目管理</h1><p>管理项目成员、归档状态和项目数据。</p></div></div>
+      {error && <p className="warning-text management-error" role="alert">{error}</p>}
+      <div className="project-management-layout">
+        <section className="management-panel management-project-list">
+          <div className="management-panel-heading"><strong>项目</strong><span>{projects.length}</span></div>
+          <div className="management-project-group"><div className="management-group-label">工作项目</div>
+            {loading ? <p className="muted small">正在读取…</p> : projectRows(false)}
+            {!loading && !projects.some((project) => !project.archived_at) && <p className="muted small">没有工作项目。</p>}
+          </div>
+          <div className="management-project-group"><div className="management-group-label">已归档</div>
+            {!loading && projectRows(true)}
+            {!loading && !projects.some((project) => !!project.archived_at) && <p className="muted small">没有已归档项目。</p>}
+          </div>
+        </section>
+        <section className="management-panel management-project-details">
+          {selectedProject ? <>
+            <div className="management-panel-heading"><div><span>{selectedProject.archived_at ? "已归档项目" : "工作项目"}</span><strong>{selectedProject.name}</strong></div><span>v{selectedProject.current_version}</span></div>
+            <button className="secondary management-open-button" disabled={!!selectedProject.archived_at || !!state.busy} onClick={() => void onOpenProject(selectedProject.id)}>
+              {selectedProject.archived_at ? "请先恢复项目再打开" : "打开项目"}
+            </button>
+            <div className="management-section-heading"><strong>成员与权限</strong><span>所有者 / 编辑者 / 查看者</span></div>
+            {!canManageSelected ? <p className="muted small">只有项目所有者或管理员可以分配项目权限。</p> : <>
+              <form className="management-member-form" onSubmit={saveMember}>
+                <input required minLength={3} maxLength={32} aria-label="成员用户名" placeholder="已创建的用户名" value={memberUsername} onChange={(event) => setMemberUsername(event.target.value)} disabled={!!selectedProject.archived_at || !!state.busy} />
+                <select aria-label="项目角色" value={memberRole} onChange={(event) => setMemberRole(event.target.value as "editor" | "viewer")} disabled={!!selectedProject.archived_at || !!state.busy}>
+                  <option value="editor">编辑者</option><option value="viewer">查看者</option>
+                </select>
+                <button className="primary" disabled={!!selectedProject.archived_at || !!state.busy}><UserPlus size={14} />添加或更新</button>
+              </form>
+              <ul className="access-list management-member-list">{members.map((member) => <li key={member.id}>
+                <span>{member.username}</span><small>{member.role === "owner" ? "所有者" : member.role === "editor" ? "编辑者" : "查看者"}</small>
+                {member.role !== "owner" && <button className="text-button" disabled={!!selectedProject.archived_at || !!state.busy} onClick={() => void removeMember(member.username)}>移除</button>}
+              </li>)}</ul>
+              {!!selectedProject.archived_at && <p className="muted small">恢复项目后可调整成员权限。</p>}
+            </>}
+          </> : <p className="muted small">选择一个项目查看成员权限。</p>}
+        </section>
+      </div>
+    </main>
+  </div>;
+}
+
+function UserManagementPage({ onPage }: { onPage: (page: ManagementPageName) => void }) {
+  const state = useDesign();
+  const [accounts, setAccounts] = useState<{ id: string; username: string; is_admin: boolean }[]>([]);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  async function reload() {
+    setLoading(true);
+    try { setAccounts(accountSchema.parse(await request("/admin/users"))); setError(""); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "无法读取用户列表"); }
+    finally { setLoading(false); }
+  }
+  useEffect(() => { void reload(); }, [state.user?.id]);
+  async function createAccount(event: FormEvent) {
+    event.preventDefault();
+    try {
+      await request("/admin/users", { method: "POST", body: JSON.stringify({ username, password }) });
+      setUsername(""); setPassword(""); await reload();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "创建账户失败"); }
+  }
+  return <div className="management-shell">
+    <ManagementHeader page="users" onPage={onPage} />
+    <main className="management-content users-management-content">
+      <div className="management-title"><div><span>ADMINISTRATION / ACCOUNTS</span><h1>用户管理</h1><p>创建登录账户；项目访问权限在项目管理中分配。</p></div></div>
+      {error && <p className="warning-text management-error" role="alert">{error}</p>}
+      <div className="users-management-layout">
+        <section className="management-panel users-create-panel">
+          <div className="management-panel-heading"><strong>创建账户</strong></div>
+          <form className="users-create-form" onSubmit={createAccount}>
+            <label className="stacked-label">用户名<input required minLength={3} maxLength={32} value={username} onChange={(event) => setUsername(event.target.value)} /></label>
+            <label className="stacked-label">初始密码<input required minLength={12} maxLength={256} type="password" autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
+            <p className="muted small">密码至少 12 位。用户创建后，需在项目管理中授予项目角色。</p>
+            <button className="primary" disabled={!!state.busy}><UserPlus size={14} />创建账户</button>
+          </form>
+        </section>
+        <section className="management-panel users-list-panel">
+          <div className="management-panel-heading"><strong>账户</strong><span>{accounts.length}</span></div>
+          {loading ? <p className="muted small">正在读取…</p> : <ul className="access-list management-user-list">
+            {accounts.map((account) => <li key={account.id}><span>{account.username}</span><small>{account.is_admin ? "管理员" : "普通账户"}</small></li>)}
+          </ul>}
+        </section>
+      </div>
+    </main>
+  </div>;
 }
 function DrawingAnnotationsDialog({ project, topologySelection, onClose }: {
   project: Project; topologySelection: TopologySelection | null; onClose: () => void;
@@ -2871,6 +3002,7 @@ function DrawingAnnotationsDialog({ project, topologySelection, onClose }: {
 export default function App() {
   const state = useDesign();
   const { project, busy, selected, hidden } = state;
+  const [page, setPage] = useState<ManagementPageName>("workbench");
   const pendingCount = state.pendingChanges.length;
   const pendingConflict = pendingCount > 0 && (state.pendingProjectId !== project?.id
     || state.pendingBaseVersion !== project?.current_version);
@@ -2886,7 +3018,7 @@ export default function App() {
   const dockRef = useRef<HTMLElement>(null);
   const dockDrag = useRef<{ pointerId: number; startY: number; startHeight: number } | null>(null);
   const [dialog, setDialog] = useState<
-      "new" | "add" | "step" | "json" | "history" | "candidates" | "spec" | "brief" | "agent" | "access" | "drawing" | null
+      "new" | "add" | "step" | "json" | "history" | "candidates" | "spec" | "brief" | "agent" | "drawing" | null
     >(null),
     [exportOpen, setExportOpen] = useState(false),
     [drawingTolerance, setDrawingTolerance] = useState(""),
@@ -3039,7 +3171,6 @@ export default function App() {
     setAttachmentError("");
   }
   const currentRole = state.projects.find((item) => item.id === project?.id)?.role;
-  const canManageProject = !!state.user?.is_admin || currentRole === "owner";
   const canEditProject = !!state.user?.is_admin || currentRole === "owner" || currentRole === "editor";
   const activeTaskHere = !!state.activeTaskId && state.activeTaskProjectId === project?.id;
   const taskStatusLabel = state.taskStatus === "queued" ? "排队中"
@@ -3079,6 +3210,11 @@ export default function App() {
   if (!state.user)
     return <AuthGate setupRequired={state.setupRequired} connected={state.connected} busy={!!busy}
       error={state.error} onSubmit={state.authenticate} />;
+  if (page === "projects") return <ProjectManagementPage onPage={setPage} onOpenProject={async (id) => {
+    await state.load(id);
+    if (useDesign.getState().project?.id === id) setPage("workbench");
+  }} />;
+  if (page === "users" && state.user.is_admin) return <UserManagementPage onPage={setPage} />;
   return (
     <div className="app-shell">
       <header className="app-header">
@@ -3155,11 +3291,8 @@ export default function App() {
             onClick={() => setDialog("json")}>
             <FileJson size={14} />导入 JSON
           </button>
-          {canManageProject && (
-            <button className="header-button" disabled={!!busy} onClick={() => setDialog("access")}>
-              <UserPlus size={14} />权限
-            </button>
-          )}
+          <button className="header-button" disabled={!!busy} onClick={() => setPage("projects")}><FolderOpen size={14} />项目管理</button>
+          {state.user.is_admin && <button className="header-button" disabled={!!busy} onClick={() => setPage("users")}><Users size={14} />用户管理</button>}
           <span className="user-chip">{state.user.username}</span>
           <button className="icon-button" title="退出登录" aria-label="退出登录" disabled={!!busy} onClick={() => void state.logout()}>
             <LogOut size={15} />
@@ -4030,7 +4163,6 @@ export default function App() {
       {dialog === "agent" && (
         <AgentConfig onClose={() => setDialog(null)} onMode={setAgentMode} />
       )}
-      {dialog === "access" && <AccessManager onClose={() => setDialog(null)} />}
       {dialog === "drawing" && project && <DrawingAnnotationsDialog project={project} topologySelection={selectedTopology}
         onClose={() => setDialog(null)} />}
     </div>

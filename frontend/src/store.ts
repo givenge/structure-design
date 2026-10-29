@@ -43,6 +43,8 @@ type Store = {
   operations: Operation[];
   project: Project | null;
   projects: z.infer<typeof summarySchema>[];
+  refreshProjects: () => Promise<void>;
+  unloadProject: () => boolean;
   versions: Version[];
   selected: string | null;
   hidden: string[];
@@ -424,6 +426,19 @@ export const useDesign = create<Store>((set, get) => {
       } finally {
         set({ busy: null });
       }
+    },
+    refreshProjects: async () => {
+      set({ projects: z.array(summarySchema).parse(await request("/projects")) });
+    },
+    unloadProject: () => {
+      const current = get();
+      if (current.busy || current.pendingChanges.length || ["queued", "running"].includes(current.taskStatus ?? "")) return false;
+      set({ project: null, versions: [], operations: [], selected: null, hidden: [], optimization: null,
+        analysisRun: null, staticAnalysisRun: null, staticField: null, chat: [], activeTaskId: null,
+        activeTaskProjectId: null, taskStatus: null, taskStage: null, taskCancelRequested: false,
+        taskPauseRequested: false, pendingProjectId: null, pendingBaseVersion: null, pendingIdempotencyKey: null,
+        undoStack: [], redoStack: [] });
+      return true;
     },
     authenticate: async (username, password) => {
       if (get().busy) return;

@@ -54,7 +54,7 @@ def test_version_one_database_can_be_backed_up_before_account_migration(tmp_path
     store = Store(restored)
     assert store.load(project.id).current_version == 7
     with store.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
 
 
 @pytest.mark.integration

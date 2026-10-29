@@ -81,6 +81,10 @@ class ProjectMemberRequest(StrictModel):
     role: Literal["editor", "viewer"]
 
 
+class ProjectArchiveRequest(StrictModel):
+    archived: bool
+
+
 def _remote_access_allowlist() -> tuple[set[str], set[str]]:
     origins, hosts = set(), set()
     for value in os.environ.get("STRUCTURE_ALLOWED_ORIGINS", "").split(","):
@@ -148,12 +152,16 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
 
     def require_project_access(project_id: str, user: dict, *, write=False, owner=False):
         if user["is_admin"]:
+            if write and store.project_archived(project_id):
+                raise DesignError("project_archived", "项目已归档；请先恢复后修改", 409)
             return "admin"
         role = store.project_role(project_id, user["id"])
         if role is None:
             raise DesignError("project_forbidden", "没有此项目的访问权限", 404)
         if owner and role != "owner":
             raise DesignError("owner_required", "只有项目所有者可以管理成员", 403)
+        if write and store.project_archived(project_id):
+            raise DesignError("project_archived", "项目已归档；请先恢复后修改", 409)
         if write and role == "viewer":
             raise DesignError("read_only", "当前项目角色只有查看权限", 403)
         return role
@@ -214,6 +222,20 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
     @app.get("/api/v1/projects")
     async def projects(user: dict = Depends(current_user)):
         return store.list_projects_for(user["id"], user["is_admin"], "1.0")
+
+    @app.get("/api/v1/project-management")
+    async def project_management(user: dict = Depends(current_user)):
+        return store.list_project_management_for(user["id"], user["is_admin"])
+
+    @app.patch("/api/v1/projects/{project_id}/archive")
+    async def archive_project(project_id: str, body: ProjectArchiveRequest, user: dict = Depends(current_user)):
+        require_project_access(project_id, user, owner=True)
+        return store.set_project_archived(project_id, body.archived)
+
+    @app.delete("/api/v1/projects/{project_id}")
+    async def delete_project(project_id: str, user: dict = Depends(current_user)):
+        require_project_access(project_id, user, owner=True)
+        return store.delete_project(project_id)
 
     @app.get("/api/v1/catalog/materials")
     async def materials(user: dict = Depends(current_user)):
@@ -488,12 +510,12 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
 
     @app.put("/api/v1/projects/{project_id}/members")
     async def set_member(project_id: str, body: ProjectMemberRequest, user: dict = Depends(current_user)):
-        require_project_access(project_id, user, owner=True)
+        require_project_access(project_id, user, write=True, owner=True)
         return store.set_project_member(project_id, body.username, body.role)
 
     @app.delete("/api/v1/projects/{project_id}/members/{username}")
     async def remove_member(project_id: str, username: str, user: dict = Depends(current_user)):
-        require_project_access(project_id, user, owner=True)
+        require_project_access(project_id, user, write=True, owner=True)
         return store.remove_project_member(project_id, username)
 
     @app.get("/api/v1/projects/{project_id}/bom")

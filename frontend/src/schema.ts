@@ -735,6 +735,11 @@ export const summarySchema = z.object({
   created_at: z.string().optional(),
   role: z.enum(["admin", "owner", "editor", "viewer"]).optional(),
 });
+export const projectManagementSummarySchema = summarySchema.extend({
+  role: z.enum(["admin", "owner", "editor", "viewer"]),
+  archived_at: z.string().nullable(),
+});
+export type ProjectManagementSummary = z.infer<typeof projectManagementSummarySchema>;
 export const versionSchema = z.object({
   version: z.number().int(),
   created_at: z.string(),

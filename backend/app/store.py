@@ -1,12 +1,15 @@
 import json
 import re
+import shutil
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from .database import DATABASE_VERSION, SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, matches_current_schema, matches_schema_v1, matches_schema_v2, matches_schema_v3, matches_schema_v4
+from .database import (DATABASE_VERSION, SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
+                       matches_current_schema, matches_schema_v1, matches_schema_v2, matches_schema_v3,
+                       matches_schema_v4, matches_schema_v5)
 from .artifact_files import file_record, snapshot_files
 from .domain import Project, now
 
@@ -34,6 +37,8 @@ def _migrate_database(db):
                 db.execute(statement)
             for statement in SCHEMA_V5:
                 db.execute(statement)
+            for statement in SCHEMA_V6:
+                db.execute(statement)
             db.execute(f"PRAGMA user_version={DATABASE_VERSION}")
             return
         if version == 3:
@@ -43,12 +48,23 @@ def _migrate_database(db):
                 db.execute(statement)
             for statement in SCHEMA_V5:
                 db.execute(statement)
+            for statement in SCHEMA_V6:
+                db.execute(statement)
             db.execute(f"PRAGMA user_version={DATABASE_VERSION}")
             return
         if version == 4:
             if not matches_schema_v4(db):
                 raise DesignError("invalid_database_schema", "数据库结构与已知版本不匹配；未执行迁移", 500)
             for statement in SCHEMA_V5:
+                db.execute(statement)
+            for statement in SCHEMA_V6:
+                db.execute(statement)
+            db.execute(f"PRAGMA user_version={DATABASE_VERSION}")
+            return
+        if version == 5:
+            if not matches_schema_v5(db):
+                raise DesignError("invalid_database_schema", "数据库结构与已知版本不匹配；未执行迁移", 500)
+            for statement in SCHEMA_V6:
                 db.execute(statement)
             db.execute(f"PRAGMA user_version={DATABASE_VERSION}")
             return
@@ -68,6 +84,8 @@ def _migrate_database(db):
         for statement in SCHEMA_V4:
             db.execute(statement)
         for statement in SCHEMA_V5:
+            db.execute(statement)
+        for statement in SCHEMA_V6:
             db.execute(statement)
         db.execute(f"PRAGMA user_version={DATABASE_VERSION}")
 
@@ -175,6 +193,10 @@ class Store:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if expected_version:
+                if not db.execute("SELECT 1 FROM projects WHERE id=?", (project.id,)).fetchone():
+                    raise DesignError("not_found", "项目不存在", 404)
+                if db.execute("SELECT 1 FROM project_archives WHERE project_id=?", (project.id,)).fetchone():
+                    raise DesignError("project_archived", "项目已归档；请先恢复后修改", 409)
                 active = db.execute("SELECT id FROM design_tasks WHERE project_id=? AND status IN ('queued','running')", (project.id,)).fetchone()
                 task_id = task_context[0] if task_context else None
                 if active and (task_id is None or active[0] != task_id):
@@ -248,6 +270,8 @@ class Store:
             project = db.execute("SELECT version FROM projects WHERE id=?", (project_id,)).fetchone()
             if project is None:
                 raise DesignError("not_found", "项目不存在", 404)
+            if db.execute("SELECT 1 FROM project_archives WHERE project_id=?", (project_id,)).fetchone():
+                raise DesignError("project_archived", "项目已归档；请先恢复后修改", 409)
             user = db.execute("SELECT is_admin FROM users WHERE id=?", (user_id,)).fetchone()
             if not user or (not user[0] and db.execute("SELECT 1 FROM project_members WHERE project_id=? AND user_id=? AND role IN ('owner','editor')", (project_id, user_id)).fetchone() is None):
                 raise DesignError("read_only", "当前用户没有项目写入权限", 403)
@@ -467,15 +491,107 @@ class Store:
     def list_projects_for(self, user_id: str, is_admin: bool, schema_version: str | None = None):
         with self.connect() as db:
             if is_admin:
-                rows = db.execute("SELECT v.data, 'admin' FROM projects p JOIN versions v ON p.id=v.project_id AND p.version=v.version ORDER BY v.created_at DESC").fetchall()
+                rows = db.execute("SELECT v.data, 'admin' FROM projects p JOIN versions v ON p.id=v.project_id AND p.version=v.version WHERE NOT EXISTS (SELECT 1 FROM project_archives a WHERE a.project_id=p.id) ORDER BY v.created_at DESC").fetchall()
             else:
-                rows = db.execute("SELECT v.data,m.role FROM project_members m JOIN projects p ON p.id=m.project_id JOIN versions v ON p.id=v.project_id AND p.version=v.version WHERE m.user_id=? ORDER BY v.created_at DESC", (user_id,)).fetchall()
+                rows = db.execute("SELECT v.data,m.role FROM project_members m JOIN projects p ON p.id=m.project_id JOIN versions v ON p.id=v.project_id AND p.version=v.version WHERE m.user_id=? AND NOT EXISTS (SELECT 1 FROM project_archives a WHERE a.project_id=p.id) ORDER BY v.created_at DESC", (user_id,)).fetchall()
         result = []
         for raw, role in rows:
             snapshot = json.loads(raw)
             if schema_version is None or snapshot.get("schema_version") == schema_version:
                 result.append({**{key: value for key, value in snapshot.items() if key in ("id", "name", "current_version", "created_at", "status", "units")}, "role": role})
         return result
+
+    def list_project_management_for(self, user_id: str, is_admin: bool):
+        with self.connect() as db:
+            if is_admin:
+                rows = db.execute("SELECT v.data,'admin',a.archived_at FROM projects p JOIN versions v ON p.id=v.project_id AND p.version=v.version LEFT JOIN project_archives a ON a.project_id=p.id ORDER BY v.created_at DESC").fetchall()
+            else:
+                rows = db.execute("SELECT v.data,m.role,a.archived_at FROM project_members m JOIN projects p ON p.id=m.project_id JOIN versions v ON p.id=v.project_id AND p.version=v.version LEFT JOIN project_archives a ON a.project_id=p.id WHERE m.user_id=? ORDER BY v.created_at DESC", (user_id,)).fetchall()
+        result = []
+        for raw, role, archived_at in rows:
+            snapshot = json.loads(raw)
+            if snapshot.get("schema_version") == "1.0":
+                result.append({**{key: value for key, value in snapshot.items()
+                                  if key in ("id", "name", "current_version", "created_at")},
+                               "role": role, "archived_at": archived_at})
+        return result
+
+    def set_project_archived(self, project_id: str, archived: bool):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                raise DesignError("not_found", "项目不存在", 404)
+            if archived:
+                if (db.execute("SELECT 1 FROM design_tasks WHERE project_id=? AND status IN ('queued','running')", (project_id,)).fetchone()
+                        or db.execute("SELECT 1 FROM analysis_runs WHERE project_id=? AND status='running'", (project_id,)).fetchone()):
+                    raise DesignError("project_busy", "项目有任务或分析正在运行；完成或取消后再归档", 409)
+                row = db.execute("SELECT archived_at FROM project_archives WHERE project_id=?", (project_id,)).fetchone()
+                archived_at = row[0] if row else now()
+                db.execute("INSERT INTO project_archives VALUES (?,?) ON CONFLICT(project_id) DO NOTHING", (project_id, archived_at))
+            else:
+                db.execute("DELETE FROM project_archives WHERE project_id=?", (project_id,))
+                archived_at = None
+        return {"archived": archived, "archived_at": archived_at}
+
+    def delete_project(self, project_id: str):
+        artifact_root = self.artifacts.resolve()
+        if self.artifacts.is_symlink():
+            raise DesignError("invalid_artifact", "工程文件根目录路径无效", 500)
+        analysis_root = self.artifacts / "analyses"
+        if analysis_root.is_symlink() or analysis_root.resolve().parent != artifact_root:
+            raise DesignError("invalid_artifact", "项目分析文件根目录路径无效", 500)
+        artifact_dirs, analysis_dirs, attachment_ids = set(), set(), set()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                raise DesignError("not_found", "项目不存在", 404)
+            if (db.execute("SELECT 1 FROM design_tasks WHERE project_id=? AND status IN ('queued','running')", (project_id,)).fetchone()
+                    or db.execute("SELECT 1 FROM analysis_runs WHERE project_id=? AND status='running'", (project_id,)).fetchone()):
+                raise DesignError("project_busy", "项目有任务或分析正在运行；完成或取消后再删除", 409)
+            for (raw_path,) in db.execute("SELECT artifact_dir FROM versions WHERE project_id=?", (project_id,)):
+                if not isinstance(raw_path, str) or not Path(raw_path).is_absolute():
+                    raise DesignError("invalid_artifact", "项目工程文件路径无效；未删除项目", 500)
+                path = Path(raw_path)
+                resolved = path.resolve()
+                if (path != resolved or path.is_symlink() or resolved == artifact_root or not resolved.is_relative_to(artifact_root)
+                        or resolved.parent != artifact_root):
+                    raise DesignError("invalid_artifact", "项目工程文件路径超出私有存储目录；未删除项目", 500)
+                if not db.execute("SELECT 1 FROM versions WHERE project_id<>? AND artifact_dir=? LIMIT 1", (project_id, raw_path)).fetchone():
+                    artifact_dirs.add(resolved)
+            for (run_id,) in db.execute("SELECT id FROM analysis_runs WHERE project_id=?", (project_id,)):
+                if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f-]{36}", run_id):
+                    raise DesignError("invalid_artifact", "项目分析文件标识无效；未删除项目", 500)
+                path = self.artifacts / "analyses" / run_id
+                resolved = path.resolve()
+                if (path.is_symlink() or resolved == artifact_root or not resolved.is_relative_to(artifact_root)
+                        or resolved.parent != analysis_root.resolve()):
+                    raise DesignError("invalid_artifact", "项目分析文件路径无效；未删除项目", 500)
+                analysis_dirs.add(resolved)
+            for (payload,) in db.execute("SELECT payload_json FROM design_tasks WHERE project_id=?", (project_id,)):
+                try:
+                    bundle_id = json.loads(payload).get("attachment_bundle_id")
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                if isinstance(bundle_id, str) and re.fullmatch(r"[0-9a-f]{32}", bundle_id):
+                    attachment_ids.add(bundle_id)
+            db.execute("DELETE FROM optimization_runs WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM operations WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM versions WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+        cleanup_pending = False
+        for directory in artifact_dirs | analysis_dirs:
+            try:
+                shutil.rmtree(directory)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                cleanup_pending = True
+        if attachment_ids:
+            from .attachments import remove_attachment_bundle
+            for bundle_id in attachment_ids:
+                remove_attachment_bundle(self.directory, bundle_id)
+                cleanup_pending |= (self.directory / "agent-attachments" / bundle_id).exists()
+        return {"deleted": True, "artifact_cleanup_pending": cleanup_pending}
 
     def create_initial_admin(self, username: str, password_hash: str):
         from .domain import now
@@ -540,6 +656,12 @@ class Store:
             row = db.execute("SELECT role FROM project_members WHERE project_id=? AND user_id=?", (project_id, user_id)).fetchone()
         return row[0] if row else None
 
+    def project_archived(self, project_id: str):
+        with self.connect() as db:
+            if not db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                raise DesignError("not_found", "项目不存在", 404)
+            return db.execute("SELECT 1 FROM project_archives WHERE project_id=?", (project_id,)).fetchone() is not None
+
     def can_write_project(self, project_id: str, user_id: str):
         user = self.user_by_id(user_id)
         if user is None:
@@ -557,6 +679,8 @@ class Store:
     def set_project_member(self, project_id: str, username: str, role: str):
         self.load_raw(project_id)
         with self.connect() as db:
+            if db.execute("SELECT 1 FROM project_archives WHERE project_id=?", (project_id,)).fetchone():
+                raise DesignError("project_archived", "项目已归档；请先恢复后调整权限", 409)
             user = db.execute("SELECT id FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone()
             if not user:
                 raise DesignError("user_not_found", "用户不存在", 404)
@@ -569,6 +693,8 @@ class Store:
     def remove_project_member(self, project_id: str, username: str):
         self.load_raw(project_id)
         with self.connect() as db:
+            if db.execute("SELECT 1 FROM project_archives WHERE project_id=?", (project_id,)).fetchone():
+                raise DesignError("project_archived", "项目已归档；请先恢复后调整权限", 409)
             row = db.execute("SELECT u.id,m.role FROM project_members m JOIN users u ON u.id=m.user_id WHERE m.project_id=? AND u.username=? COLLATE NOCASE", (project_id, username)).fetchone()
             if not row:
                 raise DesignError("member_not_found", "项目成员不存在", 404)
@@ -677,6 +803,8 @@ class Store:
             project = db.execute("SELECT version FROM projects WHERE id=?", (run["project_id"],)).fetchone()
             if project is None:
                 raise DesignError("not_found", "项目不存在", 404)
+            if db.execute("SELECT 1 FROM project_archives WHERE project_id=?", (run["project_id"],)).fetchone():
+                raise DesignError("project_archived", "项目已归档；请先恢复后运行分析", 409)
             user = db.execute("SELECT is_admin FROM users WHERE id=?", (user_id,)).fetchone()
             if not user or (not user[0] and db.execute(
                     "SELECT 1 FROM project_members WHERE project_id=? AND user_id=? AND role IN ('owner','editor')",
