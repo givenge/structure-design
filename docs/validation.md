@@ -10,7 +10,12 @@
 
 - 首轮 Actions `40840616915` 的后端套件 **515 passed /2 failed /958.76s**。两项是同一个 sweep/loft 参数化用例：新增 `operation=add` 后尺寸表包含新参数，旧断言未更新；参数模型还会为可选 `target_feature_id` 序列化空字符串，工程图因此多了一条空白行。
 - `_drawing_schedules` 现在略过 `None`/空字符串参数，保留明确的 `operation=add`；用例同时断言操作行存在、空目标行不出现。定向命令 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing_sources.py::test_real_sweep_and_loft_details_bind_final_step_and_complete_sources` → **2 passed /1 弃用提醒 /34.92s**；`py_compile` 和 `git diff --check` 通过。
-- 首轮 CI 未运行 solver、前端、构建或浏览器步骤。修正提交尚未推送，等待相关 CI 后再部署 ARM；预部署备份 `/home/ubuntu/structure-design-backups/pre-cad-ci-20261029-5c899c9` 已验证（56 文件，目录0700），正式服务仍运行旧版本。
+- 首轮 CI 在后端失败后未运行 solver、前端、构建或浏览器步骤。修正提交 `31a7b0b` 已推送；后端相关回归通过，但浏览器步骤超出120秒限制（见下一节）。预部署备份 `/home/ubuntu/structure-design-backups/pre-cad-ci-20261029-5c899c9` 已验证（56 文件，目录0700），正式服务仍运行旧版本。
+
+## 2026-10-29：提高慢速 CI 环境的浏览器流程时限
+
+- 提交 `31a7b0b` 的后端工程图/STEP 回归通过；浏览器关键流程在 GitHub runner 的总时限120秒处超时，日志显示执行到草图编辑检查，未得到交互断言失败。相同提交本地 `cd frontend && npm run test:e2e -- --grep 'first-run admin creates a CAD project and downloads STEP and PDF'` → **1 passed /55.7s**。
+- 将 Playwright 单用例总时限从120秒提高至300秒，`expect` 单步时限维持60秒。改后本地重复 `npm run test:e2e -- --grep 'first-run admin creates a CAD project and downloads STEP and PDF'` → **1 passed /59.5s**；该配置变更待推送及 Actions 复验，ARM 部署尚未执行。
 
 ## 2026-10-29：GitHub Actions 数据库版本断言修复
 

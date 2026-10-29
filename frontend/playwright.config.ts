@@ -16,7 +16,7 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   reporter: "list",
-  timeout: 120_000,
+  timeout: 300_000,
   expect: { timeout: 60_000 },
   use: {
     baseURL: "http://127.0.0.1:5173",
