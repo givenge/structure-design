@@ -225,6 +225,7 @@ def test_agent_can_use_the_full_tool_budget_across_model_turns(monkeypatch, tmp_
     assert "读取完成。" in result["messages"]
     assert not any("轮数限制" in message for message in result["messages"])
     assert "最多16轮、16次工具调用" in requests[0]["messages"][0]["content"]
+    assert "后续特征若需位于布尔结果之后，同时依赖布尔结果和该根体" in requests[0]["messages"][0]["content"]
 
 
 def test_agent_returns_bounded_geometry_diagnostics_to_model(monkeypatch, tmp_path):
