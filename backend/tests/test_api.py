@@ -192,6 +192,75 @@ def test_provider_tool_calls_execute_same_validated_service(monkeypatch, tmp_pat
     assert service.store.load(project.id).history[-1]["actor"] == "ai"
 
 
+def test_agent_repairs_sketch_tool_arguments_from_safe_validation_feedback(monkeypatch, tmp_path):
+    store = Store(tmp_path)
+    owner = store.create_initial_admin("sketch-owner", "test-hash")
+    service = DesignService(store, build=fake_geometry)
+    project = asyncio.run(service.create(name="草图参数反馈", owner_id=owner["id"], template_id="blank"))
+    task = store.create_task(project.id, owner["id"], project.current_version,
+                             {"message": "创建主管草图", "attempt": 0}, conversation=[])
+    worker_id = "sketch-worker"
+    store.claim_task(worker_id)
+    update_config(tmp_path, ConfigPatch(mode="openai_compatible", model="test-model",
+                                        base_url="https://model.example/v1"))
+    requests = []
+    reads = ("get_capabilities", "get_design_brief", "get_design_spec", "list_features",
+             "inspect_geometry", "run_manufacturing_checks", "list_sketches")
+
+    def sketch_with_radius(radius):
+        return {"sketch_id": "tee_profile", "name": "主管截面", "plane": "YZ",
+                "entities": [{"entity_id": "outer", "type": "circle", "center": [0, 0],
+                              "radius": radius}]}
+
+    class Reply:
+        def __init__(self, message): self.message = message
+        def raise_for_status(self): pass
+        def json(self): return {"choices": [{"message": self.message}]}
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def post(self, url, headers, json):
+            requests.append(json)
+            if len(requests) == 1:
+                calls = [{"id": f"read-{name}", "type": "function", "function": {"name": name, "arguments": "{}"}}
+                         for name in reads]
+                return Reply({"role": "assistant", "content": None, "tool_calls": calls})
+            if len(requests) == 2:
+                sketch = sketch_with_radius("not-a-number")
+                return Reply({"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "bad-sketch", "type": "function", "function": {
+                        "name": "create_sketch", "arguments": json_dumps({"sketch": sketch})}}]})
+            if len(requests) == 3:
+                feedback = requests[-1]["messages"][-1]["content"]
+                assert "sketch.entities.0.circle.radius" in feedback
+                assert "not-a-number" not in feedback
+                sketch = sketch_with_radius(8)
+                return Reply({"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "fixed-sketch", "type": "function", "function": {
+                        "name": "create_sketch", "arguments": json_dumps({"sketch": sketch})}}]})
+            return Reply({"role": "assistant", "content": "草图已创建。"})
+
+    def json_dumps(value):
+        return json.dumps(value, ensure_ascii=False)
+
+    monkeypatch.setattr("app.agent.httpx.AsyncClient", Client)
+    result = asyncio.run(run_agent(service, project.id, project.current_version, "创建主管草图",
+                                   user_id=owner["id"], task_id=task["id"], worker_id=worker_id,
+                                   conversation_state=task["conversation"]))
+    assert result["project"]["current_version"] == 2
+    assert result["project"]["sketches"][0]["sketch_id"] == "tee_profile"
+    assert [call["status"] for call in result["tool_calls"] if call["tool"] == "create_sketch"] == ["failed", "success"]
+    with store.connect() as db:
+        failed_step = db.execute("SELECT error_json FROM task_steps WHERE task_id=? AND step_key=?",
+                                 (task["id"], "0:bad-sketch")).fetchone()
+    assert "sketch.entities.0.circle.radius" in failed_step[0]
+    assert "not-a-number" not in failed_step[0]
+    assert store.finish_task(task["id"], worker_id, "completed", result=result)
+    asyncio.run(service.close())
+
+
 def test_provider_can_remove_only_component_explicitly_excluded_in_chat(monkeypatch, tmp_path):
     service = DesignService(Store(tmp_path), build=fake_geometry)
     project = asyncio.run(service.create())

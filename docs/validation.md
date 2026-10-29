@@ -1,5 +1,12 @@
 # 本轮验证记录
 
+## 2026-10-29：ARM 三通 Agent 草图工具故障的本地修复（ARM复测待执行）
+
+- ARM 实测项目 `DN15 双卡压等径三通（Agent 测试）` v5 的规格更新成功，但远程 Agent 写入初始草图时只收到泛化 `invalid_tool_arguments`。本地复现确认两项状态校验阻止该流程：空白项目在无 solid feature 时拒绝保存草图；草图-only 的 `geometry=null` 修订又被 `Store.load` 按缺少求解报告判为快照损坏。Agent 把 Pydantic 校验错误压成通用文本，也无法让模型定位错误。
+- 修复：无实体空白项目允许存放草图；只有该合法 sketch-only 状态下不要求 B-rep sketch report；Provider Agent 收到最多8条字段路径/校验消息，错误输入值、context 和 URL 不会包含在反馈中。新增持久任务回归：先提交非法 circle radius，检查反馈含 `sketch.entities.0.circle.radius` 且不含原值，再让模型修正并写入，确认 v2 加载及失败步骤审计数据一致。
+- 验证：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py backend/tests/test_requirements.py backend/tests/test_sketch.py backend/tests/test_sketch_features.py` → **73 passed /177.63s**；`git diff --check` 通过。未改前端或数据库 schema。
+- ARM 仍运行 `74a3aa7`，服务 active，health HTTP 200；现有 v5 测试项目保留、特征树为空。修复尚未推送/部署，因此不据本地结果声称三通建模完成。下一步推送、部署后，在该项目复跑远程 Agent，并核实草图、OCCT 实体、同版检查及 STEP 导出。
+
 ## 2026-10-29：GitHub CI 按改动范围选择回归套件
 
 - 新增变更分类器与单一聚合 `test` job：文档变更跳过代码套件；后端测试文件只跑对应模块，公共夹具/共享领域代码跑完整后端；后端应用源文件还跑浏览器关键流程；solver-only 只跑 solver 基线；前端变更跑 Vitest、生产构建和浏览器流程；仅 E2E 变更跑浏览器流程。工作流、依赖/测试脚本、未知根配置及手动 `workflow_dispatch` 仍执行完整回归。保留名为 `test` 的汇总状态，供现有 branch protection 使用。

@@ -7,7 +7,7 @@ from typing import Literal
 from urllib.parse import urlparse
 
 import httpx
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationError, model_validator
 
 from .attachments import load_attachment_bundle
 from .domain import StrictModel
@@ -17,9 +17,23 @@ from .store import DesignError
 MAX_AGENT_TURNS = 8
 MAX_TOOL_CALLS = 16
 MAX_REPAIR_ATTEMPTS = 3
+MAX_TOOL_VALIDATION_ERRORS = 8
 DESIGN_SKILL = (
     Path(__file__).resolve().parents[2] / "skills" / "mechanical-product-design" / "SKILL.md"
 ).read_text(encoding="utf-8")
+
+
+def _tool_validation_message(error: ValidationError) -> str:
+    errors = error.errors(include_context=False, include_input=False, include_url=False)
+    details = [
+        f"{'.'.join(map(str, item['loc'])) or '<root>'}: {' '.join(item['msg'].split())[:160]}"
+        for item in errors[:MAX_TOOL_VALIDATION_ERRORS]
+    ]
+    if len(errors) > MAX_TOOL_VALIDATION_ERRORS:
+        details.append(f"另有 {len(errors) - MAX_TOOL_VALIDATION_ERRORS} 项字段错误")
+    return "工具参数无效；未应用该调用。" + (" 请按字段校验信息修正：" + "；".join(details) if details else "")
+
+
 REQUIRED_READS = {"get_capabilities", "get_design_brief", "get_design_spec", "list_features", "inspect_geometry", "run_manufacturing_checks"}
 READ_TOOLS = REQUIRED_READS | {"list_sketches", "list_assembly", "compare_candidates"}
 WRITE_TOOLS = {"update_design_spec", "update_design_brief", "create_sketch", "update_sketch", "create_feature",
@@ -203,9 +217,12 @@ async def run_agent(service, project_id, expected_version, message, resume=False
     async def invoke(name, arguments, step_key=None):
         nonlocal project
         if not task_id:
-            project, result = await service.tool(project_id, name, project.current_version, arguments,
-                                                 actor="ai", actor_user_id=user_id,
-                                                 ai_authorized_component_deletions=authorized_component_deletions)
+            try:
+                project, result = await service.tool(project_id, name, project.current_version, arguments,
+                                                     actor="ai", actor_user_id=user_id,
+                                                     ai_authorized_component_deletions=authorized_component_deletions)
+            except ValidationError as exc:
+                raise DesignError("invalid_tool_arguments", _tool_validation_message(exc)) from None
         else:
             durable_step_key = f"{attempt}:{step_key}"
             try:
@@ -238,11 +255,17 @@ async def run_agent(service, project_id, expected_version, message, resume=False
                                                          task_context=task_context,
                                                          ai_authorized_component_deletions=authorized_component_deletions)
                 except Exception as exc:
-                    code = exc.code if isinstance(exc, DesignError) else "invalid_tool_arguments"
-                    detail = exc.message if isinstance(exc, DesignError) else "工具参数无效；未应用该调用"
+                    if isinstance(exc, DesignError):
+                        code, detail = exc.code, exc.message
+                    elif isinstance(exc, ValidationError):
+                        code, detail = "invalid_tool_arguments", _tool_validation_message(exc)
+                    else:
+                        code, detail = "invalid_tool_arguments", "工具参数无效；未应用该调用"
                     service.store.fail_task_step(task_id, worker_id, durable_step_key, {"code": code, "message": detail})
                     if isinstance(exc, DesignError) and exc.code == "task_interrupted":
                         await checkpoint("pausing")
+                    if isinstance(exc, ValidationError):
+                        raise DesignError(code, detail) from None
                     raise
                 if task_context is None:
                     service.store.complete_task_step(task_id, worker_id, f"{attempt}:{step_key}", result)

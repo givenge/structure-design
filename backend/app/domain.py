@@ -1905,8 +1905,8 @@ class Project(StrictModel):
         if self.spec.process == "cnc" and shells:
             raise ValueError("CNC machining features require a stock-based CNC project")
         if not shells and not self.step_imports and not self.features:
-            if self.sketches or self.part_definitions or self.instances or self.geometry is not None or self.checks:
-                raise ValueError("A blank project cannot contain CAD geometry or manufacturing checks")
+            if self.part_definitions or self.instances or self.geometry is not None or self.checks:
+                raise ValueError("A blank project without solid features cannot contain parts, geometry or manufacturing checks")
             return self
         if len(shells) > 1 or (not shells and not self.step_imports):
             raise ValueError("A project requires one parametric shell or an imported STEP assembly")

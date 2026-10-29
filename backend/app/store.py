@@ -156,7 +156,10 @@ class Store:
             raise DesignError("invalid_snapshot", "设计快照不符合 v1 契约", 500) from None
         reports = (project.geometry or {}).get("sketch_reports", [])
         report_ids = [report.get("sketch_id") for report in reports if isinstance(report, dict)] if isinstance(reports, list) else []
-        if len(report_ids) != len(reports) or len(report_ids) != len(set(report_ids)) or set(report_ids) != {sketch.sketch_id for sketch in project.sketches}:
+        sketch_only_blank = project.template_id == "blank" and not project.features and not project.step_imports and project.geometry is None
+        if (not sketch_only_blank and
+                (len(report_ids) != len(reports) or len(report_ids) != len(set(report_ids))
+                 or set(report_ids) != {sketch.sketch_id for sketch in project.sketches})):
             raise DesignError("invalid_snapshot", "草图求解报告与当前项目定义不一致", 500)
         if any(report.get("status") in ("contradictory", "invalid_geometry") for report in reports):
             raise DesignError("invalid_snapshot", "有效项目版本不能包含失败的草图求解结果", 500)
