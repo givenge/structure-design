@@ -1,5 +1,11 @@
 # 本轮验证记录
 
+## 2026-10-29：ARM 用户管理增强部署
+
+- 提交 `4b44ede` 已推送并部署至 `/home/ubuntu/structure-design`。部署前创建 `/home/ubuntu/structure-design-backups/pre-user-controls-20261029-4b44ede` 并验证 **56 个文件**，备份目录权限 `0700`。
+- 远端 `make build` 成功（4.71s），`structure-design.service` 重启后 active。公网 HTTPS 首页、health、auth/status 返回200；生产 bundle 检查到密码重置、用户删除和项目成员选择入口。SQLite 没有迁移，结构仍为6；部署前后旧表计数及版本快照摘要一致，`integrity_check=ok`，归档数0。
+- 未在生产账户上调用重置或删除，也未运行自动测试、API/权限回归或浏览器交互。`production_validated=false` 未改变，P1.8 仍待验收；生产删除会级联移除该账户的任务/分析记录，界面有明确确认提示，创建备份后才开放此操作。
+
 ## 2026-10-29：用户重置密码、删除与项目成员选择（待验收、未部署）
 
 - 新增管理员 `PUT /api/v1/admin/users/{user_id}/password`，密码至少12位；更新密码并撤销目标用户的其它会话，当前管理员的会话保持可用。新增 `DELETE /api/v1/admin/users/{user_id}`：管理员账户受保护；仍拥有项目或有排队/运行任务、运行中分析的账户拒绝删除。删除普通账户会按当前 SQLite 外键清除成员关系和任务/分析历史，并清理相关 Agent 附件与分析场文件；操作审计保存的是历史 actor 字符串，保留不变。失败文件清理返回 `artifact_cleanup_pending`。
