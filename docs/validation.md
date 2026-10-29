@@ -1,5 +1,12 @@
 # 本轮验证记录
 
+## 2026-10-29：ARM 项目管理部署与数据库迁移
+
+- 提交 `29483a9` 已推送至 `main` 并部署到 `/home/ubuntu/structure-design`。迁移前使用 `scripts/project_backup.py backup` 创建 `/home/ubuntu/structure-design-backups/pre-p1.7-20261029-29483a9`，再用 `verify` 复验 **56 个文件**；备份父目录和备份目录均为 `0700 ubuntu:ubuntu`。
+- 远端 `make build` 成功（4.71s）；`structure-design.service` 重启后 active。SQLite 结构由5升至6；旧表行数与备份一致，所有 `versions(project_id,version,data)` 数据摘要一致，`PRAGMA integrity_check` 返回 `ok`，新归档记录数为0。`/api/v1/health` 保持 `production_validated=false`，`/api/v1/auth/status` 为 `setup_required=false`。
+- 公网 `https://arm.grandy.fun:8096` 首页、health、auth/status 均返回200；首页引用的新生产 JS bundle 包含“项目管理”“用户管理”及 `project-management` 入口。远端代码工作树干净，HEAD 为 `29483a9`。未触碰或删除任何现有生产项目。
+- 尚未对生产项目调用归档/删除，也未运行浏览器端到端或后端/前端测试；P1.7 保持 `[ ]`，需后续使用隔离项目完成角色越权、归档写保护、活动任务拒绝、删除工件清理及 UI 交互验收。P8.1 独立数据卷缺失仍未解决。
+
 ## 2026-10-29：项目管理、归档、删除与独立用户页（实现待集成验收）
 
 - 新增 `/api/v1/project-management`，按当前账号角色返回项目及 `archived_at`；新增 owner/管理员项目归档/恢复和永久删除接口。活动 Agent 任务或分析会阻止归档/删除；归档项目不出现在 `/api/v1/projects` 工作区列表，服务端写入入口也会拒绝，恢复后才可修改。
