@@ -1967,3 +1967,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 以 `ubuntu` 用户、正式 checkout `/home/ubuntu/structure-design` 与上述相同运行环境，在独立临时 `TestClient` 数据目录完成真实 CAD/Chrono/CalculiX API 验证：同版 CNC 毛坯 Chrono 返回6个时点；CalculiX 返回1,480 nodes /747 C3D10，保护 field 下载46,660 bytes。临时管理员、项目、数据库和文件在验证后删除，没有向正式项目库写入测试项目。
 - 当前正式库与此前私有备份均通过 SQLite `PRAGMA integrity_check=ok`，projects/users/versions 记录数一致；当前备份脚本重新 `verify` 并恢复到全新目录成功，恢复副本随后删除。正式数据目录权限0700、`agent-config.json` 权限0600、备份目录0700且 manifest 0600。备份 `/home/ubuntu/structure-design-evidence/public-data-pre-p8-20261028` 与正式库都在 `/dev/sda1` 根卷。
 - 主机当前只有根卷 `/dev/sda1`，没有独立挂载的数据卷。因此尚未验证数据盘故障隔离，也未在独立卷上完成迁移/恢复；测试机 `/dev/sda2` 是另一台 x86_64 主机的卷，不能替代公开 ARM64 主机的独立卷。P8.1 保持 `[ ]`，公开 health `production_validated=false`；需先为公开主机接入专用持久卷，再完成挂载、权限、备份恢复和最终验收。
+
+## 2026-10-29：ARM 生产视口高度修复
+
+- 调查公开 ARM 页面“模型消失”问题时，SQLite 只读核对及 API 页面确认项目 **通用工业控制器外壳（真实CAD）v20** 仍有有效 B-rep（2 个制造实体）；壳体网格含 **42,984** 个三角形，盖板网格含 **19,662** 个三角形，包围盒与体积均正常。
+- 登录浏览器测得视口外层 `viewport-lazy-frame` 高 **480 px**，但内层 `.viewport-wrap` 是普通 block，因 `flex: 1` 在非 flex 父级下不生效而高度为 **0 px**；WebGL canvas 因此是 CSS **1108×0 px**。控制台没有 WebGL 错误。修复在 [styles.css](../frontend/src/styles.css)：让懒加载 frame 成为 column flex 容器，内层视口按剩余高度布局。
+- 提交 `413d692` 已推送并部署到 ARM 服务；本机 `cd frontend && npm run build` 成功（1.42s），远端 `make build` 成功（4.96s），systemd restart 后 active，health 200。已登录 Chrome 页面刷新后 canvas 为 **CSS 1108×480 px / backing 2216×960 px**，实际能看见下壳、盖板和 PCB 包络；仍是原保存设计 **v20**，未修改模型数据，控制台没有错误。
+- GitHub Actions `40797640238` 成功：后端 **468 passed /0 skipped /1 warning**、solver baselines **19 tests OK**、Vitest **160 passed /6 files**、前端构建及 Playwright **1 passed /30.7s**。
