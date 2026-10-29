@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#172b3c">
+  <meta name="description" content="构形结构设计平台使用手册：需求、参数化设计、检查报告、导出、项目与用户管理。">
+  <title>构形 · 使用手册</title>
+  <style>
+    :root { color-scheme: light; --ink:#182b3b; --line:#d9e1e6; --wash:#f2f5f6; --gold:#b07c43; }
+    * { box-sizing:border-box; }
+    html { scroll-behavior:smooth; }
+    body { margin:0; background:var(--wash); color:var(--ink); font:15px/1.78 "PingFang SC","Microsoft YaHei",sans-serif; }
+    a { color:#315f7c; }
+    .topbar { height:64px; padding:0 max(24px, calc((100vw - 1320px)/2)); display:flex; align-items:center; justify-content:space-between; background:#172b3c; color:#e8f0f4; }
+    .brand { display:flex; align-items:center; gap:11px; color:inherit; text-decoration:none; font-size:15px; font-weight:650; letter-spacing:.04em; }
+    .brand-mark { width:30px; height:30px; display:grid; place-items:center; border:1px solid #7391a4; border-radius:7px; color:#c3d7e3; font-size:17px; }
+    .brand small { display:block; margin-top:-2px; color:#8da6b7; font:9px/1.2 "IBM Plex Mono",monospace; letter-spacing:.13em; }
+    .topnav { display:flex; align-items:center; gap:20px; font-size:12px; }
+    .topnav a { color:#c4d4df; text-decoration:none; }
+    .topnav a:hover { color:#fff; }
+    .hero { padding:54px 24px 43px; background:#e4ebef; border-bottom:1px solid #d3dde3; }
+    .hero-inner { max-width:1320px; margin:auto; }
+    .eyebrow { color:#718897; font:11px "IBM Plex Mono",monospace; letter-spacing:.13em; text-transform:uppercase; }
+    h1 { max-width:780px; margin:12px 0 12px; color:#172b3c; font-size:clamp(32px,4.4vw,54px); font-weight:520; line-height:1.14; letter-spacing:-.035em; }
+    .hero p { max-width:750px; margin:0; color:#526a79; font-size:16px; }
+    .hero-actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:24px; }
+    .button { display:inline-flex; align-items:center; gap:8px; padding:9px 14px; border:1px solid #456b84; border-radius:4px; background:#315b76; color:#fff; text-decoration:none; font-size:12px; }
+    .button.secondary { background:transparent; color:#315b76; }
+    .pathline { display:flex; flex-wrap:wrap; gap:9px; margin-top:32px; color:#536c7b; font-size:11px; }
+    .pathline span { padding:4px 8px; border:1px solid #cbd7de; border-radius:3px; background:#edf2f4; }
+    .layout { max-width:1320px; margin:0 auto; padding:30px 24px 70px; display:grid; grid-template-columns:218px minmax(0,1fr); align-items:start; gap:42px; }
+    aside { position:sticky; top:22px; }
+    .toc-title { margin:0 0 12px; color:#8798a3; font:10px "IBM Plex Mono",monospace; letter-spacing:.1em; }
+    .toc { display:grid; gap:3px; padding:0; margin:0; list-style:none; }
+    .toc a { display:flex; gap:10px; padding:7px 9px; border-radius:3px; color:#536b79; text-decoration:none; font-size:12px; }
+    .toc a:hover { background:#e1e9ed; color:#213b4d; }
+    .toc b { color:#9daeb8; font:10px "IBM Plex Mono",monospace; }
+    .side-note { margin-top:22px; padding:13px; border-left:2px solid #b68a59; background:#e9eef0; color:#617480; font-size:11px; line-height:1.7; }
+    main { min-width:0; }
+    .intro { padding:18px 21px; border:1px solid var(--line); border-radius:5px; background:#fff; color:#526a78; }
+    .intro strong { color:#20394c; }
+    section { scroll-margin-top:24px; padding:38px 0 10px; }
+    .section-head { display:flex; align-items:baseline; gap:13px; margin-bottom:14px; }
+    .section-no { color:#a9b7bf; font:12px "IBM Plex Mono",monospace; }
+    h2 { margin:0; color:#1b3345; font-size:23px; font-weight:550; letter-spacing:-.02em; }
+    h3 { margin:23px 0 7px; color:#29485c; font-size:15px; font-weight:650; }
+    p { margin:8px 0 12px; }
+    ul, ol { padding-left:21px; margin:8px 0 15px; }
+    li { padding-left:3px; margin:4px 0; }
+    .callout { margin:16px 0; padding:13px 16px; border:1px solid #d8e1e6; border-left:3px solid #648aa2; background:#f8fafb; color:#536a78; font-size:13px; }
+    .callout.warning { border-left-color:#ba874a; background:#faf7f1; }
+    figure { margin:17px 0 22px; padding:8px; border:1px solid #d9e1e6; border-radius:5px; background:#fff; }
+    figure img { display:block; width:100%; max-height:670px; object-fit:contain; background:#eef2f4; }
+    figcaption { padding:8px 7px 2px; color:#778995; font-size:11px; }
+    .role-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin:14px 0; }
+    .role { padding:13px; border:1px solid var(--line); background:#fff; }
+    .role strong { display:block; margin-bottom:3px; color:#315a73; font-size:13px; }
+    .role p { margin:0; color:#637783; font-size:12px; }
+    .table-wrap { overflow-x:auto; margin:14px 0; border:1px solid var(--line); background:#fff; }
+    table { width:100%; border-collapse:collapse; font-size:12px; }
+    th,td { padding:9px 11px; border-bottom:1px solid #e5eaed; text-align:left; vertical-align:top; }
+    th { background:#edf2f4; color:#3e5b6d; font-weight:650; }
+    tr:last-child td { border-bottom:0; }
+    .kbd { padding:2px 5px; border:1px solid #d4dde2; border-radius:3px; background:#fff; color:#426174; font:11px "IBM Plex Mono",monospace; }
+    details { margin:15px 0; padding:12px 15px; border:1px solid var(--line); background:#fff; }
+    summary { color:#365b73; cursor:pointer; font-weight:600; }
+    footer { padding:25px 24px; border-top:1px solid #d9e1e6; color:#71838e; text-align:center; font-size:11px; }
+    @media (max-width:900px) { .layout { grid-template-columns:1fr; gap:18px; } aside { position:static; } .toc { grid-template-columns:repeat(2,minmax(0,1fr)); } .side-note { display:none; } }
+    @media (max-width:600px) { .topbar { height:auto; min-height:60px; padding:12px 15px; } .topnav { gap:10px; font-size:10px; } .hero { padding:38px 16px 30px; } .hero p { font-size:14px; } .layout { padding:20px 15px 45px; } .toc { grid-template-columns:1fr 1fr; } .role-grid { grid-template-columns:1fr; } h2 { font-size:20px; } figure { margin-left:-4px; margin-right:-4px; padding:5px; } }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="返回构形工作台"><span class="brand-mark">构</span><span>构形<small>FORM / ENGINEERING</small></span></a>
+    <nav class="topnav" aria-label="手册导航"><a href="/">工作台</a><a href="#project-management">项目管理</a></nav>
+  </header>
+  <section class="hero">
+    <div class="hero-inner">
+      <div class="eyebrow">User guide · ARM remote edition</div>
+      <h1>从设计需求到可审查的三维交付</h1>
+      <p>这份手册介绍构形的日常操作：创建项目、用 AI 或参数面板迭代设计、阅读检查报告、导出工程文件，以及管理项目成员和账户。</p>
+      <div class="hero-actions"><a class="button" href="/">打开工作台 ↗</a><a class="button secondary" href="#project-management">查看项目管理</a></div>
+      <div class="pathline"><span>01 需求</span><span>02 参数化 CAD</span><span>03 检查</span><span>04 导出</span><span>05 权限管理</span></div>
+    </div>
+  </section>
+
+  <div class="layout">
+    <aside>
+      <p class="toc-title">CONTENTS</p>
+      <ol class="toc">
+        <li><a href="#access"><b>00</b> 登录与角色</a></li>
+        <li><a href="#project"><b>01</b> 创建项目</a></li>
+        <li><a href="#design"><b>02</b> 设计与保存</a></li>
+        <li><a href="#checks"><b>03</b> 检查报告</a></li>
+        <li><a href="#export"><b>04</b> 导出交付</a></li>
+        <li><a href="#project-management"><b>05</b> 项目管理</a></li>
+        <li><a href="#users"><b>06</b> 用户管理</a></li>
+        <li><a href="#troubleshoot"><b>07</b> 常见问题</a></li>
+      </ol>
+      <div class="side-note">截图使用演示项目和临时账户，不包含服务器上的真实账号或现有项目内容。</div>
+    </aside>
+
+    <main>
+      <div class="intro"><strong>建议顺序：</strong>先写清用途、外形、材料和工艺；再检查模板假设；每次保存后确认版本与检查报告一致；最后导出选定版本的文件。</div>
+
+      <section id="access">
+        <div class="section-head"><span class="section-no">00</span><h2>登录与角色</h2></div>
+        <p>打开 <span class="kbd">https://arm.grandy.fun:8096</span>，输入管理员或普通用户账户。首次初始化时会创建首位管理员；后续账户由管理员在“用户管理”中创建。不要把密码或模型 API 密钥写进项目需求或聊天内容。</p>
+        <div class="role-grid">
+          <div class="role"><strong>管理员</strong><p>可访问工作台、项目管理和用户管理，并管理全站项目。</p></div>
+          <div class="role"><strong>所有者</strong><p>可管理本项目成员、角色、归档和删除。</p></div>
+          <div class="role"><strong>编辑者 / 查看者</strong><p>编辑者可修改有权限的项目；查看者只读。项目角色由项目管理页分配。</p></div>
+        </div>
+      </section>
+
+      <section id="project">
+        <div class="section-head"><span class="section-no">01</span><h2>创建项目并记录需求</h2></div>
+        <ol>
+          <li>工作台顶部选择 <span class="kbd">新建项目</span>，填写项目名称和需求摘要。</li>
+          <li><strong>空白机械项目</strong>先保存需求和待澄清项；需要加入外壳主体等特征后才会生成 CAD。</li>
+          <li><strong>电子设备外壳模板</strong>会立即生成参数化实体，适合快速开始。模板尺寸、材料、PCB/电池包络等是初始假设，不能当成真实配件数据。</li>
+          <li>描述目标尺寸、接口位置、材料、制造工艺和已知约束；未知孔位或元件尺寸应标为待确认，不要让 AI 猜测。</li>
+        </ol>
+        <figure><img src="manual-assets/workbench-start.jpg" alt="工作台中的参数化外壳示例，左侧是特征树，中央是三维模型，右侧是参数，底部是设计助手" loading="lazy"><figcaption>参数化工作台：左侧特征树、中央精确几何预览、右侧参数与检查、底部设计助手和操作记录。</figcaption></figure>
+      </section>
+
+      <section id="design">
+        <div class="section-head"><span class="section-no">02</span><h2>用 AI 和参数面板迭代设计</h2></div>
+        <h3>向设计助手提出可核验的修改</h3>
+        <p>在底部输入框描述要改的对象、参数、目标值和必须保留的条件。例如：“将下壳外部长改为 180 mm、外部宽改为 120 mm、壁厚改为 2.4 mm；保持 PCB 和电池包络位置不变。重算真实 CAD 并报告同版检查结果。”</p>
+        <ul>
+          <li>先看助手是否读取了当前版本和相关特征，再核对它调用的工具、参数及结果版本。</li>
+          <li>如果信息不足，补充孔位图、配件规格、空间方向或工艺要求；不要把文字回复当成几何已完成的证据。</li>
+          <li>“远程工具调用模型”表示当前使用已配置的远程模型；“本地命令解析”只处理有限的明确参数指令。</li>
+        </ul>
+        <h3>手动编辑并保存版本</h3>
+        <p>从特征树或模型选择零件，在右侧参数面板修改数值，点击 <span class="kbd">暂存参数修改</span>。设计约束与材料的修改也先暂存。顶部出现待保存项后，点击 <span class="kbd">保存版本</span>，系统会统一校验并生成新修订，再重新计算几何和检查。</p>
+        <div class="callout">保存前可以放弃草稿。保存后查看顶部版本号，并确认状态显示“已保存 vN”。待保存期间导出、分析和检查会被禁用，避免把未提交的参数误当成当前版本。</div>
+        <figure><img src="manual-assets/design-constraints.jpg" alt="设计约束与材料窗口，包含制造工艺、材料和最大外形范围" loading="lazy"><figcaption>设计约束与材料：尺寸上限、壁厚范围和器件间隙属于项目约束；调整约束后仍需保存版本并重新检查。</figcaption></figure>
+        <figure><img src="manual-assets/operation-log.jpg" alt="操作日志记录 AI 读取设计数据和提交版本的步骤" loading="lazy"><figcaption>操作日志会记录 AI 读取、设计变更和保存版本，便于追踪结果来源。</figcaption></figure>
+      </section>
+
+      <section id="checks">
+        <div class="section-head"><span class="section-no">03</span><h2>阅读结构检查报告</h2></div>
+        <ol>
+          <li>点击工具栏 <span class="kbd">结构检查</span>，在右侧打开“检查报告”。</li>
+          <li>顶部数字表示通过、需修改和未验证项目；使用状态按钮只看对应结果。</li>
+          <li>选中“需修改”项目，阅读说明并用“定位相关特征”跳到对应零件或几何。</li>
+          <li>修改并保存新版本后，再查看该版本的报告。版本号必须与顶部当前设计一致。</li>
+        </ol>
+        <div class="callout warning"><strong>未验证不等于通过。</strong>基础几何检查通过也不代表可生产。卡扣保持力、密封、材料/纹理对应的拔模、强度和专业成型仿真可能仍未验证。</div>
+        <figure><img src="manual-assets/check-report.jpg" alt="v3 检查报告示例，显示25项通过、0项需修改和8项未验证" loading="lazy"><figcaption>ARM 示例 v3：25 项通过、0 项需修改、8 项未验证。报告明确提示基础检查不是生产批准。</figcaption></figure>
+      </section>
+
+      <section id="export">
+        <div class="section-head"><span class="section-no">04</span><h2>导出工程文件</h2></div>
+        <p>确认当前版本已保存且没有待处理草稿后，点击右上角 <span class="kbd">导出</span>，选择所需格式。制造零件导出不包含器件包络。</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>格式</th><th>用途</th></tr></thead>
+          <tbody>
+            <tr><td>STEP 精确实体</td><td>向 CAD/CAM 或供应链传递边界表示几何。</td></tr>
+            <tr><td>STL 三角网格</td><td>网格预览或 3D 打印；不是参数化实体。</td></tr>
+            <tr><td>工程图 PDF</td><td>查看工程图；可选填一般公差。导出前核对图纸与当前版本。</td></tr>
+            <tr><td>完整项目 JSON</td><td>保存可继续编辑的项目数据。</td></tr>
+            <tr><td>BOM 零件清单</td><td>导出零件、材料、工艺和数量摘要。</td></tr>
+          </tbody>
+        </table></div>
+        <p>导出完成后，可在底部“操作日志”确认下载对应的版本号。工程图、STEP、JSON 和检查结果应按同一版本归档。</p>
+        <figure><img src="manual-assets/export-menu.jpg" alt="导出菜单列出STEP、STL、PDF、JSON和BOM格式" loading="lazy"><figcaption>导出菜单：格式按交付用途选择；PDF 的一般公差可以留空。</figcaption></figure>
+      </section>
+
+      <section id="project-management">
+        <div class="section-head"><span class="section-no">05</span><h2>项目管理：成员、归档与删除</h2></div>
+        <p>顶部进入 <span class="kbd">项目管理</span>。左侧分别列出工作项目和已归档项目；选中项目后，右侧显示成员与角色。</p>
+        <h3>分配或修改项目角色</h3>
+        <ol>
+          <li>先由管理员在用户管理中创建普通账户。</li>
+          <li>在项目管理中选中项目，从“项目成员”下拉框选用户，再选择编辑者或查看者。</li>
+          <li>点击 <span class="kbd">添加或更新</span>；已有成员可重新选择并更改角色。使用成员行的“移除”撤销项目访问。</li>
+        </ol>
+        <figure><img src="manual-assets/project-member-select.jpg" alt="项目管理中使用项目成员下拉框选择普通账户并设置编辑者角色" loading="lazy"><figcaption>权限在项目作用域内分配。列表会显示当前成员，避免手工输入用户名。</figcaption></figure>
+        <h3>归档、恢复和删除</h3>
+        <ul>
+          <li><strong>归档：</strong>项目从工作台项目列表隐藏并禁止写入，但可在“已归档”中恢复。</li>
+          <li><strong>恢复：</strong>在已归档项目行点击“恢复”，项目重新出现在工作区。</li>
+          <li><strong>删除：</strong>永久删除项目及其版本、操作、成员、任务/分析历史和关联私有文件。删除不可从页面恢复；先确认项目身份和备份。运行中的任务或分析会阻止归档/删除。</li>
+        </ul>
+        <figure><img src="manual-assets/project-management.jpg" alt="项目管理页面显示工作项目、成员角色下拉框和归档删除操作" loading="lazy"><figcaption>工作项目列表和成员权限面板。截图中的账户和项目名为临时演示数据。</figcaption></figure>
+        <figure><img src="manual-assets/project-archived.jpg" alt="已归档项目分区，包含恢复按钮并禁用成员编辑" loading="lazy"><figcaption>归档项目留在独立分区；恢复前不能打开编辑或调整成员。</figcaption></figure>
+      </section>
+
+      <section id="users">
+        <div class="section-head"><span class="section-no">06</span><h2>用户管理：创建、重置密码和删除</h2></div>
+        <p>“用户管理”只对管理员显示。账户创建不会自动授予任何项目访问权限；创建后需到项目管理分配角色。</p>
+        <ul>
+          <li><strong>创建账户：</strong>输入用户名和至少 12 位初始密码。通过安全渠道把初始密码交给用户。</li>
+          <li><strong>重置密码：</strong>在普通账户行点击“重置密码”，设置至少 12 位新密码。该账户的其它登录会话会立即失效，管理员当前会话保留。</li>
+          <li><strong>删除账户：</strong>仅普通账户可删除。项目所有者、管理员或有运行中任务/分析的账户会被保护；删除会清除成员关系、任务/分析历史及关联文件，操作审计中的历史署名保留。</li>
+        </ul>
+        <figure><img src="manual-assets/user-management.jpg" alt="管理员用户管理页显示账户创建表单和账户列表" loading="lazy"><figcaption>账户创建和管理入口与项目角色分开，避免新账户默认获得项目权限。</figcaption></figure>
+        <figure><img src="manual-assets/password-reset.jpg" alt="重置密码窗口，提示密码至少12位并撤销其他登录会话" loading="lazy"><figcaption>重置时必须输入新密码；此操作会结束目标账户的其它会话。</figcaption></figure>
+      </section>
+
+      <section id="troubleshoot">
+        <div class="section-head"><span class="section-no">07</span><h2>常见问题与检查边界</h2></div>
+        <h3>新建项目后看不到模型</h3><p>空白机械项目只保存需求，尚无实体。添加外壳/零件特征或选择外壳模板后才会生成模型。模板中的器件包络和尺寸是起始假设。</p>
+        <h3>报告出现尺寸失败</h3><p>比较实际装配外尺寸和左侧设计约束。若目标确实超出已批准的项目尺寸上限，先更新约束，再保存新版本并复查；不要为了消除红色状态而无依据地放宽规则。</p>
+        <h3>模型说已修改，但报告仍有问题</h3><p>以同一版本的实体、检查报告和操作记录为准。未验证项目需要补充几何、尺寸来源或工程验证，不能通过文字说明替代。</p>
+        <h3>远程模型不可用</h3><p>确认当前模式显示“远程工具调用模型”，并让管理员检查模型端点配置和服务连接。端点凭据不应放进普通用户的设计需求、附件或项目导出文件。</p>
+        <details><summary>本次 ARM 全流程验收记录</summary>
+          <p>工作台：创建临时外壳项目，调用远程模型更新下壳参数并生成 v2；发现设计尺寸约束不满足后，将项目约束暂存并保存为 v3。v3 的几何与基础规则为 25 项通过、0 项需修改；8 项工程边界仍未验证。STEP 导出记录显示版本 v3。该演示项目已归档，未改动原有项目。</p>
+          <p>项目/用户管理：在仅监听回环地址的 ARM 临时库中验证账户创建、项目选择器、viewer/editor 角色变更、归档隐藏、恢复、密码重置及会话撤销、普通账户和项目删除；临时库和测试账户已清理。</p>
+        </details>
+        <div class="callout warning">工程检查只覆盖界面列出的几何和规则项。未执行的成型、结构、疲劳、热或密封验证必须由具备相应资料的工程人员另行完成。</div>
+      </section>
+    </main>
+  </div>
+  <footer>构形 · ARM 远程版使用手册　|　截图为本次验收的临时演示数据</footer>
+</body>
+</html>

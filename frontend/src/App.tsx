@@ -2543,6 +2543,7 @@ function ManagementHeader({ page, onPage }: { page: ManagementPageName; onPage: 
     <nav className="management-nav" aria-label="管理页面">
       <button className={page === "projects" ? "active" : ""} onClick={() => onPage("projects")}><FolderOpen size={14} />项目管理</button>
       {state.user?.is_admin && <button className={page === "users" ? "active" : ""} onClick={() => onPage("users")}><Users size={14} />用户管理</button>}
+      <a className="manual-nav-link" href="/manual.html" target="_blank" rel="noreferrer" aria-label="使用手册" title="使用手册"><FileText size={14} />使用手册</a>
     </nav>
     <div className="header-actions">
       <button className="header-button" onClick={() => onPage("workbench")}><ChevronRight size={14} />工作台</button>
@@ -3370,6 +3371,7 @@ export default function App() {
           </button>
           <button className="header-button" disabled={!!busy} onClick={() => setPage("projects")}><FolderOpen size={14} />项目管理</button>
           {state.user.is_admin && <button className="header-button" disabled={!!busy} onClick={() => setPage("users")}><Users size={14} />用户管理</button>}
+          <a className="header-button manual-link" href="/manual.html" target="_blank" rel="noreferrer" aria-label="使用手册" title="使用手册"><FileText size={14} /><span>使用手册</span></a>
           <span className="user-chip">{state.user.username}</span>
           <button className="icon-button" title="退出登录" aria-label="退出登录" disabled={!!busy} onClick={() => void state.logout()}>
             <LogOut size={15} />
