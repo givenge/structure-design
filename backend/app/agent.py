@@ -14,8 +14,8 @@ from .domain import StrictModel
 from .service import TOOL_ARGUMENTS
 from .store import DesignError
 
-MAX_AGENT_TURNS = 8
 MAX_TOOL_CALLS = 16
+MAX_AGENT_TURNS = MAX_TOOL_CALLS
 MAX_REPAIR_ATTEMPTS = 3
 MAX_TOOL_VALIDATION_ERRORS = 8
 DESIGN_SKILL = (
@@ -344,7 +344,7 @@ async def run_agent(service, project_id, expected_version, message, resume=False
 当前 CNC 仅支持在空白 CNC 项目中创建一个矩形 stock，再添加其 pocket/counterbore；加工从 +Z 顶面进入。修改工艺为 cnc 后再创建毛坯。工具刃长/直径是用户输入，几何与规则检查不覆盖装夹、完整刀路或切削参数。
 当前钣金仅支持空白项目中的恒厚矩形板、90°圆柱折弯直边法兰和板面圆孔/圆角槽；先设 process=sheet_metal，再建立 sheet_blank。多条法兰组成 L/U/Z 或带角部避让的托盘。只有用户提供且与材料牌号、板厚、内弯半径匹配的来源 K 因子才可生成展开 DXF；按 BA=π/2×(内弯半径+K×板厚) 计算，不得自行补 K、转换来源或宣称已验证回弹/成形能力。
 当前 FDM 使用现有参数化实体生成闭合 STL；用户提供设备包络、最小壁厚/细节阈值和悬垂角后执行对应检查，可选择 X/Y/Z 轴朝上并据此定向 STL。缺阈值显示未检查；悬垂检测是三角面法线启发式，不生成支撑或 G-code。
-只有当用户在对话中明确表示不再需要某个组件、且 delete_feature schema 列出了该组件 ID 时，才可删除该组件；不得删除其他特征、伪造用户确认或绕过工具。最多8轮、16次工具调用。用中文简洁报告修改、检查结果和未解决问题。"""
+只有当用户在对话中明确表示不再需要某个组件、且 delete_feature schema 列出了该组件 ID 时，才可删除该组件；不得删除其他特征、伪造用户确认或绕过工具。最多{MAX_AGENT_TURNS}轮、{MAX_TOOL_CALLS}次工具调用。用中文简洁报告修改、检查结果和未解决问题。"""
     tool_schemas = []
     for name, schema in TOOL_ARGUMENTS.items():
         if name in ("delete_feature", "delete_part_instance", "set_parameter_locks", "update_part_manufacturing",

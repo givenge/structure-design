@@ -192,6 +192,41 @@ def test_provider_tool_calls_execute_same_validated_service(monkeypatch, tmp_pat
     assert service.store.load(project.id).history[-1]["actor"] == "ai"
 
 
+def test_agent_can_use_the_full_tool_budget_across_model_turns(monkeypatch, tmp_path):
+    service = DesignService(Store(tmp_path), build=fake_geometry)
+    project = asyncio.run(service.create())
+    update_config(tmp_path, ConfigPatch(mode="openai_compatible", model="test-model",
+                                        base_url="https://model.example/v1"))
+    requests = []
+
+    class Reply:
+        def __init__(self, message): self.message = message
+        def raise_for_status(self): pass
+        def json(self): return {"choices": [{"message": self.message}]}
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def post(self, url, headers, json):
+            requests.append(json)
+            if len(requests) <= 9:
+                return Reply({"role": "assistant", "content": None, "tool_calls": [{
+                    "id": f"read-{len(requests)}", "type": "function",
+                    "function": {"name": "get_design_spec", "arguments": "{}"},
+                }]})
+            return Reply({"role": "assistant", "content": "读取完成。"})
+
+    monkeypatch.setattr("app.agent.httpx.AsyncClient", Client)
+    result = asyncio.run(run_agent(service, project.id, 1, "读取规格"))
+
+    assert len(requests) == 10
+    assert len(result["tool_calls"]) == 9
+    assert "读取完成。" in result["messages"]
+    assert not any("轮数限制" in message for message in result["messages"])
+    assert "最多16轮、16次工具调用" in requests[0]["messages"][0]["content"]
+
+
 def test_agent_repairs_sketch_tool_arguments_from_safe_validation_feedback(monkeypatch, tmp_path):
     store = Store(tmp_path)
     owner = store.create_initial_admin("sketch-owner", "test-hash")
