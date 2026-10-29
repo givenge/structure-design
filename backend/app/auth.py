@@ -62,6 +62,10 @@ class AuthService:
     def create_user(self, username: str, password: str):
         return self.store.create_user(username.casefold(), hash_password(password))
 
+    def reset_user_password(self, user_id: str, password: str, current_session_token: str):
+        digest = hashlib.sha256(current_session_token.encode("utf-8")).hexdigest()
+        return self.store.reset_user_password(user_id, hash_password(password), digest)
+
     def authenticate(self, token: str | None):
         if not token or len(token) > 200:
             raise DesignError("unauthorized", "会话无效或已过期，请重新登录", 401)

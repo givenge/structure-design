@@ -1,5 +1,12 @@
 # 本轮验证记录
 
+## 2026-10-29：用户重置密码、删除与项目成员选择（待验收、未部署）
+
+- 新增管理员 `PUT /api/v1/admin/users/{user_id}/password`，密码至少12位；更新密码并撤销目标用户的其它会话，当前管理员的会话保持可用。新增 `DELETE /api/v1/admin/users/{user_id}`：管理员账户受保护；仍拥有项目或有排队/运行任务、运行中分析的账户拒绝删除。删除普通账户会按当前 SQLite 外键清除成员关系和任务/分析历史，并清理相关 Agent 附件与分析场文件；操作审计保存的是历史 actor 字符串，保留不变。失败文件清理返回 `artifact_cleanup_pending`。
+- 新增 owner/管理员限定的 `GET /api/v1/projects/{id}/assignable-users`，仅列普通账户供选择，包含已加入项目的成员以便修改其角色。项目成员表单由用户名自由输入改为选择框。
+- 未修改 SQLite 结构；尚未部署 ARM。待运行前端构建、后端语法检查；未运行测试或浏览器/API流程验收。删除操作会永久移除目标账户关联的任务和分析记录，因此界面在确认时明确告知；服务端另外阻止删除项目所有者和活动工作用户。
+- 状态：P1.8 保持 `[ ]`，需隔离目录 API 回归及 UI 验收后再部署。部署本身不迁移数据库；实际删除仍需要管理员显式确认。
+
 ## 2026-10-29：ARM 项目管理部署与数据库迁移
 
 - 提交 `29483a9` 已推送至 `main` 并部署到 `/home/ubuntu/structure-design`。迁移前使用 `scripts/project_backup.py backup` 创建 `/home/ubuntu/structure-design-backups/pre-p1.7-20261029-29483a9`，再用 `verify` 复验 **56 个文件**；备份父目录和备份目录均为 `0700 ubuntu:ubuntu`。

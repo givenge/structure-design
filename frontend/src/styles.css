@@ -229,6 +229,10 @@ button.danger {
 .users-create-form input { padding: 9px; border: 1px solid var(--line); border-radius: 4px; background: white; }
 .users-create-form .primary { justify-self: start; padding: 9px 13px; border-radius: 4px; }
 .management-user-list { margin: 0; }
+.management-user-list li { min-width: 0; flex-wrap: wrap; }
+.management-user-actions { display: flex; align-items: center; gap: 12px; }
+.management-user-actions .text-button { display: inline-flex; align-items: center; gap: 4px; }
+.management-user-actions .danger { padding: 5px 8px; font-size: 10px; }
 .app-shell {
   height: 100dvh;
   display: flex;

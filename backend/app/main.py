@@ -85,6 +85,10 @@ class ProjectArchiveRequest(StrictModel):
     archived: bool
 
 
+class ResetPasswordRequest(StrictModel):
+    password: str = Field(min_length=12, max_length=256)
+
+
 def _remote_access_allowlist() -> tuple[set[str], set[str]]:
     origins, hosts = set(), set()
     for value in os.environ.get("STRUCTURE_ALLOWED_ORIGINS", "").split(","):
@@ -218,6 +222,18 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
     @app.post("/api/v1/admin/users")
     async def create_user(body: Credentials, user: dict = Depends(require_admin)):
         return auth.create_user(body.username, body.password)
+
+    @app.put("/api/v1/admin/users/{user_id}/password")
+    async def reset_user_password(user_id: str, body: ResetPasswordRequest,
+                                  x_session_token: str | None = Header(default=None),
+                                  user: dict = Depends(require_admin)):
+        if x_session_token is None:
+            raise DesignError("unauthorized", "会话无效或已过期，请重新登录", 401)
+        return auth.reset_user_password(user_id, body.password, x_session_token)
+
+    @app.delete("/api/v1/admin/users/{user_id}")
+    async def delete_user(user_id: str, user: dict = Depends(require_admin)):
+        return store.delete_user(user_id)
 
     @app.get("/api/v1/projects")
     async def projects(user: dict = Depends(current_user)):
@@ -507,6 +523,11 @@ def create_app(data_dir: Path | None = None, build=None) -> FastAPI:
     async def members(project_id: str, user: dict = Depends(current_user)):
         require_project_access(project_id, user, owner=True)
         return store.project_members(project_id)
+
+    @app.get("/api/v1/projects/{project_id}/assignable-users")
+    async def assignable_project_users(project_id: str, user: dict = Depends(current_user)):
+        require_project_access(project_id, user, owner=True)
+        return store.project_assignable_users(project_id)
 
     @app.put("/api/v1/projects/{project_id}/members")
     async def set_member(project_id: str, body: ProjectMemberRequest, user: dict = Depends(current_user)):

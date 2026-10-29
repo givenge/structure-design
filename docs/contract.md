@@ -217,10 +217,12 @@ Project 另有 `rule_set: {rule_set_id, version, source, process, material, wall
 - `GET /api/v1/auth/status` 返回是否需要首次初始化，不返回账户数据。
 - `POST /api/v1/auth/setup` 仅在尚无账户时创建首位管理员；密码至少12字符。初始化时为已有项目授予该管理员 owner 权限。
 - `POST /api/v1/auth/login` 验证账号密码并返回随机会话 token；`GET /api/v1/auth/me` 返回当前账号；`POST /api/v1/auth/logout` 撤销当前会话。
-- `GET /api/v1/admin/users` 与 `POST /api/v1/admin/users` 仅管理员可用。新账户由管理员创建，初始密码至少12字符。密码使用 scrypt 摘要保存；会话库只存 token 的 SHA-256 摘要。
+- `GET /api/v1/admin/users` 与 `POST /api/v1/admin/users` 仅管理员可用。新账户由管理员创建，初始密码至少12字符。`PUT /api/v1/admin/users/{user_id}/password` 重置密码并撤销该用户的其它会话，当前管理员会话保留。密码使用 scrypt 摘要保存；会话库只存 token 的 SHA-256 摘要。
+- `DELETE /api/v1/admin/users/{user_id}` 仅管理员可用；管理员账户、仍拥有项目的用户、拥有排队/运行任务或运行中分析的用户不可删除。删除会移除该用户的项目成员权限、任务/对话、分析记录与附件文件；项目保留，操作审计中的历史署名保留。文件清理失败会返回 `artifact_cleanup_pending`。
 - `GET /api/v1/project-management` 返回当前账号有权访问的项目，包括 `archived_at`；管理员返回全部项目。项目管理页提供成员角色分配、归档/恢复和删除。
 - `PATCH /api/v1/projects/{id}/archive`（owner/管理员）接受 `{"archived": true|false}`。归档项目从 `GET /api/v1/projects` 和工作区切换列表隐藏；直接读取仍按成员权限执行，写入需先恢复。排队/运行任务或分析期间不允许归档。
 - `DELETE /api/v1/projects/{id}`（owner/管理员）永久删除项目修订、操作、候选、成员、任务、分析和关联工程/附件文件；运行中任务或分析期间拒绝删除。文件路径必须位于私有工件目录内；响应 `artifact_cleanup_pending` 表示有文件清理失败。
+- `GET /api/v1/projects/{id}/assignable-users`（owner/管理员）返回可分配的普通账户，用于项目成员选择；未分配及已加入的 editor/viewer 均可选择以更改角色，项目 owner 与管理员不列入候选。
 - 会话有效期12小时；浏览器仅在 `sessionStorage` 暂存 token。到期后需重新登录。默认仅 loopback 可访问；配置 `STRUCTURE_ALLOWED_ORIGINS` 后仅额外允许列出的 HTTPS Origin 及对应 Host。跨站 `Sec-Fetch-Site` 请求仍拒绝，受保护 API 仍要求自定义会话头。
 - 创建项目的账号自动成为 owner。owner 可通过 `GET/PUT/DELETE /api/v1/projects/{id}/members` 查看、添加/更新和移除成员，角色仅可分配 editor 或 viewer；owner 不可通过该入口降级或移除。管理员可访问全部项目及管理成员。
 - owner/editor 可修改项目；viewer 只能读取项目、历史、操作、任务、BOM 和工程文件。项目列表按成员过滤；无成员关系时项目接口返回404，viewer 写入返回403。Agent 配置仅管理员可读写。Agent 工具写入和 CAD 提交前重新检查发起人的项目权限，成员被移除后在途请求不能继续提交。

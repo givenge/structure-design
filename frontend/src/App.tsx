@@ -2531,6 +2531,7 @@ function AuthGate({
 type ManagementPageName = "workbench" | "projects" | "users";
 const memberSchema = z.array(z.object({ id: z.string(), username: z.string(), role: z.enum(["owner", "editor", "viewer"]) }));
 const accountSchema = z.array(z.object({ id: z.string(), username: z.string(), is_admin: z.boolean() }).passthrough());
+const assignableUserSchema = z.array(z.object({ id: z.string(), username: z.string() }));
 
 function ManagementHeader({ page, onPage }: { page: ManagementPageName; onPage: (page: ManagementPageName) => void }) {
   const state = useDesign();
@@ -2559,6 +2560,7 @@ function ProjectManagementPage({ onPage, onOpenProject }: {
   const [projects, setProjects] = useState<ProjectManagementSummary[]>([]);
   const [selectedId, setSelectedId] = useState(state.project?.id ?? "");
   const [members, setMembers] = useState<z.infer<typeof memberSchema>>([]);
+  const [assignableUsers, setAssignableUsers] = useState<z.infer<typeof assignableUserSchema>>([]);
   const [memberUsername, setMemberUsername] = useState("");
   const [memberRole, setMemberRole] = useState<"editor" | "viewer">("editor");
   const [error, setError] = useState("");
@@ -2579,9 +2581,18 @@ function ProjectManagementPage({ onPage, onOpenProject }: {
   const canManageSelected = !!state.user?.is_admin || selectedProject?.role === "owner";
   useEffect(() => {
     let cancelled = false;
-    if (!selectedProject || !canManageSelected) { setMembers([]); return; }
-    void request(`/projects/${encodeURIComponent(selectedProject.id)}/members`)
-      .then((response) => { if (!cancelled) setMembers(memberSchema.parse(response)); })
+    setMemberUsername("");
+    if (!selectedProject || !canManageSelected) { setMembers([]); setAssignableUsers([]); return; }
+    void Promise.all([
+      request(`/projects/${encodeURIComponent(selectedProject.id)}/members`),
+      request(`/projects/${encodeURIComponent(selectedProject.id)}/assignable-users`),
+    ])
+      .then(([memberResponse, userResponse]) => {
+        if (!cancelled) {
+          setMembers(memberSchema.parse(memberResponse));
+          setAssignableUsers(assignableUserSchema.parse(userResponse));
+        }
+      })
       .catch((cause: unknown) => { if (!cancelled) setError(cause instanceof Error ? cause.message : "无法读取项目成员"); });
     return () => { cancelled = true; };
   }, [selectedProject?.id, canManageSelected]);
@@ -2620,14 +2631,24 @@ function ProjectManagementPage({ onPage, onOpenProject }: {
     try {
       await request(`/projects/${encodeURIComponent(selectedProject.id)}/members`, { method: "PUT", body: JSON.stringify({ username: memberUsername, role: memberRole }) });
       setMemberUsername(""); setError("");
-      setMembers(memberSchema.parse(await request(`/projects/${encodeURIComponent(selectedProject.id)}/members`)));
+      const [memberResponse, userResponse] = await Promise.all([
+        request(`/projects/${encodeURIComponent(selectedProject.id)}/members`),
+        request(`/projects/${encodeURIComponent(selectedProject.id)}/assignable-users`),
+      ]);
+      setMembers(memberSchema.parse(memberResponse));
+      setAssignableUsers(assignableUserSchema.parse(userResponse));
     } catch (cause) { setError(cause instanceof Error ? cause.message : "更新成员失败"); }
   }
   async function removeMember(username: string) {
     if (!selectedProject) return;
     try {
       await request(`/projects/${encodeURIComponent(selectedProject.id)}/members/${encodeURIComponent(username)}`, { method: "DELETE" });
-      setMembers(memberSchema.parse(await request(`/projects/${encodeURIComponent(selectedProject.id)}/members`)));
+      const [memberResponse, userResponse] = await Promise.all([
+        request(`/projects/${encodeURIComponent(selectedProject.id)}/members`),
+        request(`/projects/${encodeURIComponent(selectedProject.id)}/assignable-users`),
+      ]);
+      setMembers(memberSchema.parse(memberResponse));
+      setAssignableUsers(assignableUserSchema.parse(userResponse));
     } catch (cause) { setError(cause instanceof Error ? cause.message : "移除成员失败"); }
   }
   const projectRows = (archived: boolean) => projects.filter((project) => !!project.archived_at === archived).map((project) => {
@@ -2673,12 +2694,16 @@ function ProjectManagementPage({ onPage, onOpenProject }: {
             <div className="management-section-heading"><strong>成员与权限</strong><span>所有者 / 编辑者 / 查看者</span></div>
             {!canManageSelected ? <p className="muted small">只有项目所有者或管理员可以分配项目权限。</p> : <>
               <form className="management-member-form" onSubmit={saveMember}>
-                <input required minLength={3} maxLength={32} aria-label="成员用户名" placeholder="已创建的用户名" value={memberUsername} onChange={(event) => setMemberUsername(event.target.value)} disabled={!!selectedProject.archived_at || !!state.busy} />
+                <select required aria-label="项目成员" value={memberUsername} onChange={(event) => setMemberUsername(event.target.value)} disabled={!!selectedProject.archived_at || !!state.busy || !assignableUsers.length}>
+                  <option value="">选择用户</option>
+                  {assignableUsers.map((account) => <option key={account.id} value={account.username}>{account.username}</option>)}
+                </select>
                 <select aria-label="项目角色" value={memberRole} onChange={(event) => setMemberRole(event.target.value as "editor" | "viewer")} disabled={!!selectedProject.archived_at || !!state.busy}>
                   <option value="editor">编辑者</option><option value="viewer">查看者</option>
                 </select>
-                <button className="primary" disabled={!!selectedProject.archived_at || !!state.busy}><UserPlus size={14} />添加或更新</button>
+                <button className="primary" disabled={!!selectedProject.archived_at || !!state.busy || !memberUsername}><UserPlus size={14} />添加或更新</button>
               </form>
+              {!assignableUsers.length && <p className="muted small">没有可分配的普通账户；请先在用户管理中创建。</p>}
               <ul className="access-list management-member-list">{members.map((member) => <li key={member.id}>
                 <span>{member.username}</span><small>{member.role === "owner" ? "所有者" : member.role === "editor" ? "编辑者" : "查看者"}</small>
                 {member.role !== "owner" && <button className="text-button" disabled={!!selectedProject.archived_at || !!state.busy} onClick={() => void removeMember(member.username)}>移除</button>}
@@ -2697,8 +2722,12 @@ function UserManagementPage({ onPage }: { onPage: (page: ManagementPageName) => 
   const [accounts, setAccounts] = useState<{ id: string; username: string; is_admin: boolean }[]>([]);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [resetTarget, setResetTarget] = useState<{ id: string; username: string } | null>(null);
+  const [resetDraft, setResetDraft] = useState("");
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(true);
+  const [workingId, setWorkingId] = useState("");
   async function reload() {
     setLoading(true);
     try { setAccounts(accountSchema.parse(await request("/admin/users"))); setError(""); }
@@ -2710,14 +2739,41 @@ function UserManagementPage({ onPage }: { onPage: (page: ManagementPageName) => 
     event.preventDefault();
     try {
       await request("/admin/users", { method: "POST", body: JSON.stringify({ username, password }) });
-      setUsername(""); setPassword(""); await reload();
+      setUsername(""); setPassword(""); setNotice(""); await reload();
     } catch (cause) { setError(cause instanceof Error ? cause.message : "创建账户失败"); }
+  }
+  async function resetAccountPassword(event: FormEvent) {
+    event.preventDefault();
+    if (!resetTarget) return;
+    setWorkingId(resetTarget.id);
+    try {
+      await request(`/admin/users/${encodeURIComponent(resetTarget.id)}/password`, {
+        method: "PUT", body: JSON.stringify({ password: resetDraft }),
+      });
+      setError(""); setNotice(`${resetTarget.username} 的密码已重置，其它登录会话已撤销。`);
+      setResetTarget(null); setResetDraft("");
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "重置密码失败"); }
+    finally { setWorkingId(""); }
+  }
+  async function deleteAccount(account: { id: string; username: string }) {
+    if (!window.confirm(`删除用户“${account.username}”？这会移除其项目成员权限，并永久删除该用户的设计任务/对话和分析记录。项目操作审计中的历史署名会保留。其拥有项目或运行中任务会阻止删除。`)) return;
+    setWorkingId(account.id);
+    setNotice("");
+    try {
+      const result = z.object({ deleted: z.literal(true), artifact_cleanup_pending: z.boolean() }).parse(
+        await request(`/admin/users/${encodeURIComponent(account.id)}`, { method: "DELETE" }),
+      );
+      await reload();
+      if (result.artifact_cleanup_pending) setError("账户已删除，但部分附件未能清理；请检查服务端存储权限。");
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "删除账户失败"); }
+    finally { setWorkingId(""); }
   }
   return <div className="management-shell">
     <ManagementHeader page="users" onPage={onPage} />
     <main className="management-content users-management-content">
       <div className="management-title"><div><span>ADMINISTRATION / ACCOUNTS</span><h1>用户管理</h1><p>创建登录账户；项目访问权限在项目管理中分配。</p></div></div>
       {error && <p className="warning-text management-error" role="alert">{error}</p>}
+      {notice && <p className="notice" role="status">{notice}</p>}
       <div className="users-management-layout">
         <section className="management-panel users-create-panel">
           <div className="management-panel-heading"><strong>创建账户</strong></div>
@@ -2731,11 +2787,32 @@ function UserManagementPage({ onPage }: { onPage: (page: ManagementPageName) => 
         <section className="management-panel users-list-panel">
           <div className="management-panel-heading"><strong>账户</strong><span>{accounts.length}</span></div>
           {loading ? <p className="muted small">正在读取…</p> : <ul className="access-list management-user-list">
-            {accounts.map((account) => <li key={account.id}><span>{account.username}</span><small>{account.is_admin ? "管理员" : "普通账户"}</small></li>)}
+            {accounts.map((account) => <li key={account.id}>
+              <span>{account.username}</span><small>{account.is_admin ? "管理员" : "普通账户"}</small>
+              {account.is_admin ? <small>受保护</small> : <div className="management-user-actions">
+                <button className="text-button" disabled={!!state.busy || workingId === account.id}
+                  onClick={() => { setResetTarget(account); setResetDraft(""); setError(""); setNotice(""); }}><RotateCcw size={12} />重置密码</button>
+                <button className="danger" disabled={!!state.busy || workingId === account.id}
+                  onClick={() => void deleteAccount(account)}><Trash2 size={12} />删除</button>
+              </div>}
+            </li>)}
           </ul>}
         </section>
       </div>
     </main>
+    {resetTarget && <Modal title={`重置 ${resetTarget.username} 的密码`} onClose={() => setResetTarget(null)}>
+      <form onSubmit={resetAccountPassword}>
+        <div className="modal-content">
+          <label className="stacked-label">新密码<input autoFocus required minLength={12} maxLength={256} type="password" autoComplete="new-password" value={resetDraft} onChange={(event) => setResetDraft(event.target.value)} /></label>
+          <p className="muted small">至少 12 位。该用户的其它登录会话会立即撤销。</p>
+          {error && <p className="warning-text" role="alert">{error}</p>}
+        </div>
+        <footer>
+          <button type="button" className="secondary" onClick={() => setResetTarget(null)}>取消</button>
+          <button className="primary" disabled={!!state.busy || workingId === resetTarget.id}><ShieldCheck size={14} />重置密码</button>
+        </footer>
+      </form>
+    </Modal>}
   </div>;
 }
 function DrawingAnnotationsDialog({ project, topologySelection, onClose }: {

@@ -615,6 +615,65 @@ class Store:
             raise DesignError("username_taken", "用户名已存在", 409) from None
         return self.user_by_id(user_id)
 
+    def reset_user_password(self, user_id: str, password_hash: str, current_session_hash: str):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM users WHERE id=?", (user_id,)).fetchone():
+                raise DesignError("user_not_found", "用户不存在", 404)
+            db.execute("UPDATE users SET password_hash=? WHERE id=?", (password_hash, user_id))
+            db.execute("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", (user_id, current_session_hash))
+        return {"password_reset": True}
+
+    def delete_user(self, user_id: str):
+        artifact_root = self.artifacts.resolve()
+        analysis_root = self.artifacts / "analyses"
+        if self.artifacts.is_symlink() or analysis_root.is_symlink() or analysis_root.resolve().parent != artifact_root:
+            raise DesignError("invalid_artifact", "用户分析文件根目录路径无效；未删除用户", 500)
+        attachment_ids, analysis_dirs = set(), set()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            user = db.execute("SELECT is_admin FROM users WHERE id=?", (user_id,)).fetchone()
+            if user is None:
+                raise DesignError("user_not_found", "用户不存在", 404)
+            if user[0]:
+                raise DesignError("admin_account_protected", "管理员账户不能删除", 409)
+            if db.execute("SELECT 1 FROM project_members WHERE user_id=? AND role='owner' LIMIT 1", (user_id,)).fetchone():
+                raise DesignError("user_owns_projects", "该用户仍拥有项目；请先处理所有权或相关项目", 409)
+            if (db.execute("SELECT 1 FROM design_tasks WHERE user_id=? AND status IN ('queued','running') LIMIT 1", (user_id,)).fetchone()
+                    or db.execute("SELECT 1 FROM analysis_runs WHERE user_id=? AND status='running' LIMIT 1", (user_id,)).fetchone()):
+                raise DesignError("user_busy", "该用户有任务或分析正在运行；完成或取消后再删除", 409)
+            for (payload,) in db.execute("SELECT payload_json FROM design_tasks WHERE user_id=?", (user_id,)):
+                try:
+                    bundle_id = json.loads(payload).get("attachment_bundle_id")
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                if isinstance(bundle_id, str) and re.fullmatch(r"[0-9a-f]{32}", bundle_id):
+                    attachment_ids.add(bundle_id)
+            for (run_id,) in db.execute("SELECT id FROM analysis_runs WHERE user_id=?", (user_id,)):
+                if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f-]{36}", run_id):
+                    raise DesignError("invalid_artifact", "用户分析文件标识无效；未删除用户", 500)
+                path = analysis_root / run_id
+                resolved = path.resolve()
+                if (path.is_symlink() or not resolved.is_relative_to(artifact_root)
+                        or resolved.parent != analysis_root.resolve()):
+                    raise DesignError("invalid_artifact", "用户分析文件路径无效；未删除用户", 500)
+                analysis_dirs.add(resolved)
+            db.execute("DELETE FROM users WHERE id=?", (user_id,))
+        cleanup_pending = False
+        for directory in analysis_dirs:
+            try:
+                shutil.rmtree(directory)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                cleanup_pending = True
+        if attachment_ids:
+            from .attachments import remove_attachment_bundle
+            for bundle_id in attachment_ids:
+                remove_attachment_bundle(self.directory, bundle_id)
+                cleanup_pending |= (self.directory / "agent-attachments" / bundle_id).exists()
+        return {"deleted": True, "artifact_cleanup_pending": cleanup_pending}
+
     @staticmethod
     def _user(row):
         return None if row is None else {"id": row[0], "username": row[1], "is_admin": bool(row[2]), "created_at": row[3]}
@@ -675,6 +734,13 @@ class Store:
         with self.connect() as db:
             return [dict(zip(("id", "username", "role"), row)) for row in db.execute(
                 "SELECT u.id,u.username,m.role FROM project_members m JOIN users u ON u.id=m.user_id WHERE m.project_id=? ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'editor' THEN 1 ELSE 2 END,u.username COLLATE NOCASE", (project_id,))]
+
+    def project_assignable_users(self, project_id: str):
+        self.load_raw(project_id)
+        with self.connect() as db:
+            return [dict(zip(("id", "username"), row)) for row in db.execute(
+                "SELECT u.id,u.username FROM users u WHERE u.is_admin=0 AND NOT EXISTS (SELECT 1 FROM project_members m WHERE m.project_id=? AND m.user_id=u.id AND m.role='owner') ORDER BY u.username COLLATE NOCASE",
+                (project_id,))]
 
     def set_project_member(self, project_id: str, username: str, role: str):
         self.load_raw(project_id)
