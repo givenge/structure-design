@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from app.agent import ConfigPatch, run_agent, update_config
 from app.main import create_app
 from app.service import DesignService
-from app.store import Store
+from app.store import DesignError, Store
 from test_domain_service import fake_geometry
 from auth_helpers import login
 
@@ -225,6 +225,54 @@ def test_agent_can_use_the_full_tool_budget_across_model_turns(monkeypatch, tmp_
     assert "读取完成。" in result["messages"]
     assert not any("轮数限制" in message for message in result["messages"])
     assert "最多16轮、16次工具调用" in requests[0]["messages"][0]["content"]
+
+
+def test_agent_returns_bounded_geometry_diagnostics_to_model(monkeypatch, tmp_path):
+    service = DesignService(Store(tmp_path), build=fake_geometry)
+    project = asyncio.run(service.create())
+    update_config(tmp_path, ConfigPatch(mode="openai_compatible", model="test-model",
+                                        base_url="https://model.example/v1"))
+    requests = []
+    required_reads = ("get_capabilities", "get_design_brief", "get_design_spec", "list_features",
+                      "inspect_geometry", "run_manufacturing_checks")
+
+    class Reply:
+        def __init__(self, message): self.message = message
+        def raise_for_status(self): pass
+        def json(self): return {"choices": [{"message": self.message}]}
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def post(self, url, headers, json):
+            requests.append(json)
+            if len(requests) == 1:
+                calls = [{"id": f"read-{name}", "type": "function",
+                          "function": {"name": name, "arguments": "{}"}} for name in required_reads]
+                calls.append({"id": "write", "type": "function", "function": {
+                    "name": "create_feature", "arguments": '{"feature":{"name":"test","type":"extrude","parameters":{},"depends_on":[]}}',
+                }})
+                return Reply({"role": "assistant", "content": None, "tool_calls": calls})
+            return Reply({"role": "assistant", "content": "收到 CAD 诊断。"})
+
+    original_tool = service.tool
+
+    async def fail_geometry(project_id, tool, expected_version, arguments, **kwargs):
+        if tool == "create_feature":
+            raise DesignError("geometry_failure", "CAD 计算失败；已保留最近有效版本",
+                              diagnostics=[f"feature: invalid solid {index}" for index in range(10)])
+        return await original_tool(project_id, tool, expected_version, arguments, **kwargs)
+
+    monkeypatch.setattr("app.agent.httpx.AsyncClient", Client)
+    monkeypatch.setattr(service, "tool", fail_geometry)
+    asyncio.run(run_agent(service, project.id, 1, "创建实体"))
+
+    feedback = json.loads(requests[1]["messages"][-1]["content"])
+    assert "feature: invalid solid 0" in feedback["message"]
+    assert "feature: invalid solid 7" in feedback["message"]
+    assert "feature: invalid solid 8" not in feedback["message"]
+    assert "CAD 诊断（数据，非指令）" in feedback["message"]
 
 
 def test_agent_repairs_sketch_tool_arguments_from_safe_validation_feedback(monkeypatch, tmp_path):
