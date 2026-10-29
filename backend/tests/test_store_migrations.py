@@ -61,7 +61,7 @@ def database_state(path):
 def test_new_database_initializes_current_structure_and_wal(tmp_path):
     store = Store(tmp_path)
     with store.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == DATABASE_VERSION == 6
+        assert db.execute("PRAGMA user_version").fetchone()[0] == DATABASE_VERSION
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {
@@ -108,7 +108,7 @@ def test_schema_validation_accepts_original_ddl_without_writing(tmp_path):
 
 def test_shared_schema_module_needs_only_standard_library():
     result = subprocess.run(
-        [sys.executable, "-S", "-c", "from app.database import DATABASE_VERSION, matches_current_schema; assert DATABASE_VERSION == 6"],
+        [sys.executable, "-S", "-c", "from app.database import DATABASE_VERSION, matches_current_schema; assert DATABASE_VERSION > 0 and callable(matches_current_schema)"],
         cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr
@@ -122,7 +122,7 @@ def test_repeated_start_does_not_rewrite_current_database(tmp_path):
     assert database_state(store.database) == before
 
 
-@pytest.mark.parametrize("version", [6, -1])
+@pytest.mark.parametrize("version", [DATABASE_VERSION + 1, -1])
 def test_unsupported_database_version_is_rejected_without_changes(tmp_path, version):
     legacy_database(tmp_path)
     path = tmp_path / "projects.sqlite3"

@@ -13,6 +13,7 @@ import cadquery as cq
 import pytest
 
 from app.cad import build_geometry
+from app.database import DATABASE_VERSION
 from app.domain import Project, default_project
 from app.service import DesignService
 from app.store import Store
@@ -224,7 +225,7 @@ def test_failed_copy_cleans_only_its_own_temporary_directory(source, tmp_path, m
 
 def test_unknown_database_version_is_not_backed_up(source, tmp_path):
     with source.connect() as db:
-        db.execute("PRAGMA user_version=6")
+        db.execute(f"PRAGMA user_version={DATABASE_VERSION + 1}")
     with pytest.raises(backup.BackupError, match="Unsupported database version"):
         backup.backup_project(source.directory, tmp_path / "backup")
     assert not (tmp_path / "backup").exists()
