@@ -1,5 +1,13 @@
 # 本轮验证记录
 
+## 2026-10-29：ARM 全流程验收与网页使用手册
+
+- 生产工作台：创建新的演示外壳项目，不修改既有生产项目。模板生成有效 OCCT 实体。远程模型将下壳参数改为 180 × 120 × 45 mm、壁厚 2.4 mm、外圆角 6 mm，写入 v2；同版报告如实指出装配总高 47.2 mm 超过原项目约束。将演示项目尺寸约束暂存为 200 × 140 × 60 mm 并保存到 v3 后，报告显示 **25 通过、0 需修改、8 未验证**。v3 包含两件制造实体，工程图/强度/密封等未验证项保持未验证。操作日志显示 `已下载 STEP · v3`；没有独立读取/校验下载文件的字节内容。演示项目已归档，原有项目与管理员数据未改。
+- 项目/用户管理：ARM 上创建仅绑定 `127.0.0.1:43018` 的临时 FastAPI 实例，`DESIGN_DATA_DIR=/tmp/structure-design-manual-20261029-a1e8a6a`，健康接口返回200。临时数据库中创建管理员、普通用户和空白项目，验证可分配用户选择器、viewer→editor 角色切换、归档后从 `/api/v1/projects` 隐藏、恢复、密码重置和用户/项目删除。密码重置后旧用户会话及旧密码登录均为401，新密码登录200，管理员会话仍有效；删除后剩余一个管理员且没有项目。临时实例、目录及 SSH 隧道已关闭并删除；测试没有访问生产项目库。
+- 网页手册：新增 `frontend/public/manual.html`，路径为 `https://arm.grandy.fun:8096/manual.html`；工作台与管理页都增加“使用手册”入口。页面内含10张来自本次实际界面的截图，账户/项目管理截图仅使用合成测试账户和隔离库。HTTP 手册及截图返回200；生产工作台导航可见手册链接。
+- 验证：本地 `cd frontend && npm run build` → 成功（Vite 1.46s）；远端 `cd /home/ubuntu/structure-design && make build` → 成功（Vite 5.06s），`structure-design.service` 重启后 active；`git diff --check` 通过。手册及10张截图逐项、公网 health、auth/status HTTP 均为200；health 的 `production_validated=false` 保持。构建保留 Zod 注释提示与 Three.js 508.45 kB chunk 提示。未运行完整自动测试套件。
+- 接续状态：P1.7/P1.8 保持 `[ ]`，本轮未覆盖活动任务/分析对归档删除的拒绝、管理员/项目所有者删除保护及关联工件实际清理，不能据此标为完全验收。下一步在隔离目录补齐这些边界，再继续 P8.1 独立持久数据卷上的备份/恢复验收。
+
 ## 2026-10-29：ARM 用户管理增强部署
 
 - 提交 `4b44ede` 已推送并部署至 `/home/ubuntu/structure-design`。部署前创建 `/home/ubuntu/structure-design-backups/pre-user-controls-20261029-4b44ede` 并验证 **56 个文件**，备份目录权限 `0700`。
