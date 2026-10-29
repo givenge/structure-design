@@ -15,7 +15,14 @@
 ## 2026-10-29：提高慢速 CI 环境的浏览器流程时限
 
 - 提交 `31a7b0b` 的后端工程图/STEP 回归通过；浏览器关键流程在 GitHub runner 的总时限120秒处超时，日志显示执行到草图编辑检查，未得到交互断言失败。相同提交本地 `cd frontend && npm run test:e2e -- --grep 'first-run admin creates a CAD project and downloads STEP and PDF'` → **1 passed /55.7s**。
-- 将 Playwright 单用例总时限从120秒提高至300秒，`expect` 单步时限维持60秒。改后本地重复 `npm run test:e2e -- --grep 'first-run admin creates a CAD project and downloads STEP and PDF'` → **1 passed /59.5s**；该配置变更待推送及 Actions 复验，ARM 部署尚未执行。
+- 将 Playwright 单用例总时限从120秒提高至300秒，`expect` 单步时限维持60秒。改后本地重复 `npm run test:e2e -- --grep 'first-run admin creates a CAD project and downloads STEP and PDF'` → **1 passed /59.5s**；提交 `74a3aa7` 的 CI `40846004600` 浏览器关键流程通过，job **4m31s**。
+
+## 2026-10-29：推送 CAD/CI 更新并部署 ARM
+
+- 推送提交：`5c899c9`（通用 CAD 与按改动选择 CI）、`31a7b0b`（工程图参数表省略空参数，保留 `operation=add`）及 `74a3aa7`（Playwright 总时限300秒）。首轮全量 CI `40840616915` 后端 **515 passed /2 failed /958.76s**，两项为 sweep/loft schedule 旧断言；修复后定向工程图/STEP 后端回归通过，但当时浏览器流程超时。提高时限后 CI `40846004600` 浏览器流程成功，整轮4m31s；选择器13项本地测试通过。没有因首轮测试失败而部署。
+- 部署前将 ARM `/home/ubuntu/structure-design-data` 备份到 `/home/ubuntu/structure-design-backups/pre-cad-ci-20261029-5c899c9`，备份工具 `verify` 显示 **56 files**，目录权限 `0700`、owner `ubuntu`。保留该备份用于回滚。
+- ARM `/home/ubuntu/structure-design` 快进至 `74a3aa7`，工作树干净。SciPy 1.18.1 及其余锁定依赖均已安装；`make build` 成功（Vite 4.95s）。使用 `sudo -n systemctl restart structure-design.service` 后服务 active，loopback health、公网首页、`/api/v1/health` 和 `/api/v1/auth/status` 均 HTTP 200；认证仍已初始化（`setup_required=false`），health `production_validated=false` 未改变。生产前端 bundle 已更新。
+- 部署后正式库和部署前 SQLite 备份均 `PRAGMA integrity_check=ok`；projects/users/versions/members/tasks/analysis_runs 核心计数分别为 **3/1/35/3/24/0**，所有 `versions(project_id,version,data)` 汇总摘要一致，项目数据未变。未在生产执行设计写入、账户管理或删除操作；未用已登录的公网浏览器再跑 UI smoke，验证范围为 GitHub Playwright 临时库、本地 Playwright 和 ARM HTTP/数据库检查。独立数据卷仍未接入，P8.1 继续未验收。
 
 ## 2026-10-29：GitHub Actions 数据库版本断言修复
 

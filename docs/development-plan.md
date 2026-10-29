@@ -4,7 +4,7 @@
 
 ## 当前接续点
 
-- 本次 GitHub CI 定向验证（2026-10-29）：`5c899c9` 首轮全量 Actions `40840616915` 后端 **515 passed /2 failed**，为 sweep/loft 工程图参数行断言过期；已在 `31a7b0b` 修复空参数行并更新断言。该提交的工程图/STEP 后端及浏览器 CI 中，后端回归通过，浏览器流程超过原120秒总时限；Playwright 总时限已改为300秒，本地复验 **1 passed /59.5s**。定向 Actions 复验待运行；ARM 仍运行旧版本。CI 选择器13项通过，未知/共享代码会扩大验证范围。
+- 本次 CI 定向验证与 ARM 部署（2026-10-29）：`5c899c9` 首轮全量 CI `40840616915` 后端 **515 passed /2 failed**，修复 sweep/loft 工程图参数行并推送 `31a7b0b`；对应后端工程图/STEP 回归通过，浏览器流程在120秒总时限超时，本地同流程通过。Playwright 总时限提高至300秒，`74a3aa7` 的浏览器-only CI `40846004600` **成功 /4m31s**，本地 E2E 1 passed/59.5s。公开 ARM 已快进到 `74a3aa7`，SciPy 1.18.1 已安装，`make build` 成功、systemd active、公网首页/health/auth-status HTTP 200。部署前备份56文件并 verify；当前库与备份 SQLite integrity 均为 ok，3项目/1用户/35版本/24任务一致，全部设计版本快照摘要一致。health `production_validated=false` 保持。详见 `docs/validation.md`。下一步继续 P8.1 独立数据卷接入；ARM 登录浏览器 smoke 未做。
 - P2.6（2026-10-29）：空白项目可从无依赖的草图 extrude/revolve/sweep/loft 根特征创建独立制造零件，后续通用特征在该零件内融合/切除；项目树、零件定义/实例同步、真实 OCCT 与 STEP 保存、草图 XY/XZ/YZ 前端入口及 Agent 组合建模规则已接通。主管、支管和两路切孔的真实 CAD→STEP 回归通过。单根限制已由下方 P2.7 扩展；流道连通性检查和制造级压接接口校验仍不在该项范围内。
 - 本次 P2.7（2026-10-29）：同项目支持多个独立参数化根体和一个现有 shell；特征通过直接依赖一个根体明确归属，跨体依赖/目标会在领域模型与 CAD worker 两层拒绝。各根独立增量重算、同步 PartDefinition/PartInstance、允许重复实例并合并为真实多实体 STEP。前端支持选择现有零件或新建独立零件，Agent 规则已更新。定向后端 72 passed、前端 160 passed、Playwright 1 passed；生产构建成功。未部署 ARM。详见 `docs/validation.md`。
 - 本次 P2.8（2026-10-29）：工作台新增独立草图编辑器，支持 XY/XZ/YZ 平面、全局原点、直线/圆弧/圆新增编辑删除、构造几何、当前 schema 的约束增删改；变更经前端 schema 校验后暂存，顶栏统一 CAS 保存，真实 CAD 报告显示状态/自由度/诊断。浏览器通过新建、修改、删除实体和约束及多次真实重算；欠约束可保存、矛盾约束仍由后端拒绝。`test_sketch.py` 4 passed、Vitest 163 passed、Playwright 1 passed/35.5s、生产构建通过。未部署 ARM。详见 `docs/validation.md`。
