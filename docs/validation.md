@@ -2122,3 +2122,11 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 隔离 `TestClient` 回归覆盖管理员删除拒绝、项目所有者账户删除拒绝、queued task/running analysis 期间删除拒绝。密码重置后目标用户旧 session 立即失效，新密码可登录，执行重置的管理员 session 仍有效。
 - 普通 editor 账户删除后，其 project membership、sessions、tasks/task events/task steps、analysis runs 及分析工件目录、任务附件包均移除；项目仍可读取且版本工件保留，项目级 operations 记录数不变。
 - `sh scripts/test-backend.sh -q --tb=short backend/tests/test_project_management.py backend/tests/test_user_management.py` → **9 passed /3.31s**（Starlette/httpx 弃用提醒）；两个新增测试文件 `py_compile` 和 `git diff --check` 通过。全部使用临时 `TestClient` 数据库及 fake geometry，未读写 ARM 生产数据。P1.7/P1.8 已验收；仅 P8.1 独立持久卷仍受外部环境限制。
+
+## 2026-10-29：Agent 工作流优化及 ARM DN15 三通实际测试
+
+- 实际 Agent 任务在 8 轮内仅完成两个外形根体，因达到轮数限制停止。将 `MAX_AGENT_TURNS` 对齐到已有 `MAX_TOOL_CALLS=16`，系统提示也同步显示 16/16；回归测试用 9 轮工具调用确认模型仍可收尾。
+- 后续 ARM 运行显示，CAD 重算的 `DesignError` 带有 OCCT `diagnostics`，但 Agent 只转发通用错误文本。`_tool_error_message` 现仅对 `geometry_failure` 转发最多 8 条、每条 240 字符的诊断，并标注其为数据而非指令。另补充 Boolean 结果之后的原生特征依赖说明，避免错误填写仅适用于导入 STEP 零件的 `target_definition_id`。
+- 本地 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py` → **20 passed /9.72s**（后续仅系统提示增加一项断言后再次运行 **20 passed /10.16s**）；`git diff --check` 通过。ARM 已更新至 `3168fac`，服务 active，health `status=ok`、`production_validated=false`；`make build` 于 `38c9e29` 成功，之后的纯后端提交均通过远端 `py_compile backend/app/agent.py`。
+- ARM 测试项目从 v10 的两个相交根体开始。Agent 在 v12 创建了 `tee_fused_body`，OCCT 得到 1 个实体、精确相交消失；v17 增加主管/支管 Ø14.4 流道切除；v18 增加三端外部凸台；v19 增加三端半径8.1、长度23 mm承口孔及主管/支管流道清肩切除。最终 v19 有效 B-rep 1 个实体，体积 **16831.685 mm³**，包络 **124.4×73.3×22.2 mm**，精确干涉列表为空；同版制造检查 **1项通过、0项需修改、2项未验证**。STEP 导出工具返回 v19 的成功 URL，但未返回文件大小或摘要。
+- 工具和现有报告没有专项流道连通性或独立孔径/长度测量，因此不能把单实体与有效 B-rep 等同为通道连通已验证，也不能声称标准尺寸全项符合。模型采用直角管交汇和阶梯肩部概念近似；LS/HS 图5基准、交汇区局部壁厚、密封/O形圈、压接、耐压、流量、材料性能及专业制造能力仍未验证。v19 仍保留 `material.imported_properties` 与 `simulation.mechanical_thermal` 两项未验证，未修改 brief/spec，未做数据库迁移。
