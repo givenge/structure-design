@@ -280,6 +280,8 @@ def _drawing_schedules(project):
             dimension_rows.append([part_name[:20], feature.get("name", feature["feature_id"]),
                                    feature["feature_id"], f"depends_on[{index + 1}]", dependency])
         for key, value in parameters.items():
+            if value is None or value == "":
+                continue
             values = value if isinstance(value, list) else [value]
             for index, item in enumerate(values):
                 if isinstance(item, bool):

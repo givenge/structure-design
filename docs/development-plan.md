@@ -4,7 +4,7 @@
 
 ## 当前接续点
 
-- 本次 GitHub CI 定向验证（2026-10-29）：CI 按变更路径运行对应后端模块、求解器、前端构建/单测和浏览器流程；文档改动跳过代码套件；共享契约、未知或工作流/依赖变更回退到全量。选择器单测 13 项通过，YAML 解析及 `git diff --check` 通过。工作流改动尚未推送，GitHub Actions 尚未实际运行；由于工作流本身变更，首次 Actions 会跑全套。下一步推送后确认全量基线成功，再观察后续局部变更的 CI 耗时。
+- 本次 GitHub CI 定向验证（2026-10-29）：已推送 `5c899c9`，首轮全量 Actions `40840616915` 的后端结果为 **515 passed /2 failed**，失败是 sweep/loft 工程图参数行断言未包含新增 `operation=add`，且报告打印了内部空 `target_feature_id`。已修正工程图跳过空参数并更新断言；定向用例 **2 passed**、语法检查及 `git diff --check` 通过。ARM 尚未切换，等待修正提交的定向 CI 后继续部署；CI 选择器单测 13 项通过，未知/共享代码仍扩大验证范围。
 - P2.6（2026-10-29）：空白项目可从无依赖的草图 extrude/revolve/sweep/loft 根特征创建独立制造零件，后续通用特征在该零件内融合/切除；项目树、零件定义/实例同步、真实 OCCT 与 STEP 保存、草图 XY/XZ/YZ 前端入口及 Agent 组合建模规则已接通。主管、支管和两路切孔的真实 CAD→STEP 回归通过。单根限制已由下方 P2.7 扩展；流道连通性检查和制造级压接接口校验仍不在该项范围内。
 - 本次 P2.7（2026-10-29）：同项目支持多个独立参数化根体和一个现有 shell；特征通过直接依赖一个根体明确归属，跨体依赖/目标会在领域模型与 CAD worker 两层拒绝。各根独立增量重算、同步 PartDefinition/PartInstance、允许重复实例并合并为真实多实体 STEP。前端支持选择现有零件或新建独立零件，Agent 规则已更新。定向后端 72 passed、前端 160 passed、Playwright 1 passed；生产构建成功。未部署 ARM。详见 `docs/validation.md`。
 - 本次 P2.8（2026-10-29）：工作台新增独立草图编辑器，支持 XY/XZ/YZ 平面、全局原点、直线/圆弧/圆新增编辑删除、构造几何、当前 schema 的约束增删改；变更经前端 schema 校验后暂存，顶栏统一 CAS 保存，真实 CAD 报告显示状态/自由度/诊断。浏览器通过新建、修改、删除实体和约束及多次真实重算；欠约束可保存、矛盾约束仍由后端拒绝。`test_sketch.py` 4 passed、Vitest 163 passed、Playwright 1 passed/35.5s、生产构建通过。未部署 ARM。详见 `docs/validation.md`。

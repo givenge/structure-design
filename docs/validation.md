@@ -4,7 +4,13 @@
 
 - 新增变更分类器与单一聚合 `test` job：文档变更跳过代码套件；后端测试文件只跑对应模块，公共夹具/共享领域代码跑完整后端；后端应用源文件还跑浏览器关键流程；solver-only 只跑 solver 基线；前端变更跑 Vitest、生产构建和浏览器流程；仅 E2E 变更跑浏览器流程。工作流、依赖/测试脚本、未知根配置及手动 `workflow_dispatch` 仍执行完整回归。保留名为 `test` 的汇总状态，供现有 branch protection 使用。
 - 变更分类器 `python3 -m unittest scripts.test_ci_changed_tests -v` → **13 passed**，覆盖路径分类、push/PR SHA 范围及手动全量；另对 docs-only、frontend、backend materials、共享后端夹具和 solver-only 路径做选择器冒烟检查，结果符合预期；Ruby YAML parser 成功解析 workflow；`py_compile` 与 `git diff --check` 通过。
-- 未运行全套产品测试或 GitHub Actions。工作流改动本身会触发全套，所以首轮 Actions 是安全基线；本地未推送，尚无远端 Actions 结果。后续依据首轮和局部提交结果修正映射。
+- 本地实施时未运行全套产品测试；工作流改动本身会触发首轮全量 Actions。首轮实际结果及针对性修正见下一节。
+
+## 2026-10-29：修正首轮全量 CI 的工程图参数行断言
+
+- 首轮 Actions `40840616915` 的后端套件 **515 passed /2 failed /958.76s**。两项是同一个 sweep/loft 参数化用例：新增 `operation=add` 后尺寸表包含新参数，旧断言未更新；参数模型还会为可选 `target_feature_id` 序列化空字符串，工程图因此多了一条空白行。
+- `_drawing_schedules` 现在略过 `None`/空字符串参数，保留明确的 `operation=add`；用例同时断言操作行存在、空目标行不出现。定向命令 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_drawing_sources.py::test_real_sweep_and_loft_details_bind_final_step_and_complete_sources` → **2 passed /1 弃用提醒 /34.92s**；`py_compile` 和 `git diff --check` 通过。
+- 首轮 CI 未运行 solver、前端、构建或浏览器步骤。修正提交尚未推送，等待相关 CI 后再部署 ARM；预部署备份 `/home/ubuntu/structure-design-backups/pre-cad-ci-20261029-5c899c9` 已验证（56 文件，目录0700），正式服务仍运行旧版本。
 
 ## 2026-10-29：GitHub Actions 数据库版本断言修复
 

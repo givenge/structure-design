@@ -101,11 +101,14 @@ def test_real_sweep_and_loft_details_bind_final_step_and_complete_sources(tmp_pa
         feature_rows = [row[3:] for row in rows if row[2] == kind]
         assert feature_rows[:2] == [["特征类型", kind], ["depends_on[1]", "shell"]]
         if kind == "sweep":
-            assert feature_rows[2:] == [["profile_sketch_id", "sweep-profile"], ["path_sketch_id", "sweep-path"]]
+            assert feature_rows[2:] == [["profile_sketch_id", "sweep-profile"],
+                                        ["path_sketch_id", "sweep-path"], ["operation", "add"]]
         else:
             assert feature_rows[2:] == [["section_sketch_ids[1]", "section-z"],
                                        ["section_sketch_ids[2]", "section-a"],
-                                       ["section_sketch_ids[3]", "section-m"], ["ruled", "否"]]
+                                       ["section_sketch_ids[3]", "section-m"], ["ruled", "否"],
+                                       ["operation", "add"]]
+        assert ["target_feature_id", ""] not in feature_rows
         stored_sketches = {sketch["sketch_id"]: sketch for sketch in project["sketches"]}
         for source in sketches:
             sketch = stored_sketches[source["sketch_id"]]
