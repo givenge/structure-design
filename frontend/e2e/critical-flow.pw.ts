@@ -21,6 +21,9 @@ test("first-run admin creates a CAD project and downloads STEP and PDF", async (
   await shellFeature.click();
   await expect(shellFeature).toHaveAttribute("aria-pressed", "true");
   await expect(shellFeature.locator("xpath=..")).toHaveClass(/selected/);
+  const bossFeature = page.getByRole("button", { name: "螺丝柱 1", exact: true });
+  await bossFeature.click();
+  await expect(bossFeature).toHaveAttribute("aria-pressed", "true");
 
   await page.getByRole("button", { name: "添加特征" }).first().click();
   await page.getByLabel("特征类型").selectOption({ label: "圆孔" });

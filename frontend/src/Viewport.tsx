@@ -5,6 +5,7 @@ import { Box, Layers3, MousePointer2, Plus, RotateCcw } from "lucide-react";
 import { useDesign } from "./store";
 import type { BrepReference, Feature, Geometry, Pose, StaticField } from "./schema";
 import { createSectionCap } from "./section-cap";
+import { featureTriangleIndices } from "./featureHighlight";
 const emptyIds: string[] = [];
 export type ViewOptions = {
   projection: "orthographic" | "perspective";
@@ -199,8 +200,9 @@ export default function Viewport({
     for (const part of geometry.parts) {
       if (part.feature_ids.some((id) => hiddenParts.has(id))) continue;
       if (visibleStaticField?.instance_id === part.part_id) continue;
-      const selectedPart = !!selectedPartId && (part.part_id === selectedPartId || part.feature_ids.includes(selectedPartId));
-      const hasFeatureBounds = selectedFeatureBounds.some((item) => item.part_id === part.part_id);
+      const selectedPart = !!selectedPartId && part.part_id === selectedPartId;
+      const selectedFeature = !!selectedPartId && part.feature_ids.includes(selectedPartId);
+      const selectedFeatureBound = selectedFeatureBounds.find((item) => item.part_id === part.part_id);
       const isLid = part.feature_ids.some(
         (id) => features?.find((f) => f.feature_id === id)?.type === "lid",
       );
@@ -243,6 +245,25 @@ export default function Viewport({
       scene.add(mesh);
       meshes.push(mesh);
       addSectionCap(meshGeometry, mesh.position, color, opacity);
+      if (!selectedPart && selectedFeatureBound) {
+        // The final fused mesh has no face-to-feature map, so constrain the visual overlay to the CAD feature bounds.
+        const indices = featureTriangleIndices(part.mesh.vertices, part.mesh.triangles, selectedFeatureBound.bbox);
+        if (indices.length) {
+          const featureGeometry = new THREE.BufferGeometry();
+          featureGeometry.setAttribute("position", meshGeometry.getAttribute("position"));
+          featureGeometry.setIndex(indices);
+          featureGeometry.computeVertexNormals();
+          const featureMesh = new THREE.Mesh(featureGeometry, new THREE.MeshStandardMaterial({
+            color: 0xf0a33a, emissive: 0x59350e, emissiveIntensity: 0.55,
+            metalness: 0.12, roughness: 0.43, transparent: opacity < 1, opacity,
+            side: THREE.DoubleSide, clippingPlanes: view.clip ? [plane] : [],
+            polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+          }));
+          featureMesh.position.copy(mesh.position);
+          featureMesh.renderOrder = 2;
+          scene.add(featureMesh);
+        }
+      }
       const edges = new THREE.LineSegments(
         new THREE.EdgesGeometry(meshGeometry, 26),
         new THREE.LineBasicMaterial({
@@ -267,7 +288,7 @@ export default function Viewport({
         scene.add(edgeOverlay);
         topologyEdges.push(edgeOverlay);
       }
-      if (view.bbox || selectedPart && !hasFeatureBounds) {
+      if (view.bbox || (selectedPart || selectedFeature) && !selectedFeatureBound) {
         const box = new THREE.Box3(
           new THREE.Vector3(...part.bbox.min),
           new THREE.Vector3(...part.bbox.max),
