@@ -68,10 +68,15 @@ _PARAMETERS = {
     "sheet_blank": {"length", "width", "thickness"},
     "flange": {"side", "direction", "position", "length", "height", "inside_radius", "corner_relief"},
     "sheet_cutout": {"shape", "x", "y", "length", "width", "corner_radius", "min_edge_distance"},
-    "extrude": {"sketch_id", "length", "reverse"},
-    "cut": {"sketch_id", "length", "reverse"},
-    "hole": {"sketch_id", "length", "reverse"},
-    "revolve": {"sketch_id", "angle_degrees", "axis", "axis_position", "operation", "target_feature_id"},
+    "extrude": {"sketch_id", "length", "reverse", "channel_group_id", "channel_port_id", "channel_expected_port_count",
+                 "channel_bore_diameter_target_mm", "channel_seat_diameter_target_mm", "channel_seat_length_target_mm"},
+    "cut": {"sketch_id", "length", "reverse", "channel_group_id", "channel_port_id", "channel_expected_port_count",
+            "channel_bore_diameter_target_mm", "channel_seat_diameter_target_mm", "channel_seat_length_target_mm"},
+    "hole": {"sketch_id", "length", "reverse", "channel_group_id", "channel_port_id", "channel_expected_port_count",
+             "channel_bore_diameter_target_mm", "channel_seat_diameter_target_mm", "channel_seat_length_target_mm"},
+    "revolve": {"sketch_id", "angle_degrees", "axis", "axis_position", "operation", "target_feature_id", "channel_group_id",
+                "channel_port_id", "channel_expected_port_count", "channel_bore_diameter_target_mm",
+                "channel_seat_diameter_target_mm", "channel_seat_length_target_mm"},
     "fillet": {"target_feature_id", "size", "edge_set", "edge_reference_id", "edge_fingerprint", "edge_part_id", "topology_design_version", "face_reference_id", "face_fingerprint", "face_part_id", "face_topology_design_version"},
     "chamfer": {"target_feature_id", "size", "edge_set", "edge_reference_id", "edge_fingerprint", "edge_part_id", "topology_design_version", "face_reference_id", "face_fingerprint", "face_part_id", "face_topology_design_version"},
     "hollow": {"target_feature_id", "thickness", "direction", "face_reference_id", "face_fingerprint", "face_part_id", "face_topology_design_version"},
@@ -79,8 +84,12 @@ _PARAMETERS = {
     "pattern": {"target_feature_id", "count", "spacing", "axis", "mode", "row_count", "row_spacing", "datum_id", "angle_degrees"},
     "mirror": {"target_feature_id", "plane", "offset"},
     "boolean": {"operation", "target_feature_id", "tool_feature_id"},
-    "sweep": {"profile_sketch_id", "path_sketch_id", "operation", "target_feature_id"},
-    "loft": {"section_sketch_ids", "ruled", "operation", "target_feature_id"},
+    "sweep": {"profile_sketch_id", "path_sketch_id", "operation", "target_feature_id", "channel_group_id", "channel_port_id",
+              "channel_expected_port_count", "channel_bore_diameter_target_mm", "channel_seat_diameter_target_mm",
+              "channel_seat_length_target_mm"},
+    "loft": {"section_sketch_ids", "ruled", "operation", "target_feature_id", "channel_group_id", "channel_port_id",
+             "channel_expected_port_count", "channel_bore_diameter_target_mm", "channel_seat_diameter_target_mm",
+             "channel_seat_length_target_mm"},
 }
 
 
@@ -149,6 +158,16 @@ def _ordered_features(project: dict) -> list[dict]:
             raise GeometryFailure("invalid_dependencies: missing or repeated dependency", fid)
         params = feature.get("parameters")
         target_feature_id = params.get("target_feature_id") if isinstance(params, dict) else None
+        channel_group_id = params.get("channel_group_id", "") if isinstance(params, dict) else ""
+        if (not isinstance(channel_group_id, str) or len(channel_group_id) > 100
+                or any(not (character.isascii() and (character.isalnum() or character in "_-"))
+                       for character in channel_group_id)):
+            raise GeometryFailure("invalid_channel_group: channel group ID must be ASCII alphanumeric, underscore or dash", fid)
+        if channel_group_id and not (
+            feature["type"] in ("cut", "hole")
+            or feature["type"] in ("revolve", "sweep", "loft") and params.get("operation") == "cut"
+        ):
+            raise GeometryFailure("invalid_channel_group: only subtractive features can join a channel group", fid)
         if feature["type"] == "boolean" and not isinstance(params, dict):
             raise GeometryFailure("invalid_parameters: Boolean parameters are required", fid)
         if feature["type"] in ("hollow", "draft", "pattern", "mirror") and target_feature_id not in deps:
@@ -180,6 +199,8 @@ def _ordered_features(project: dict) -> list[dict]:
             if not solid_root_ids:
                 raise GeometryFailure("invalid_target: STEP-only project features must target an imported definition", fid)
         root_dependencies = solid_root_ids.intersection(deps)
+        if channel_group_id and (feature.get("target_definition_id") is not None or len(root_dependencies) != 1):
+            raise GeometryFailure("invalid_channel_group: channel cuts must belong to one native body", fid)
         if len(root_dependencies) > 1 and feature["type"] != "boolean":
             raise GeometryFailure("invalid_dependencies: a feature cannot depend on multiple freeform roots", fid)
         if feature["type"] == "boolean":
@@ -337,10 +358,15 @@ def _parameters(feature: dict) -> dict:
     if not isinstance(params, dict):
         raise GeometryFailure("invalid_parameters: parameters must be an object", fid)
     legacy = {
+        "extrude": ({"sketch_id", "length", "reverse"}, {"channel_group_id": ""}),
+        "cut": ({"sketch_id", "length", "reverse"}, {"channel_group_id": ""}),
+        "hole": ({"sketch_id", "length", "reverse"}, {"channel_group_id": ""}),
         "revolve": ({"sketch_id", "angle_degrees", "axis", "axis_position"},
-                    {"operation": "add", "target_feature_id": ""}),
-        "sweep": ({"profile_sketch_id", "path_sketch_id"}, {"operation": "add", "target_feature_id": ""}),
-        "loft": ({"section_sketch_ids", "ruled"}, {"operation": "add", "target_feature_id": ""}),
+                    {"operation": "add", "target_feature_id": "", "channel_group_id": ""}),
+        "sweep": ({"profile_sketch_id", "path_sketch_id"},
+                   {"operation": "add", "target_feature_id": "", "channel_group_id": ""}),
+        "loft": ({"section_sketch_ids", "ruled"},
+                  {"operation": "add", "target_feature_id": "", "channel_group_id": ""}),
         "hollow": ({"target_feature_id", "thickness"}, {
             "direction": "inward", "face_reference_id": "", "face_fingerprint": "",
             "face_part_id": "", "face_topology_design_version": 0,
@@ -351,6 +377,11 @@ def _parameters(feature: dict) -> dict:
     }
     if kind in legacy and set(params) == legacy[kind][0]:
         params = {**params, **legacy[kind][1]}
+    if kind in ("extrude", "cut", "hole", "revolve", "sweep", "loft"):
+        for key, value in {"channel_group_id": "", "channel_port_id": "", "channel_expected_port_count": None,
+                           "channel_bore_diameter_target_mm": None, "channel_seat_diameter_target_mm": None,
+                           "channel_seat_length_target_mm": None}.items():
+            params.setdefault(key, value)
     if kind in ("fillet", "chamfer"):
         old = {"target_feature_id", "size", "edge_set"}
         edge = old | {"edge_reference_id", "edge_fingerprint", "edge_part_id", "topology_design_version"}
@@ -453,6 +484,23 @@ def _parameters(feature: dict) -> dict:
         elif key == "reverse":
             if not isinstance(value, bool):
                 raise GeometryFailure("invalid_parameters: reverse must be boolean", fid)
+        elif key == "channel_group_id":
+            if (not isinstance(value, str) or len(value) > 100
+                    or any(not (character.isascii() and (character.isalnum() or character in "_-"))
+                           for character in value)):
+                raise GeometryFailure("invalid_parameters: channel_group_id is invalid", fid)
+        elif key == "channel_port_id":
+            if (not isinstance(value, str) or len(value) > 100
+                    or any(not (character.isascii() and (character.isalnum() or character in "_-"))
+                           for character in value)):
+                raise GeometryFailure("invalid_parameters: channel_port_id is invalid", fid)
+        elif key == "channel_expected_port_count":
+            if value is not None and (type(value) is not int or not 1 <= value <= 100):
+                raise GeometryFailure("invalid_parameters: channel_expected_port_count must be 1–100", fid)
+        elif key in ("channel_bore_diameter_target_mm", "channel_seat_diameter_target_mm", "channel_seat_length_target_mm"):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                      or not math.isfinite(value) or not 0 < value <= 10000):
+                raise GeometryFailure(f"invalid_parameters: {key} must be positive finite mm", fid)
         elif key == "draft_angle":
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 10:
                 raise GeometryFailure("invalid_parameters: draft_angle must be between 0 and 10 degrees", fid)
@@ -464,6 +512,17 @@ def _parameters(feature: dict) -> dict:
             raise GeometryFailure(f"invalid_parameters: {key} must be finite numeric mm", fid)
         elif key not in ("x", "y", "z", "axis_position", "offset") and (value < 0 or (value == 0 and key not in ("gap", "corner_radius", "draft_angle", "hole_clearance", "min_engagement_length", "seal_groove_width", "seal_groove_depth", "clearance", "position", "counterbore_diameter", "counterbore_depth", "corner_relief"))):
             raise GeometryFailure(f"invalid_parameters: {key} must be positive", fid)
+    if kind in ("extrude", "cut", "hole", "revolve", "sweep", "loft"):
+        target_dimensions = (params["channel_bore_diameter_target_mm"], params["channel_seat_diameter_target_mm"],
+                            params["channel_seat_length_target_mm"])
+        has_dimensions = any(value is not None for value in target_dimensions)
+        if (not params["channel_group_id"] and (params["channel_port_id"] or params["channel_expected_port_count"] or has_dimensions)
+                or bool(params["channel_port_id"]) != has_dimensions
+                or (params["channel_seat_diameter_target_mm"] is None) != (params["channel_seat_length_target_mm"] is None)
+                or params["channel_bore_diameter_target_mm"] is not None
+                and params["channel_seat_diameter_target_mm"] is not None
+                and params["channel_seat_diameter_target_mm"] <= params["channel_bore_diameter_target_mm"]):
+            raise GeometryFailure("invalid_channel_target: group, port ID and dimensional targets must be consistent", fid)
     if kind in ("fillet", "chamfer"):
         edge_data = (params["edge_reference_id"], params["edge_fingerprint"], params["edge_part_id"])
         face_data = (params["face_reference_id"], params["face_fingerprint"], params["face_part_id"])
@@ -501,6 +560,46 @@ def _parameters(feature: dict) -> dict:
         if params["operation"] == "add" and params["target_feature_id"]:
             raise GeometryFailure("invalid_parameters: additive profile cannot declare a cut target", fid)
     return params
+
+
+def _validate_channel_targets(features: list[dict], parameters: dict[str, dict]) -> None:
+    by_id = {feature["feature_id"]: feature for feature in features}
+    roots = {feature["feature_id"] for feature in features
+             if feature["type"] in ("shell", "stock", "sheet_blank", *SOLID_ROOT_TYPES)
+             and (feature.get("parameters") or {}).get("operation", "add") == "add"
+             and not feature.get("depends_on")}
+    groups = {}
+    for feature in features:
+        params = parameters[feature["feature_id"]]
+        if not params.get("channel_group_id"):
+            continue
+        pending, visited, found_roots = list(feature.get("depends_on", [])), set(), set()
+        while pending:
+            source_id = pending.pop()
+            if source_id in visited:
+                continue
+            visited.add(source_id)
+            source = by_id.get(source_id)
+            if source is None:
+                continue
+            if source_id in roots:
+                found_roots.add(source_id)
+            else:
+                pending.extend(source.get("depends_on", []))
+        if len(found_roots) != 1:
+            raise GeometryFailure("invalid_channel_group: channel targets must belong to one native body", feature["feature_id"])
+        key = (params["channel_group_id"], next(iter(found_roots)))
+        target = groups.setdefault(key, {"ports": set(), "count_declared": False})
+        port_id = params["channel_port_id"]
+        if port_id in target["ports"]:
+            raise GeometryFailure("invalid_channel_target: port IDs must be unique within a group", feature["feature_id"])
+        if port_id:
+            target["ports"].add(port_id)
+        expected_count = params["channel_expected_port_count"]
+        if expected_count is not None:
+            if target["count_declared"]:
+                raise GeometryFailure("invalid_channel_target: expected port count must be declared once per group", feature["feature_id"])
+            target["count_declared"] = True
 
 
 def _rounded_box(length: float, width: float, height: float, radius: float) -> cq.Shape:
@@ -1219,6 +1318,100 @@ def _bbox(shape: cq.Shape) -> dict:
     return {"min": list(values[:3]), "max": list(values[3:])}
 
 
+def _channel_port_openings(channel, boundary, final_body):
+    bounds = _bbox(boundary)
+    ray_length = math.sqrt(sum((bounds["max"][axis] - bounds["min"][axis]) ** 2 for axis in range(3))) + 10
+    openings = []
+    for boundary_face in boundary.Faces():
+        try:
+            patches = channel.intersect(boundary_face)
+            normal = boundary_face.normalAt().toTuple()
+        except Exception:
+            continue
+        for patch in patches.Faces():
+            if patch.Area() <= EPS:
+                continue
+            center = patch.Center().toTuple()
+            plus = cq.Vector(*(center[axis] + normal[axis] * 0.02 for axis in range(3)))
+            minus = cq.Vector(*(center[axis] - normal[axis] * 0.02 for axis in range(3)))
+            try:
+                plus_inside, minus_inside = boundary.isInside(plus, 1e-5), boundary.isInside(minus, 1e-5)
+            except Exception:
+                continue
+            if plus_inside == minus_inside:
+                continue
+            outward = normal if not plus_inside else tuple(-value for value in normal)
+            ray = cq.Solid.makeCylinder(0.005, ray_length,
+                                        cq.Vector(*(center[axis] + outward[axis] * 0.02 for axis in range(3))),
+                                        cq.Vector(*outward))
+            try:
+                if final_body.intersect(ray).Volume() > EPS:
+                    continue
+            except Exception:
+                continue
+            circular_edges = []
+            for edge in patch.Edges():
+                if edge.geomType() != "CIRCLE":
+                    continue
+                try:
+                    circle = edge._geomAdaptor().Circle()
+                    if math.isclose(edge.Length(), 2 * math.pi * circle.Radius(), rel_tol=1e-6, abs_tol=1e-5):
+                        location = circle.Location()
+                        circular_edges.append((circle.Radius(), (location.X(), location.Y(), location.Z())))
+                except Exception:
+                    continue
+            opening_center = max(circular_edges, key=lambda item: item[0])[1] if circular_edges else center
+            diameter = 2 * max((item[0] for item in circular_edges), default=0) or None
+            touching_axes, all_axes = [], []
+            for solid in channel.Solids():
+                try:
+                    if solid.intersect(boundary_face).Area() <= EPS:
+                        continue
+                except Exception:
+                    continue
+                for face in solid.Faces():
+                    if face.geomType() != "CYLINDER":
+                        continue
+                    try:
+                        cylinder = face._geomAdaptor().Cylinder()
+                        direction = cylinder.Axis().Direction()
+                        axis = (direction.X(), direction.Y(), direction.Z())
+                        location = cylinder.Axis().Location()
+                        axis_location = (location.X(), location.Y(), location.Z())
+                        alignment = abs(sum(axis[index] * outward[index] for index in range(3)))
+                        relative = tuple(opening_center[index] - axis_location[index] for index in range(3))
+                        radial_squared = (sum(relative[index] ** 2 for index in range(3))
+                                          - sum(relative[index] * axis[index] for index in range(3)) ** 2)
+                        radial_distance = math.sqrt(max(0.0, radial_squared))
+                        if alignment < 1 - 1e-6 or radial_distance > 0.05:
+                            continue
+                        projections = [sum((vertex.Center().toTuple()[index] - axis_location[index]) * axis[index]
+                                           for index in range(3)) for vertex in face.Vertices()]
+                        if len(projections) < 2:
+                            continue
+                        plane_position = sum(relative[index] * axis[index] for index in range(3))
+                        low, high = min(projections), max(projections)
+                        radius, length = cylinder.Radius(), abs(high - low)
+                        all_axes.append(radius)
+                        if min(abs(plane_position - low), abs(plane_position - high)) <= 0.05:
+                            touching_axes.append((radius, length))
+                    except Exception:
+                        continue
+            bore_diameter = min((radius * 2 for radius in all_axes), default=None)
+            seat_diameter = max((radius * 2 for radius, _ in touching_axes), default=None)
+            seat_length = max((length for radius, length in touching_axes
+                               if seat_diameter is not None and math.isclose(radius * 2, seat_diameter,
+                                                                            rel_tol=1e-6, abs_tol=1e-4)), default=None)
+            candidate = {"center_mm": list(opening_center), "outward_normal": list(outward),
+                         "opening_diameter_mm": diameter, "bore_diameter_mm": bore_diameter,
+                         "seat_diameter_mm": seat_diameter, "seat_length_mm": seat_length}
+            if not any(math.dist(candidate["center_mm"], item["center_mm"]) <= 0.05
+                       and sum(a * b for a, b in zip(candidate["outward_normal"], item["outward_normal"])) >= 1 - 1e-5
+                       for item in openings):
+                openings.append(candidate)
+    return openings if len(openings) <= 100 else None
+
+
 # shortcut: six-decimal geometric signatures are revision-local; keep duplicate signatures unselectable and upgrade to canonical OCCT subshape serialization before cross-revision rebinding.
 def _topology_coordinates(values) -> list[float]:
     return [0.0 if abs(value) < 5e-7 else round(float(value), 6) for value in values]
@@ -1390,6 +1583,23 @@ def _instance_shape(shape: cq.Shape, instance: dict) -> cq.Shape:
     transform.SetTranslationPart(gp_Vec(*translation))
     placed = local.moved(cq.Location(transform))
     return placed.translate(cq.Vector(*origin))
+
+
+def _instance_bbox(shape: cq.Shape, instance: dict, origin: tuple[float, float, float]) -> dict:
+    bounds = _bbox(shape)
+    pose = instance.get("pose", {})
+    translation = pose.get("translation_mm", [0, 0, 0])
+    rotation = pose.get("rotation_xyzw", [0, 0, 0, 1])
+    points = []
+    for x in (bounds["min"][0], bounds["max"][0]):
+        for y in (bounds["min"][1], bounds["max"][1]):
+            for z in (bounds["min"][2], bounds["max"][2]):
+                local = tuple(value - pivot for value, pivot in zip((x, y, z), origin))
+                points.append(tuple(pivot + rotated + offset for pivot, rotated, offset in zip(
+                    origin, _rotate_by_quaternion(local, rotation), translation)))
+    return {side: [min(point[axis] for point in points) if side == "min"
+                   else max(point[axis] for point in points) for axis in range(3)]
+            for side in ("min", "max")}
 
 
 def _pose_location(pose: dict) -> cq.Location:
@@ -1955,7 +2165,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
         "exact": {"format": "B-rep", "valid": False, "solid_count": 0, "volume_mm3": 0},
         "parts": [], "bounding_box": None, "diagnostics": [], "recomputed_feature_ids": [], "sketch_reports": [],
         "imported_nodes": [], "imported_files": [], "part_fdm_exports": [], "part_cnc_exports": [],
-        "part_sheet_exports": [],
+        "part_sheet_exports": [], "feature_bounds": [], "channel_checks": [],
     }
     active_id = None
     try:
@@ -2008,6 +2218,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 raise GeometryFailure("sketch constraints could not be solved", f"sketch:{report['sketch_id']}")
         features = _ordered_features(project)
         parameters = {f["feature_id"]: _parameters(f) for f in features}
+        _validate_channel_targets(features, parameters)
         shell_feature = next((f for f in features if f["type"] == "shell"), None)
         shell_id = shell_feature["feature_id"] if shell_feature else None
         stock_feature = next((f for f in features if f["type"] == "stock"), None)
@@ -2134,14 +2345,22 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 modifiers_by_root[root_id].extend(feature for feature in modifiers if feature["type"] not in ("fillet", "chamfer"))
 
         bodies, aggregate_keys = {}, {}
+        channel_cutters_by_root = {}
+        channel_boundaries_by_root = {}
+        channel_boundary_unsupported_roots = set()
 
         def build_body(root_id, modifiers):
             body = shapes[root_id]
+            channel_boundary = shapes[root_id]
+            has_channel_group = any(parameters[feature["feature_id"]].get("channel_group_id")
+                                    for feature in modifiers)
+            channel_boundary_supported = True
             aggregate_key = "body:" + keys[root_id]
             for feature in modifiers:
                 active_id = feature["feature_id"]
                 aggregate_key = sha256((aggregate_key + keys[active_id]).encode()).hexdigest()
-                if aggregate_key in _SHAPES and active_id not in invalidated:
+                channel_group_id = parameters[active_id].get("channel_group_id", "")
+                if aggregate_key in _SHAPES and active_id not in invalidated and not has_channel_group:
                     body = _SHAPES[aggregate_key]
                     _SHAPES.move_to_end(aggregate_key)
                     continue
@@ -2155,13 +2374,16 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     before = body.Volume()
                     if p["operation"] == "fuse":
                         body = body.fuse(tool).clean()
+                        channel_boundary = channel_boundary.fuse(tool).clean()
                         if body.Volume() <= before + EPS:
                             raise GeometryFailure("empty_fuse: tool did not add material to the target", active_id)
                     elif p["operation"] == "common":
+                        channel_boundary_supported = False
                         body = body.intersect(tool).clean()
                         if body.isNull() or body.Volume() <= EPS:
                             raise GeometryFailure("empty_common: bodies do not produce a nonempty intersection", active_id)
                     else:
+                        channel_boundary_supported = False
                         body = body.cut(tool).clean()
                         if body.isNull() or before - body.Volume() <= EPS:
                             raise GeometryFailure("empty_cut: tool did not remove target material", active_id)
@@ -2170,6 +2392,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     if body.isNull() or not body.isValid() or not math.isfinite(body.Volume()) or body.Volume() <= EPS:
                         raise GeometryFailure("invalid_boolean_result: operation produced an invalid or empty body", active_id)
                 elif feature["type"] in ("fillet", "chamfer"):
+                    channel_boundary_supported = False
                     p = parameters[active_id]
                     if p["target_feature_id"] != root_id:
                         raise GeometryFailure("unsupported_edge_target: edge treatments must target the current part root", active_id)
@@ -2192,6 +2415,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     body = body.fillet(p["size"], edges) if feature["type"] == "fillet" else body.chamfer(p["size"], None, edges)
                     body = body.clean()
                 elif feature["type"] == "hollow":
+                    channel_boundary_supported = False
                     p = parameters[active_id]
                     selected_face = bool(p["face_reference_id"])
                     if selected_face:
@@ -2236,6 +2460,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     if body.Volume() <= 0:
                         raise GeometryFailure("hollow_failure: operation removed all material", active_id)
                 elif feature["type"] == "draft":
+                    channel_boundary_supported = False
                     p = parameters[active_id]
                     if p["target_feature_id"] != root_id:
                         raise GeometryFailure("invalid_draft_target: selected face must belong to the target body", active_id)
@@ -2280,11 +2505,15 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     source_is_cut = (source_feature["type"] in ("opening", "cut", "hole", "pocket", "counterbore", "sheet_cutout")
                                      or source_feature["type"] in ("revolve", "sweep", "loft")
                                      and parameters[source_feature["feature_id"]]["operation"] == "cut")
+                    if source_is_cut and parameters[source_feature["feature_id"]].get("channel_group_id"):
+                        channel_boundary_supported = False
 
                     def apply_pattern_copy(copy):
-                        nonlocal body
+                        nonlocal body, channel_boundary
                         previous = body.Volume()
                         body = body.cut(copy).clean() if source_is_cut else body.fuse(copy).clean()
+                        if not source_is_cut:
+                            channel_boundary = channel_boundary.fuse(copy).clean()
                         changed = previous - body.Volume() if source_is_cut else body.Volume() - previous
                         if changed <= EPS:
                             raise GeometryFailure("empty_pattern: repeated feature did not change the target body", active_id)
@@ -2331,11 +2560,16 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     cutter = shapes[active_id]
                     if feature["type"] == "cut" and isinstance(cutter, cq.Compound):
                         _require_each_cut_profile_intersects(body, cutter, active_id)
+                    removed = body.intersect(cutter) if channel_group_id else None
                     body = body.cut(cutter).clean()
                     if before - body.Volume() <= EPS:
                         raise GeometryFailure("invalid_cut: profile does not remove material", active_id)
+                    if channel_group_id and removed is not None:
+                        channel_cutters_by_root.setdefault(root_id, {}).setdefault(channel_group_id, []).append(
+                            (active_id, removed))
                 else:
                     body = body.fuse(shapes[active_id]).clean()
+                    channel_boundary = channel_boundary.fuse(shapes[active_id]).clean()
                 _valid(body, active_id, len(body.Solids()) if feature["type"] == "boolean" else 1)
                 _cache_put(aggregate_key, body)
                 if active_id not in result["recomputed_feature_ids"]:
@@ -2362,6 +2596,9 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                             f"related features: {', '.join(related or [root_id])}; move or resize the conflicting structure",
                             active_id,
                         )
+            channel_boundaries_by_root[root_id] = channel_boundary
+            if not channel_boundary_supported:
+                channel_boundary_unsupported_roots.add(root_id)
             return body, aggregate_key
 
         for root in base_features:
@@ -2425,6 +2662,73 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
         if shell_id:
             bodies[shell_id] = body
             aggregate_keys[shell_id] = aggregate_key
+
+        for root_id, groups in channel_cutters_by_root.items():
+            for channel_group_id, records in groups.items():
+                solids = [solid for _, removed in records for solid in removed.Solids()]
+                channel_volume = None
+                for solid in solids:
+                    channel_volume = solid if channel_volume is None else channel_volume.fuse(solid).clean()
+                component_count = len(channel_volume.Solids()) if channel_volume is not None else None
+                boundary = channel_boundaries_by_root.get(root_id)
+                final_body = bodies.get(root_id)
+                boundary_supported = (root_id not in channel_boundary_unsupported_roots
+                                      and boundary is not None and final_body is not None)
+                openings = (_channel_port_openings(channel_volume, boundary, final_body)
+                            if boundary_supported and channel_volume is not None else None)
+                expected_counts = {parameters[feature_id].get("channel_expected_port_count")
+                                   for feature_id, _ in records
+                                   if parameters[feature_id].get("channel_expected_port_count") is not None}
+                expected_port_count = next(iter(expected_counts)) if len(expected_counts) == 1 else None
+                port_measurements, claimed_ports = [], set()
+                for feature_id, removed in records:
+                    p = parameters[feature_id]
+                    if not p.get("channel_port_id"):
+                        continue
+                    expected = {"bore_diameter_mm": p.get("channel_bore_diameter_target_mm"),
+                                "seat_diameter_mm": p.get("channel_seat_diameter_target_mm"),
+                                "seat_length_mm": p.get("channel_seat_length_target_mm")}
+                    measurement = {"port_id": p["channel_port_id"], "source_feature_id": feature_id,
+                                   "source_index": f"{feature_id}/{p.get('sketch_id') or p.get('profile_sketch_id') or p.get('path_sketch_id') or ''}".rstrip("/"),
+                                   "center_mm": None, "outward_normal": None,
+                                   "opening_diameter_mm": None, "bore_diameter_mm": None,
+                                   "seat_diameter_mm": None, "seat_length_mm": None,
+                                   "target_bore_diameter_mm": expected["bore_diameter_mm"],
+                                   "target_seat_diameter_mm": expected["seat_diameter_mm"],
+                                   "target_seat_length_mm": expected["seat_length_mm"], "status": "not_checked"}
+                    if openings is not None:
+                        sources = _channel_port_openings(removed, boundary, final_body)
+                        matches = [(index, opening) for index, opening in enumerate(openings)
+                                   if any(math.dist(opening["center_mm"], source["center_mm"]) <= 0.05
+                                          and sum(a * b for a, b in zip(opening["outward_normal"],
+                                                                       source["outward_normal"])) >= 1 - 1e-5
+                                          for source in sources)]
+                        if len(sources) == 1 and len(matches) == 1 and matches[0][0] not in claimed_ports:
+                            index, actual = matches[0]
+                            claimed_ports.add(index)
+                            measurement.update({key: actual[key] for key in (
+                                "center_mm", "outward_normal", "opening_diameter_mm", "bore_diameter_mm",
+                                "seat_diameter_mm", "seat_length_mm")})
+                            measured = {"bore_diameter_mm": actual["bore_diameter_mm"],
+                                        "seat_diameter_mm": actual["seat_diameter_mm"],
+                                        "seat_length_mm": actual["seat_length_mm"]}
+                            mismatches = [key for key, value in expected.items()
+                                          if value is not None and measured[key] is not None
+                                          and abs(measured[key] - value) > max(1e-4, value * 1e-7)]
+                            missing = [key for key, value in expected.items()
+                                       if value is not None and measured[key] is None]
+                            measurement["status"] = "fail" if mismatches else "not_checked" if missing else "pass"
+                    port_measurements.append(measurement)
+                result["channel_checks"].append({
+                    "channel_group_id": channel_group_id,
+                    "part_id": root_id,
+                    "feature_ids": [feature_id for feature_id, _ in records],
+                    "connected_component_count": component_count,
+                    "status": "not_checked" if component_count is None else "connected" if component_count == 1 else "disconnected",
+                    "external_port_count": None if openings is None else len(openings),
+                    "expected_port_count": expected_port_count,
+                    "port_measurements": port_measurements,
+                })
 
         targeted_features = {}
         for feature in features:
@@ -2540,6 +2844,15 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 record["local_bbox"] = _bbox(source_shape)
                 parts.append(record)
                 part_shapes.append(placed)
+                origin = tuple(record["local_bbox"]["min"])
+                for feature_id in source_features:
+                    feature_shape = shapes.get(feature_id)
+                    if feature_shape is not None and not feature_shape.isNull():
+                        result["feature_bounds"].append({
+                            "feature_id": feature_id,
+                            "part_id": active_id,
+                            "bbox": _instance_bbox(feature_shape, instance, origin),
+                        })
                 if part_kind in ("manufactured", "purchased"):
                     physical_shapes.append(placed)
         for definition_id, source_shape in imported_bodies.items():
@@ -2691,7 +3004,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
             "imported_nodes": step_sources["nodes"], "imported_files": step_sources["files"],
             "diagnostics": [diagnostic], "flat_pattern": flat_pattern, "part_fdm_exports": part_fdm_exports,
             "part_cnc_exports": part_cnc_exports, "part_sheet_exports": part_sheet_exports,
-            "fdm_print": fdm_print,
+            "fdm_print": fdm_print, "feature_bounds": result["feature_bounds"],
+            "channel_checks": result["channel_checks"],
         })
     except GeometryFailure as error:
         result["diagnostics"] = [str(error)]

@@ -234,6 +234,66 @@ class GeometryPart(StrictModel):
         return self
 
 
+class FeatureBounds(StrictModel):
+    feature_id: str
+    part_id: str
+    bbox: BoundingBox
+
+
+class ChannelPortMeasurement(StrictModel):
+    port_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    source_feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    source_index: str = Field(min_length=1, max_length=220)
+    center_mm: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    outward_normal: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    opening_diameter_mm: float | None = Field(default=None, gt=0, le=10000)
+    bore_diameter_mm: float | None = Field(default=None, gt=0, le=10000)
+    seat_diameter_mm: float | None = Field(default=None, gt=0, le=10000)
+    seat_length_mm: float | None = Field(default=None, gt=0, le=10000)
+    target_bore_diameter_mm: float | None = Field(default=None, gt=0, le=10000)
+    target_seat_diameter_mm: float | None = Field(default=None, gt=0, le=10000)
+    target_seat_length_mm: float | None = Field(default=None, gt=0, le=10000)
+    status: Literal["pass", "fail", "not_checked"]
+
+    @model_validator(mode="after")
+    def target_matches_measurement(self):
+        values = ((self.target_bore_diameter_mm, self.bore_diameter_mm),
+                  (self.target_seat_diameter_mm, self.seat_diameter_mm),
+                  (self.target_seat_length_mm, self.seat_length_mm))
+        mismatches = [target for target, measured in values if target is not None and measured is not None
+                      and abs(target - measured) > max(1e-4, target * 1e-7)]
+        missing = any(target is not None and measured is None for target, measured in values)
+        if ((self.status == "pass" and (missing or mismatches or self.center_mm is None or self.outward_normal is None))
+                or (self.status == "fail" and not mismatches)
+                or (self.status == "not_checked" and mismatches)):
+            raise ValueError("Channel port status must match its measured target dimensions")
+        return self
+
+
+class ChannelConnectivityCheck(StrictModel):
+    channel_group_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    part_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    feature_ids: list[str] = Field(min_length=1, max_length=100)
+    connected_component_count: int | None = Field(default=None, ge=0, le=100)
+    status: Literal["connected", "disconnected", "not_checked"]
+    external_port_count: int | None = Field(default=None, ge=0, le=100)
+    expected_port_count: int | None = Field(default=None, ge=1, le=100)
+    port_measurements: list[ChannelPortMeasurement] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def status_matches_components(self):
+        if (self.status == "connected" and self.connected_component_count != 1
+                or self.status == "disconnected" and (self.connected_component_count is None or self.connected_component_count < 2)
+                or self.status == "not_checked" and self.connected_component_count is not None):
+            raise ValueError("Channel connectivity status must match its measured component count")
+        if len({item.port_id for item in self.port_measurements}) != len(self.port_measurements):
+            raise ValueError("Channel port IDs must be unique within a geometry report")
+        if (self.external_port_count is None
+                and any(item.status != "not_checked" for item in self.port_measurements)):
+            raise ValueError("Unmeasured external port geometry cannot pass or fail a port target")
+        return self
+
+
 class ExactGeometry(StrictModel):
     format: Literal["B-rep"]
     valid: bool
@@ -455,6 +515,8 @@ class GeometryResult(StrictModel):
     part_fdm_exports: list[PartFdmExportResult] = Field(default_factory=list, max_length=128)
     part_cnc_exports: list[PartCncExportResult] = Field(default_factory=list, max_length=128)
     part_sheet_exports: list[PartSheetMetalExportResult] = Field(default_factory=list, max_length=128)
+    feature_bounds: list[FeatureBounds] = Field(default_factory=list, max_length=12_800)
+    channel_checks: list[ChannelConnectivityCheck] = Field(default_factory=list, max_length=100)
 
 
 class Pose(StrictModel):
@@ -826,13 +888,38 @@ class SheetMetalCutoutParameters(StrictModel):
         return self
 
 
-class SketchFeatureParameters(StrictModel):
+class ChannelParameters(StrictModel):
+    channel_group_id: str = Field(default="", max_length=100, pattern=r"^(?:|[A-Za-z0-9_-]+)$")
+    channel_port_id: str = Field(default="", max_length=100, pattern=r"^(?:|[A-Za-z0-9_-]+)$")
+    channel_expected_port_count: int | None = Field(default=None, ge=1, le=100)
+    channel_bore_diameter_target_mm: float | None = Field(default=None, gt=0, le=10000)
+    channel_seat_diameter_target_mm: float | None = Field(default=None, gt=0, le=10000)
+    channel_seat_length_target_mm: float | None = Field(default=None, gt=0, le=10000)
+
+    @model_validator(mode="after")
+    def channel_targets(self):
+        port_dimensions = (self.channel_bore_diameter_target_mm, self.channel_seat_diameter_target_mm,
+                           self.channel_seat_length_target_mm)
+        has_dimensions = any(value is not None for value in port_dimensions)
+        if not self.channel_group_id and (self.channel_port_id or self.channel_expected_port_count or has_dimensions):
+            raise ValueError("Channel port targets require a channel group")
+        if bool(self.channel_port_id) != has_dimensions:
+            raise ValueError("A channel port ID and at least one target dimension must be set together")
+        if ((self.channel_seat_diameter_target_mm is None) != (self.channel_seat_length_target_mm is None)
+                or self.channel_bore_diameter_target_mm is not None
+                and self.channel_seat_diameter_target_mm is not None
+                and self.channel_seat_diameter_target_mm <= self.channel_bore_diameter_target_mm):
+            raise ValueError("A channel seat requires diameter and length, and must exceed the bore diameter")
+        return self
+
+
+class SketchFeatureParameters(ChannelParameters):
     sketch_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     length: float = Field(gt=0, le=10000)
     reverse: bool = False
 
 
-class RevolveParameters(StrictModel):
+class RevolveParameters(ChannelParameters):
     sketch_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     angle_degrees: float = Field(gt=0, le=360)
     axis: Literal["x", "y"] = "y"
@@ -968,7 +1055,7 @@ class BooleanParameters(StrictModel):
         return self
 
 
-class SweepParameters(StrictModel):
+class SweepParameters(ChannelParameters):
     profile_sketch_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     path_sketch_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     operation: Literal["add", "cut"] = "add"
@@ -983,7 +1070,7 @@ class SweepParameters(StrictModel):
         return self
 
 
-class LoftParameters(StrictModel):
+class LoftParameters(ChannelParameters):
     section_sketch_ids: list[str] = Field(min_length=2, max_length=8)
     ruled: bool = False
     operation: Literal["add", "cut"] = "add"
@@ -1196,7 +1283,14 @@ class Feature(StrictModel):
     def validate_parameters(self):
         if self.type not in PARAMETERS:
             raise ValueError(f"unsupported_feature: {self.type}")
-        self.parameters = PARAMETERS[self.type].model_validate(self.parameters).model_dump()
+        validated_parameters = PARAMETERS[self.type].model_validate(self.parameters)
+        self.parameters = validated_parameters.model_dump(exclude_none=isinstance(validated_parameters, ChannelParameters))
+        channel_group_id = self.parameters.get("channel_group_id", "")
+        if channel_group_id and not (
+            self.type in ("cut", "hole")
+            or self.type in ("revolve", "sweep", "loft") and self.parameters.get("operation") == "cut"
+        ):
+            raise ValueError("A channel group can only label a subtractive feature")
         if len(set(self.depends_on)) != len(self.depends_on):
             raise ValueError("Duplicate feature dependency")
         return self
@@ -1317,6 +1411,40 @@ class Project(StrictModel):
         if any(feature.type in ("extrude", "cut") and feature.parameters["sketch_id"] not in sketch_ids for feature in self.features):
             raise ValueError("Sketch feature references a missing sketch")
         feature_ids = {feature.feature_id for feature in self.features}
+        channel_targets = {}
+        by_feature = {feature.feature_id: feature for feature in self.features}
+        for feature in self.features:
+            parameters = feature.parameters
+            group_id = parameters.get("channel_group_id", "")
+            if not group_id:
+                continue
+            pending, visited, roots = list(feature.depends_on), set(), set()
+            while pending:
+                dependency_id = pending.pop()
+                if dependency_id in visited:
+                    continue
+                visited.add(dependency_id)
+                dependency = by_feature.get(dependency_id)
+                if dependency is None:
+                    continue
+                if dependency.type in ("shell", "stock", "sheet_blank", *SOLID_ROOT_TYPES):
+                    roots.add(dependency_id)
+                else:
+                    pending.extend(dependency.depends_on)
+            if len(roots) != 1 or feature.target_definition_id is not None:
+                raise ValueError("Channel features must belong to one native part")
+            key = (group_id, next(iter(roots)))
+            target = channel_targets.setdefault(key, {"ports": set(), "count_declared": False})
+            port_id = parameters.get("channel_port_id", "")
+            if port_id:
+                if port_id in target["ports"]:
+                    raise ValueError("Channel port IDs must be unique within a group")
+                target["ports"].add(port_id)
+            expected_count = parameters.get("channel_expected_port_count")
+            if expected_count is not None:
+                if target["count_declared"]:
+                    raise ValueError("A channel group can declare only one expected port count")
+                target["count_declared"] = True
         if any(feature.type in ("fillet", "chamfer", "hollow", "draft", "pattern", "mirror")
                and feature.parameters["target_feature_id"] not in feature_ids for feature in self.features):
             raise ValueError("Geometric feature references a missing target feature")

@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from app.cad import build_geometry
 from app.domain import Feature, Project
 from app.main import create_app
+from app.rules import run_checks
 from auth_helpers import login
 
 
@@ -608,6 +609,236 @@ def blank_block(client):
     return response.json()["project"], url
 
 
+@pytest.mark.parametrize(("second_origin", "expected_status", "expected_components"), [
+    ([0, 8, 8], "connected", 1),
+    ([0, 16, 16], "disconnected", 2),
+])
+def test_grouped_channel_cuts_report_exact_removed_volume_connectivity(
+        tmp_path, second_origin, expected_status, expected_components):
+    from app.domain import Project
+    from app.rules import run_checks
+
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project, url = blank_block(client)
+        for index, (plane, origin) in enumerate((
+                ("XY", [8, 8, 0]), ("YZ", second_origin)), start=1):
+            sketch_id = f"channel-profile-{index}"
+            added_sketch = add_sketch(client, url, project["current_version"],
+                                      rectangle(sketch_id, plane=plane, origin=origin, width=4, height=4))
+            assert added_sketch.status_code == 200, added_sketch.text
+            project = added_sketch.json()["project"]
+            response = client.post(f"{url}/tools", json={
+                "tool": "create_feature", "expected_version": project["current_version"],
+                "arguments": {"feature": {
+                    "feature_id": f"channel-cut-{index}", "name": f"通道切除 {index}", "type": "cut",
+                    "parameters": {"sketch_id": sketch_id, "length": 20, "reverse": False,
+                                   "channel_group_id": "main-passage"},
+                    "depends_on": ["block"],
+                }},
+            })
+            assert response.status_code == 200, response.text
+            project = response.json()["project"]
+
+        check = project["geometry"]["channel_checks"][0]
+        assert check["channel_group_id"] == "main-passage"
+        assert check["status"] == expected_status
+        assert check["connected_component_count"] == expected_components
+        report = next(item for item in run_checks(Project.model_validate(project))
+                      if item["rule_id"] == "geometry.channel_cut_connectivity")
+        assert report["status"] == ("pass" if expected_status == "connected" else "fail")
+        assert "入口/出口" in report["message"]
+
+
+@pytest.mark.parametrize(("target_seat_diameter", "expected_dimension_status"), [(6, "pass"), (8, "fail")])
+def test_channel_ports_dimensions_and_step_roundtrip_are_version_bound(
+        tmp_path, target_seat_diameter, expected_dimension_status):
+    from app.cad import _channel_port_openings
+
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project, url = blank_block(client)
+        for name, z, reverse, radius, depth, port_id in (
+                ("inlet-bore", 0, False, 2, 10, ""),
+                ("outlet-bore", 20, True, 2, 10, ""),
+                ("inlet-seat", 0, False, 3, 3, "inlet"),
+                ("outlet-seat", 20, True, 3, 3, "outlet")):
+            sketch_id = f"{name}-profile"
+            sketch = {"sketch_id": sketch_id, "name": name, "plane": "XY", "origin": [0, 0, z],
+                      "entities": [{"entity_id": "circle", "type": "circle", "center": [10, 10], "radius": radius}],
+                      "constraints": [{"kind": "fixed", "entity_ids": ["circle"]}]}
+            response = add_sketch(client, url, project["current_version"], sketch)
+            assert response.status_code == 200, response.text
+            project = response.json()["project"]
+            parameters = {"sketch_id": sketch_id, "length": depth, "reverse": reverse,
+                          "channel_group_id": "main", "channel_port_id": port_id}
+            if port_id:
+                parameters.update({"channel_bore_diameter_target_mm": 4,
+                                   "channel_seat_diameter_target_mm": target_seat_diameter,
+                                   "channel_seat_length_target_mm": 3})
+                if port_id == "inlet":
+                    parameters["channel_expected_port_count"] = 2
+            response = client.post(f"{url}/tools", json={"tool": "create_feature",
+                "expected_version": project["current_version"], "arguments": {"feature": {
+                    "feature_id": name, "name": name, "type": "hole", "parameters": parameters,
+                    "depends_on": ["block"],
+                }}})
+            assert response.status_code == 200, response.text
+            project = response.json()["project"]
+
+        geometry = project["geometry"]
+        channel = geometry["channel_checks"][0]
+        assert channel["status"] == "connected" and channel["connected_component_count"] == 1
+        assert channel["external_port_count"] == channel["expected_port_count"] == 2
+        assert {item["port_id"] for item in channel["port_measurements"]} == {"inlet", "outlet"}
+        for item in channel["port_measurements"]:
+            assert item["status"] == expected_dimension_status
+            assert item["bore_diameter_mm"] == pytest.approx(4)
+            assert item["seat_diameter_mm"] == pytest.approx(6)
+            assert item["seat_length_mm"] == pytest.approx(3)
+            assert item["source_index"].startswith(item["source_feature_id"] + "/")
+        checks = {item["rule_id"]: item for item in run_checks(Project.model_validate(project))
+                  if item["rule_id"].startswith("geometry.channel_")}
+        assert checks["geometry.channel_cut_connectivity"]["status"] == "pass"
+        assert checks["geometry.channel_external_port_count"]["status"] == "pass"
+        dimensions = [item for item in run_checks(Project.model_validate(project))
+                      if item["rule_id"] == "geometry.channel_interface_dimensions"]
+        assert len(dimensions) == 2 and all(item["status"] == expected_dimension_status for item in dimensions)
+        stale = Project.model_validate(project)
+        stale.current_version += 1
+        stale_channel_checks = [item for item in run_checks(stale)
+                                if item["rule_id"].startswith("geometry.channel_")]
+        assert stale_channel_checks and all(item["status"] != "pass" for item in stale_channel_checks)
+
+        step_path = client.app.state.service.store.artifact_dir(project["id"], project["current_version"]) / "model.step"
+        step = cq.importers.importStep(str(step_path)).val()
+        block = cq.Solid.makeBox(20, 20, 20)
+        assert step.isValid() and len(step.Solids()) == 1
+        step_channels = _channel_port_openings(block.cut(step).clean(), block, step)
+        assert len(step_channels) == 2
+        assert sorted(item["opening_diameter_mm"] for item in step_channels) == pytest.approx([6, 6])
+        assert sorted(item["bore_diameter_mm"] for item in step_channels) == pytest.approx([4, 4])
+        assert sorted(item["seat_length_mm"] for item in step_channels) == pytest.approx([3, 3])
+
+
+@pytest.mark.parametrize("parameters", [
+    {"channel_group_id": "main", "channel_port_id": "port"},
+    {"channel_group_id": "main", "channel_port_id": "port", "channel_seat_diameter_target_mm": 6},
+    {"channel_group_id": "main", "channel_port_id": "port", "channel_bore_diameter_target_mm": 6,
+     "channel_seat_diameter_target_mm": 6, "channel_seat_length_target_mm": 3},
+    {"channel_port_id": "port", "channel_bore_diameter_target_mm": 4},
+])
+def test_channel_port_target_rejects_incomplete_or_invalid_targets(parameters):
+    with pytest.raises(ValidationError):
+        Feature.model_validate({"feature_id": "bad-channel", "name": "bad", "type": "hole",
+            "parameters": {"sketch_id": "profile", "length": 10, "reverse": False, **parameters},
+            "depends_on": ["block"]})
+
+
+def test_internal_blind_channel_is_not_reported_as_an_external_port(tmp_path):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project, url = blank_block(client)
+        sketch_id = "internal-blind-profile"
+        sketch = {"sketch_id": sketch_id, "name": "内部盲孔", "plane": "XY", "origin": [0, 0, 5],
+                  "entities": [{"entity_id": "circle", "type": "circle", "center": [10, 10], "radius": 2}],
+                  "constraints": [{"kind": "fixed", "entity_ids": ["circle"]}]}
+        response = add_sketch(client, url, project["current_version"], sketch)
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        response = client.post(f"{url}/tools", json={"tool": "create_feature",
+            "expected_version": project["current_version"], "arguments": {"feature": {
+                "feature_id": "internal-blind", "name": "内部盲孔", "type": "hole",
+                "parameters": {"sketch_id": sketch_id, "length": 10, "reverse": False,
+                               "channel_group_id": "blind", "channel_port_id": "blind-port",
+                               "channel_expected_port_count": 1, "channel_bore_diameter_target_mm": 4},
+                "depends_on": ["block"],
+            }}})
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        channel = project["geometry"]["channel_checks"][0]
+        assert channel["status"] == "connected" and channel["external_port_count"] == 0
+        assert channel["port_measurements"][0]["status"] == "not_checked"
+        checks = {item["rule_id"]: item for item in run_checks(Project.model_validate(project))}
+        assert checks["geometry.channel_external_port_count"]["status"] == "fail"
+        assert checks["geometry.channel_interface_dimensions"]["status"] == "not_checked"
+
+
+def test_channel_port_target_is_not_guessed_for_a_two_ended_cutter(tmp_path):
+    from app.cad import _channel_port_openings
+
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project, url = blank_block(client)
+        sketch_id = "through-port-profile"
+        sketch = {"sketch_id": sketch_id, "name": "双端贯通孔", "plane": "XY", "origin": [0, 0, 20],
+                  "entities": [{"entity_id": "circle", "type": "circle", "center": [10, 10], "radius": 2}],
+                  "constraints": [{"kind": "fixed", "entity_ids": ["circle"]}]}
+        response = add_sketch(client, url, project["current_version"], sketch)
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        response = client.post(f"{url}/tools", json={"tool": "create_feature",
+            "expected_version": project["current_version"], "arguments": {"feature": {
+                "feature_id": "two-ended-port", "name": "双端贯通孔", "type": "hole",
+                "parameters": {"sketch_id": sketch_id, "length": 20, "reverse": True,
+                               "channel_group_id": "through", "channel_port_id": "ambiguous",
+                               "channel_expected_port_count": 2, "channel_bore_diameter_target_mm": 4},
+                "depends_on": ["block"],
+            }}})
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        channel = project["geometry"]["channel_checks"][0]
+        assert channel["external_port_count"] == 2
+        assert channel["port_measurements"][0]["status"] == "not_checked"
+        check = next(item for item in run_checks(Project.model_validate(project))
+                     if item["rule_id"] == "geometry.channel_interface_dimensions")
+        assert check["status"] == "not_checked"
+        assert "two-ended-port/through-port-profile" in check["message"]
+
+    block = cq.Solid.makeBox(20, 20, 20)
+    cutter = cq.Solid.makeCylinder(2, 20, cq.Vector(10, 10, 0), cq.Vector(0, 0, 1))
+    removed = block.intersect(cutter)
+    covered = block.cut(cutter).fuse(cq.Solid.makeBox(20, 20, 2, cq.Vector(0, 0, 20))).clean()
+    assert covered.isValid()
+    openings = _channel_port_openings(removed, block, covered)
+    assert len(openings) == 1
+    assert openings[0]["outward_normal"] == pytest.approx([0, 0, -1])
+
+
+def test_mirrored_channel_feature_is_not_reported_as_fully_checked(tmp_path):
+    with TestClient(create_app(tmp_path, build=build_geometry)) as client:
+        login(client)
+        project, url = blank_block(client)
+        sketch_id = "mirror-channel-profile"
+        sketch = {"sketch_id": sketch_id, "name": "镜像通道", "plane": "XY", "origin": [0, 0, 20],
+                  "entities": [{"entity_id": "circle", "type": "circle", "center": [4, 10], "radius": 1}],
+                  "constraints": [{"kind": "fixed", "entity_ids": ["circle"]}]}
+        response = add_sketch(client, url, project["current_version"], sketch)
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        response = client.post(f"{url}/tools", json={"tool": "create_feature",
+            "expected_version": project["current_version"], "arguments": {"feature": {
+                "feature_id": "mirror-channel", "name": "镜像通道", "type": "hole",
+                "parameters": {"sketch_id": sketch_id, "length": 20, "reverse": True,
+                               "channel_group_id": "main"},
+                "depends_on": ["block"],
+            }}})
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        response = client.post(f"{url}/tools", json={"tool": "create_feature",
+            "expected_version": project["current_version"], "arguments": {"feature": {
+                "feature_id": "mirror-channel-copy", "name": "镜像通道副本", "type": "mirror",
+                "parameters": {"target_feature_id": "mirror-channel", "plane": "YZ", "offset": 10},
+                "depends_on": ["block", "mirror-channel"],
+            }}})
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        check = next(item for item in run_checks(Project.model_validate(project))
+                     if item["rule_id"] == "geometry.channel_cut_connectivity")
+        assert check["status"] == "not_checked"
+        assert "阵列/镜像" in check["message"]
+
+
 def add_datum(client, project, url, datum_id, kind, position, rotation=None):
     response = client.post(f"{url}/tools", json={
         "tool": "create_datum", "expected_version": project["current_version"],
@@ -892,7 +1123,8 @@ def test_circular_datum_pattern_repeats_cutting_features(tmp_path):
                 "changes": [{"tool": "create_sketch", "arguments": {"sketch": sketch}},
                     {"tool": "create_feature", "arguments": {"feature": {
                         "feature_id": "hole", "name": "种子孔", "type": "hole",
-                        "parameters": {"sketch_id": "hole-profile", "length": 20, "reverse": True},
+                        "parameters": {"sketch_id": "hole-profile", "length": 20, "reverse": True,
+                                       "channel_group_id": "patterned-passage"},
                         "depends_on": ["block"],
                     }}}]}})
         assert seeded.status_code == 200, seeded.text
@@ -909,6 +1141,10 @@ def test_circular_datum_pattern_repeats_cutting_features(tmp_path):
         assert changed.status_code == 200, changed.text
         project = changed.json()["project"]
         assert project["geometry"]["exact"]["volume_mm3"] < original_volume - 10
+        check = next(item for item in run_checks(Project.model_validate(project))
+                     if item["rule_id"] == "geometry.channel_cut_connectivity")
+        assert check["status"] == "not_checked"
+        assert "阵列/镜像" in check["message"]
         step = cq.importers.importStep(str(client.app.state.service.store.artifact_dir(
             project["id"], project["current_version"]) / "model.step")).val()
         assert step.isValid() and len(step.Solids()) == 1

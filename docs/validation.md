@@ -2130,3 +2130,26 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 本地 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py` → **20 passed /9.72s**（后续仅系统提示增加一项断言后再次运行 **20 passed /10.16s**）；`git diff --check` 通过。ARM 已更新至 `3168fac`，服务 active，health `status=ok`、`production_validated=false`；`make build` 于 `38c9e29` 成功，之后的纯后端提交均通过远端 `py_compile backend/app/agent.py`。
 - ARM 测试项目从 v10 的两个相交根体开始。Agent 在 v12 创建了 `tee_fused_body`，OCCT 得到 1 个实体、精确相交消失；v17 增加主管/支管 Ø14.4 流道切除；v18 增加三端外部凸台；v19 增加三端半径8.1、长度23 mm承口孔及主管/支管流道清肩切除。最终 v19 有效 B-rep 1 个实体，体积 **16831.685 mm³**，包络 **124.4×73.3×22.2 mm**，精确干涉列表为空；同版制造检查 **1项通过、0项需修改、2项未验证**。STEP 导出工具返回 v19 的成功 URL，但未返回文件大小或摘要。
 - 工具和现有报告没有专项流道连通性或独立孔径/长度测量，因此不能把单实体与有效 B-rep 等同为通道连通已验证，也不能声称标准尺寸全项符合。模型采用直角管交汇和阶梯肩部概念近似；LS/HS 图5基准、交汇区局部壁厚、密封/O形圈、压接、耐压、流量、材料性能及专业制造能力仍未验证。v19 仍保留 `material.imported_properties` 与 `simulation.mechanical_thermal` 两项未验证，未修改 brief/spec，未做数据库迁移。
+
+## 2026-10-30：特征列表选择聚焦与高亮
+
+- 左侧参数化特征列表点击后，视口按 feature ID 查找 CAD worker 输出的 `feature_bounds`，相机聚焦其几何范围并绘制橙色包围框；所属零件同步以橙色表面、边线高亮。CAD worker 从可独立构造的特征 B-rep 取得包围框，按同一实例变换映射到装配位置。复合操作没有独立形状时没有 `feature_bounds`，仍聚焦所属零件并显示其包围框。列表按钮提供 `aria-pressed` 状态。
+- CAD 定向回归 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_cad.py::test_feature_bounds_locate_primitive_feature backend/tests/test_cad.py::test_feature_bounds_follow_instance_rotation_and_translation` → **2 passed /5.13s**，确认默认外壳螺柱的特征级位置框比整件精确，并验证旋转/平移实例坐标。`cd frontend && npm run typecheck` 通过；隔离浏览器流程 `cd frontend && npm run test:e2e` → **1 passed /58.5s**；`cd frontend && npm run build` 成功（Vite 1.49s）；`git diff --check` 通过。
+- `feature_bounds` 只提供子形状包围框，不含表面选择或三角网格；对 pattern、mirror、boolean、fillet/chamfer 等没有独立中间 shape 的操作会回退到整件范围。未部署、未提交或推送，未修改数据库/项目数据。
+- 下一项 P8.1 仍需公开 ARM 接入独立持久数据卷。本次未实现 DN15 三通测试揭示的通道连通性与尺寸自动 B-rep 验收；它是当前最先可独立推进的开发项。
+
+## 2026-10-30：P2.12 通道切除体积连通性首阶段
+
+- 参数化减材特征可用 `channel_group_id` 归为一个通道组。OCCT 在每次切除前计算目标实体与 cutter 的精确交集，累积实际移除体积，再按原生根体和组 Fuse 并统计连通实体数；同版 `geometry.channel_cut_connectivity` 报告 pass/fail/not_checked。pattern/mirror 复制已分组特征时会降为 not_checked，避免报告没有覆盖副本的确定结论。
+- 后端真实 CAD/API 回归 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py backend/tests/test_cad.py` → **69 passed /1 Starlette-httpx deprecation warning /158.27s**。新增反例覆盖两段切除在实体内连通（1个分量/pass）及彼此断开（2个分量/fail）；检查消息明确提示端口与外界的连通性尚未检查。
+- `cd frontend && npm test -- --run` → **167 passed /7 files**；`cd frontend && npm run typecheck` 通过；`cd frontend && npm run build` 成功（Vite 1.57s）；`cd frontend && npm run test:e2e` → **1 passed /约1分钟**，包含点击左侧特征并验证选中状态。额外定向运行 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py::test_circular_datum_pattern_repeats_cutting_features` → **1 passed /5.10s**，证明阵列复制后报告为 not_checked。构建仍有既有 Zod 注释位置提示及 Three.js **508.45 kB** chunk 提示；`git diff --check` 通过。
+- 通道组仅测量同一实体上本组切除体积的互相连通；没有验证该空腔是否开通到外表面、入口/出口数量、孔径、承口阶梯或长度/位置标准，也不验证密封、压接、耐压和流量。不能据此确认完整 DN15 三通流路或标准尺寸。STEP 回读专项仍待后续完整验收。未部署、提交或推送，无数据库迁移，没有访问正式项目数据。
+
+## 2026-10-30：P2.12 通道对外开口与接口尺寸验收完成
+
+- OCCT 以同根实体的正向材料包络和最终 B-rep 识别端口：切除组与包络边界求交得到开口候选，再沿外法向检测最终实体遮挡；内部盲孔不计为外部端口，后续加料封住的孔口会被排除。CAD 仅在尺寸目标来源特征唯一映射到一个外部开口时测量；两端贯穿的单一 cutter、非圆柱/无法恢复的 B-rep 目标返回 `not_checked`。
+- `channel_group_id` 保留切除体连通检查；新增组级 `channel_expected_port_count`（每组一次）和端口级 `channel_port_id`、目标通径、目标承口直径/长度。当前 B-rep 圆柱面给出实际口径与承口轴向长度，采用 `max(0.0001 mm, target × 1e-7)` CAD 数值容差。唯一来源索引为 `feature_id/sketch_id`，所有检查只读取 `geometry.design_version == project.current_version` 的报告。
+- 同版制造规则增加 `geometry.channel_external_port_count` 与 `geometry.channel_interface_dimensions`，与 `geometry.channel_cut_connectivity` 分别报告。错配尺寸为 fail；内盲孔、封盖、歧义来源、过期修订和阵列/镜像副本不误报通过。Agent 提示、机械设计技能、参数编辑表单、Pydantic/CAD worker 双层校验、Zod 报告契约和接口文档已更新。Playwright 首次暴露特征专用草图表单漏接通道字段，修复后浏览器流程检查了通道组、端口数/ID、通径和承口字段。
+- 真实 OCCT/API 与 STEP 回归 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py backend/tests/test_cad.py` → **78 passed /1 Starlette-httpx deprecation warning /160.44s**。包含原生实体连通/断开、圆柱双端口、内部盲孔零外口、后续实体盖住一个端口、目标尺寸匹配与失配、一个 cutter 对两个开口的歧义降级、镜像副本降级、错误目标拒绝和旧几何版本不通过；STEP 导出后重读并重新提取两端 Ø4 通道和 Ø6×3 mm 承口，结果一致。
+- 定向通道回归 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch_features.py::test_grouped_channel_cuts_report_exact_removed_volume_connectivity backend/tests/test_sketch_features.py::test_channel_ports_dimensions_and_step_roundtrip_are_version_bound backend/tests/test_sketch_features.py::test_internal_blind_channel_is_not_reported_as_an_external_port backend/tests/test_sketch_features.py::test_channel_port_target_is_not_guessed_for_a_two_ended_cutter backend/tests/test_sketch_features.py::test_channel_port_target_rejects_incomplete_or_invalid_targets backend/tests/test_sketch_features.py::test_mirrored_channel_feature_is_not_reported_as_fully_checked` → **11 passed /1 warning /16.14s**。`cd frontend && npm test -- --run` → **167 passed /7 files**；`npm run build` 成功（Vite 1.63s，内含 TypeScript 检查）；`npm run test:e2e` → **1 passed /57.5s**；`git diff --check` 通过。保留既有 Starlette/httpx、Zod 注释位置及 Three.js **508.45 kB** chunk 提示。
+- 限制：只测量解析出的 CAD 名义孔径与承口尺寸，绝不是制造公差或产品标准认证；不能证明端口用途、通流能力、流量、密封、压接、耐压或寿命。对阵列/镜像、非圆柱接口、无法唯一映射的来源和无法重建的边界明确 not_checked。未部署、提交或推送，无数据库迁移，未修改正式项目数据。

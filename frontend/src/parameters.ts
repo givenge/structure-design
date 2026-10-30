@@ -5,7 +5,7 @@ export type ParameterField = {
   options?: string[];
   optionLabels?: Record<string, string>;
   choices?: "features" | "sketches" | "datums" | "axisDatums" | "planeDatums";
-  format?: "id-list";
+  format?: "id-list" | "text" | "optional-number";
 };
 export const featureNames: Record<string, string> = {
   shell: "外壳主体",
@@ -42,6 +42,14 @@ const field = (key: string, label: string, unit = "mm"): ParameterField => ({
   unit,
 });
 const choice = (key: string, label: string, choices: ParameterField["choices"]): ParameterField => ({ key, label, choices });
+const channelFields: ParameterField[] = [
+  { key: "channel_group_id", label: "通道组 ID", format: "text" },
+  { key: "channel_expected_port_count", label: "目标外部端口数量（组内一次）", unit: "个", format: "optional-number" },
+  { key: "channel_port_id", label: "目标端口 ID", format: "text" },
+  { key: "channel_bore_diameter_target_mm", label: "目标通径", unit: "mm", format: "optional-number" },
+  { key: "channel_seat_diameter_target_mm", label: "目标承口直径", unit: "mm", format: "optional-number" },
+  { key: "channel_seat_length_target_mm", label: "目标承口长度", unit: "mm", format: "optional-number" },
+];
 export const fields: Record<string, ParameterField[]> = {
   shell: [
     field("length", "外部长"),
@@ -112,9 +120,9 @@ export const fields: Record<string, ParameterField[]> = {
   flange: [{ key: "side", label: "折弯边", options: ["front", "back", "left", "right"] }, { key: "direction", label: "法兰方向", options: ["up", "down"] }, field("position", "沿边起点"), field("length", "法兰长度"), field("height", "法兰高度"), field("inside_radius", "内弯半径"), field("corner_relief", "角部避让")],
   sheet_cutout: [{ key: "shape", label: "轮廓类型", options: ["hole", "slot"] }, field("x", "孔中心 X / 槽起点 X"), field("y", "孔中心 Y / 槽起点 Y"), field("length", "孔径 / 槽长"), field("width", "槽宽"), field("corner_radius", "槽端圆角"), field("min_edge_distance", "最小板边距")],
   extrude: [choice("sketch_id", "截面草图", "sketches"), field("length", "拉伸长度"), { key: "reverse", label: "反向", options: ["false", "true"] }],
-  cut: [choice("sketch_id", "切除草图", "sketches"), field("length", "切除长度"), { key: "reverse", label: "反向", options: ["false", "true"] }],
-  hole: [choice("sketch_id", "孔截面", "sketches"), field("length", "孔深"), { key: "reverse", label: "反向", options: ["false", "true"] }],
-  revolve: [choice("sketch_id", "旋转草图", "sketches"), field("angle_degrees", "旋转角度", "°"), { key: "axis", label: "旋转轴", options: ["x", "y"] }, field("axis_position", "轴线位置"), { key: "operation", label: "操作", options: ["add", "cut"], optionLabels: { add: "凸台", cut: "切除" } }, choice("target_feature_id", "切除目标", "features")],
+  cut: [choice("sketch_id", "切除草图", "sketches"), field("length", "切除长度"), { key: "reverse", label: "反向", options: ["false", "true"] }, ...channelFields],
+  hole: [choice("sketch_id", "孔截面", "sketches"), field("length", "孔深"), { key: "reverse", label: "反向", options: ["false", "true"] }, ...channelFields],
+  revolve: [choice("sketch_id", "旋转草图", "sketches"), field("angle_degrees", "旋转角度", "°"), { key: "axis", label: "旋转轴", options: ["x", "y"] }, field("axis_position", "轴线位置"), { key: "operation", label: "操作", options: ["add", "cut"], optionLabels: { add: "凸台", cut: "切除" } }, choice("target_feature_id", "切除目标", "features"), ...channelFields],
   fillet: [choice("target_feature_id", "目标特征", "features"), { key: "edge_set", label: "处理目标", options: ["all", "selected", "face"], optionLabels: { all: "全部边", selected: "选定边", face: "选定面的边" } }, field("size", "圆角尺寸")],
   chamfer: [choice("target_feature_id", "目标特征", "features"), { key: "edge_set", label: "处理目标", options: ["all", "selected", "face"], optionLabels: { all: "全部边", selected: "选定边", face: "选定面的边" } }, field("size", "倒角尺寸")],
   hollow: [choice("target_feature_id", "目标零件", "features"), field("thickness", "壁厚"), { key: "direction", label: "厚度方向", options: ["inward", "outward"], optionLabels: { inward: "向内", outward: "向外" } }],
@@ -127,10 +135,10 @@ export const fields: Record<string, ParameterField[]> = {
     choice("target_feature_id", "目标零件", "features"),
     choice("tool_feature_id", "工具零件", "features"),
   ],
-  sweep: [choice("profile_sketch_id", "扫掠截面", "sketches"), choice("path_sketch_id", "扫掠路径", "sketches"), { key: "operation", label: "操作", options: ["add", "cut"], optionLabels: { add: "凸台", cut: "切除" } }, choice("target_feature_id", "切除目标", "features")],
-  loft: [{ key: "section_sketch_ids", label: "放样截面 ID（逗号分隔）", format: "id-list" }, { key: "ruled", label: "直纹", options: ["false", "true"] }, { key: "operation", label: "操作", options: ["add", "cut"], optionLabels: { add: "凸台", cut: "切除" } }, choice("target_feature_id", "切除目标", "features")],
+  sweep: [choice("profile_sketch_id", "扫掠截面", "sketches"), choice("path_sketch_id", "扫掠路径", "sketches"), { key: "operation", label: "操作", options: ["add", "cut"], optionLabels: { add: "凸台", cut: "切除" } }, choice("target_feature_id", "切除目标", "features"), ...channelFields],
+  loft: [{ key: "section_sketch_ids", label: "放样截面 ID（逗号分隔）", format: "id-list" }, { key: "ruled", label: "直纹", options: ["false", "true"] }, { key: "operation", label: "操作", options: ["add", "cut"], optionLabels: { add: "凸台", cut: "切除" } }, choice("target_feature_id", "切除目标", "features"), ...channelFields],
 };
-export const defaults: Record<string, Record<string, number | string | string[]>> = {
+export const defaults: Record<string, Record<string, number | string | boolean | string[] | null>> = {
   shell: { length: 150, width: 100, height: 40, wall_thickness: 2, floor_thickness: 2, corner_radius: 4, draft_angle: 1 },
   lid: { thickness: 2, gap: 0.2, hole_clearance: 0.4, seal_groove_width: 0, seal_groove_depth: 0, seal_groove_inset: 10 },
   component: { x: 30, y: 72, z: 5, length: 30, width: 12, height: 12 },
@@ -145,13 +153,15 @@ export const defaults: Record<string, Record<string, number | string | string[]>
   sheet_blank: { length: 100, width: 60, thickness: 2 },
   flange: { side: "front", direction: "up", position: 4, length: 42, height: 15, inside_radius: 2, corner_relief: 4 },
   sheet_cutout: { shape: "hole", x: 50, y: 30, length: 6, width: 6, corner_radius: 0, min_edge_distance: 4 },
+  cut: { sketch_id: "", length: 10, reverse: false, channel_group_id: "", channel_expected_port_count: null, channel_port_id: "", channel_bore_diameter_target_mm: null, channel_seat_diameter_target_mm: null, channel_seat_length_target_mm: null },
+  hole: { sketch_id: "", length: 10, reverse: false, channel_group_id: "", channel_expected_port_count: null, channel_port_id: "", channel_bore_diameter_target_mm: null, channel_seat_diameter_target_mm: null, channel_seat_length_target_mm: null },
   fillet: { target_feature_id: "", size: 1, edge_set: "all", edge_reference_id: "", edge_fingerprint: "", edge_part_id: "", topology_design_version: 0, face_reference_id: "", face_fingerprint: "", face_part_id: "", face_topology_design_version: 0 },
   chamfer: { target_feature_id: "", size: 1, edge_set: "all", edge_reference_id: "", edge_fingerprint: "", edge_part_id: "", topology_design_version: 0, face_reference_id: "", face_fingerprint: "", face_part_id: "", face_topology_design_version: 0 },
   hollow: { target_feature_id: "", thickness: 1, direction: "inward", face_reference_id: "", face_fingerprint: "", face_part_id: "", face_topology_design_version: 0 },
   draft: { target_feature_id: "", angle_degrees: 1, face_reference_id: "", face_fingerprint: "", face_part_id: "", face_topology_design_version: 0, axis_datum_id: "", neutral_plane_datum_id: "" },
   pattern: { target_feature_id: "", count: 2, spacing: 10, axis: "x", mode: "linear", row_count: 2, row_spacing: 10, datum_id: "", angle_degrees: 360 },
-  revolve: { sketch_id: "", angle_degrees: 360, axis: "y", axis_position: 0, operation: "add", target_feature_id: "" },
-  sweep: { profile_sketch_id: "", path_sketch_id: "", operation: "add", target_feature_id: "" },
-  loft: { section_sketch_ids: [], ruled: "false", operation: "add", target_feature_id: "" },
+  revolve: { sketch_id: "", angle_degrees: 360, axis: "y", axis_position: 0, operation: "add", target_feature_id: "", channel_group_id: "", channel_expected_port_count: null, channel_port_id: "", channel_bore_diameter_target_mm: null, channel_seat_diameter_target_mm: null, channel_seat_length_target_mm: null },
+  sweep: { profile_sketch_id: "", path_sketch_id: "", operation: "add", target_feature_id: "", channel_group_id: "", channel_expected_port_count: null, channel_port_id: "", channel_bore_diameter_target_mm: null, channel_seat_diameter_target_mm: null, channel_seat_length_target_mm: null },
+  loft: { section_sketch_ids: [], ruled: false, operation: "add", target_feature_id: "", channel_group_id: "", channel_expected_port_count: null, channel_port_id: "", channel_bore_diameter_target_mm: null, channel_seat_diameter_target_mm: null, channel_seat_length_target_mm: null },
   boolean: { operation: "fuse", target_feature_id: "", tool_feature_id: "" },
 };

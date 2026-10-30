@@ -17,6 +17,20 @@ test("first-run admin creates a CAD project and downloads STEP and PDF", async (
   await page.getByLabel("起始项目").selectOption("enclosure");
   await page.getByRole("button", { name: "创建并生成实体" }).click();
   await expect(page.getByText(/OCCT · \d+ 个制造实体 · 几何 v1/)).toBeVisible();
+  const shellFeature = page.locator(".feature-row.root-feature .feature-select").first();
+  await shellFeature.click();
+  await expect(shellFeature).toHaveAttribute("aria-pressed", "true");
+  await expect(shellFeature.locator("xpath=..")).toHaveClass(/selected/);
+
+  await page.getByRole("button", { name: "添加特征" }).first().click();
+  await page.getByLabel("特征类型").selectOption({ label: "圆孔" });
+  await page.getByLabel("通道组 ID").fill("main-passage");
+  await page.getByLabel("目标外部端口数量（组内一次）").fill("2");
+  await page.getByLabel("目标端口 ID").fill("inlet");
+  await page.getByLabel("目标通径").fill("14.4");
+  await page.getByLabel("目标承口直径").fill("16.2");
+  await page.getByLabel("目标承口长度").fill("23");
+  await page.getByRole("button", { name: "取消" }).click();
 
   await page.getByRole("button", { name: "导出设计文件" }).click();
   const stepDownload = page.waitForEvent("download");

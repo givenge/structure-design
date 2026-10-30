@@ -93,18 +93,31 @@ export default function Viewport({
     renderer.setClearColor(0xe9eef2, 1);
     host.appendChild(renderer.domElement);
     const scene = new THREE.Scene();
-    const bounds = geometry.bounding_box;
+    const selectedFeatureBounds = selected
+      ? geometry.feature_bounds.filter((item) => item.feature_id === selected)
+      : [];
+    const focusedPart = selected ? geometry.parts.find(
+      (part) => part.part_id === selected || part.feature_ids.includes(selected),
+    ) : undefined;
+    const focusBoxes = selectedFeatureBounds.map((item) => item.bbox);
+    const bounds = focusBoxes.length
+      ? {
+          min: [0, 1, 2].map((axis) => Math.min(...focusBoxes.map((box) => box.min[axis]))) as [number, number, number],
+          max: [0, 1, 2].map((axis) => Math.max(...focusBoxes.map((box) => box.max[axis]))) as [number, number, number],
+        }
+      : focusedPart?.bbox ?? geometry.bounding_box!;
     const center = new THREE.Vector3(...bounds.min)
       .add(new THREE.Vector3(...bounds.max))
       .multiplyScalar(0.5);
-    const span = Math.max(...bounds.max.map((n, i) => n - bounds.min[i]), 80);
+    const partSpan = focusedPart ? Math.max(...focusedPart.bbox.max.map((n, i) => n - focusedPart.bbox.min[i])) : 0;
+    const span = Math.max(...bounds.max.map((n, i) => n - bounds.min[i]), partSpan * 0.55, 40);
     const distance = span * 2.3;
     const camera: THREE.PerspectiveCamera | THREE.OrthographicCamera =
       view.projection === "perspective"
         ? new THREE.PerspectiveCamera(36, 1, 0.1, 10000)
         : new THREE.OrthographicCamera(-span, span, span, -span, 0.1, 10000);
     camera.up.set(0, 0, 1);
-    const viewKey = `${preview?.name ?? project?.id}-${view.projection}-${view.preset}-${view.reset}`;
+    const viewKey = `${preview?.name ?? project?.id}-${view.projection}-${view.preset}-${view.reset}-${selected ?? ""}`;
     const directions = {
       iso: new THREE.Vector3(1, -1.35, 1.1),
       top: new THREE.Vector3(0.001, -0.001, 1),
@@ -187,6 +200,7 @@ export default function Viewport({
       if (part.feature_ids.some((id) => hiddenParts.has(id))) continue;
       if (visibleStaticField?.instance_id === part.part_id) continue;
       const selectedPart = !!selectedPartId && (part.part_id === selectedPartId || part.feature_ids.includes(selectedPartId));
+      const hasFeatureBounds = selectedFeatureBounds.some((item) => item.part_id === part.part_id);
       const isLid = part.feature_ids.some(
         (id) => features?.find((f) => f.feature_id === id)?.type === "lid",
       );
@@ -199,7 +213,7 @@ export default function Viewport({
       meshGeometry.computeVertexNormals();
       const envelope = part.kind === "envelope";
       const color = selectedPart
-        ? 0x91afca
+        ? 0xf0a33a
         : envelope
           ? /pcb/i.test(part.name)
             ? 0x638b80
@@ -210,6 +224,8 @@ export default function Viewport({
       const opacity = envelope ? Math.min(view.opacity, 0.76) : view.opacity;
       const material = new THREE.MeshStandardMaterial({
         color,
+        emissive: selectedPart ? 0x59350e : 0x000000,
+        emissiveIntensity: selectedPart ? 0.55 : 0,
         metalness: envelope ? 0.04 : 0.12,
         roughness: envelope ? 0.57 : 0.43,
         transparent: opacity < 1,
@@ -230,9 +246,9 @@ export default function Viewport({
       const edges = new THREE.LineSegments(
         new THREE.EdgesGeometry(meshGeometry, 26),
         new THREE.LineBasicMaterial({
-          color: selectedPart ? 0x386d9a : envelope ? 0x52666a : 0x718391,
+          color: selectedPart ? 0x9a4f0c : envelope ? 0x52666a : 0x718391,
           transparent: true,
-          opacity: selectedPart ? 0.8 : 0.42,
+          opacity: selectedPart ? 1 : 0.42,
           clippingPlanes: view.clip ? [plane] : [],
         }),
       );
@@ -251,16 +267,23 @@ export default function Viewport({
         scene.add(edgeOverlay);
         topologyEdges.push(edgeOverlay);
       }
-      if (view.bbox) {
+      if (view.bbox || selectedPart && !hasFeatureBounds) {
         const box = new THREE.Box3(
           new THREE.Vector3(...part.bbox.min),
           new THREE.Vector3(...part.bbox.max),
         );
         box.translate(mesh.position);
         scene.add(
-          new THREE.Box3Helper(box, selectedPart ? 0x467aac : 0x91a4b2),
+          new THREE.Box3Helper(box, selectedPart ? 0xff8124 : 0x91a4b2),
         );
       }
+    }
+    for (const item of selectedFeatureBounds) {
+      const box = new THREE.Box3(new THREE.Vector3(...item.bbox.min), new THREE.Vector3(...item.bbox.max));
+      const helper = new THREE.Box3Helper(box, 0xff8124);
+      (helper.material as THREE.LineBasicMaterial).depthTest = false;
+      helper.renderOrder = 3;
+      scene.add(helper);
     }
     if (visibleStaticField) {
       const heatGeometry = new THREE.BufferGeometry();

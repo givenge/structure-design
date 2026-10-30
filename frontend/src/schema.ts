@@ -180,6 +180,11 @@ export const partSchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["mesh", "edge_reference_indices"], message: "显示边必须引用本零件的 B-rep 边" });
 });
 export type Part = z.infer<typeof partSchema>;
+const featureBoundsSchema = z.object({
+  feature_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+  part_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+  bbox: box,
+}).strict();
 export const geometrySchema = z.object({
   protocol_version: z.literal("1"),
   design_version: z.number().int(),
@@ -220,6 +225,31 @@ export const geometrySchema = z.object({
   part_fdm_exports: z.array(partFdmExportSchema).max(128).default([]),
   part_cnc_exports: z.array(partCncExportSchema).max(128).default([]),
   part_sheet_exports: z.array(partSheetExportSchema).max(128).default([]),
+  feature_bounds: z.array(featureBoundsSchema).max(12_800).default([]),
+  channel_checks: z.array(z.object({
+    channel_group_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+    part_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+    feature_ids: z.array(z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/)).min(1).max(100),
+    connected_component_count: z.number().int().nonnegative().max(100).nullable(),
+    status: z.enum(["connected", "disconnected", "not_checked"]),
+    external_port_count: z.number().int().nonnegative().max(100).nullable().optional().default(null),
+    expected_port_count: z.number().int().positive().max(100).nullable().optional().default(null),
+    port_measurements: z.array(z.object({
+      port_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+      source_feature_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+      source_index: z.string().min(1).max(220),
+      center_mm: point.nullable(),
+      outward_normal: point.nullable(),
+      opening_diameter_mm: number.positive().nullable(),
+      bore_diameter_mm: number.positive().nullable(),
+      seat_diameter_mm: number.positive().nullable(),
+      seat_length_mm: number.positive().nullable(),
+      target_bore_diameter_mm: number.positive().nullable(),
+      target_seat_diameter_mm: number.positive().nullable(),
+      target_seat_length_mm: number.positive().nullable(),
+      status: z.enum(["pass", "fail", "not_checked"]),
+    }).strict()).max(100).default([]),
+  }).strict()).max(100).default([]),
 });
 export type Geometry = z.infer<typeof geometrySchema>;
 const dimensions = z.object({

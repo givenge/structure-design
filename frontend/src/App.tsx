@@ -531,8 +531,8 @@ function ParameterInputs({
   onChange,
 }: {
   descriptors: ParameterField[];
-  values: Record<string, number | string | boolean | string[]>;
-  onChange: (key: string, value: string | number | boolean | string[]) => void;
+  values: Record<string, number | string | boolean | string[] | null>;
+  onChange: (key: string, value: string | number | boolean | string[] | null) => void;
 }) {
   return (
     <div className="parameter-fields">
@@ -558,9 +558,19 @@ function ParameterInputs({
                   </option>
                 ))}
               </select>
+            ) : f.format === "text" ? (
+              <input type="text" aria-label={f.label} value={String(values[f.key] ?? "")}
+                onChange={(event) => onChange(f.key, event.target.value)} />
             ) : f.format === "id-list" ? (
               <input type="text" aria-label={f.label} value={Array.isArray(values[f.key]) ? (values[f.key] as string[]).join(", ") : ""}
                 onChange={(event) => onChange(f.key, event.target.value.split(",").map((value) => value.trim()).filter(Boolean))} />
+            ) : f.format === "optional-number" ? (
+              <>
+                <input type="number" aria-label={f.label} step="any"
+                  value={typeof values[f.key] === "number" ? String(values[f.key]) : ""}
+                  onChange={(event) => onChange(f.key, event.target.value === "" ? null : Number(event.target.value))} />
+                <em>{f.unit}</em>
+              </>
             ) : (
               <>
                 <input
@@ -600,7 +610,7 @@ function FeatureEditor({ feature }: { feature: Feature }) {
       Object.assign(parameters, change.arguments.parameters);
     return parameters;
   }, [feature, pendingKey]);
-  const [draft, setDraft] = useState<Record<string, number | string | boolean | string[]>>(stagedParameters);
+  const [draft, setDraft] = useState<Record<string, number | string | boolean | string[] | null>>(stagedParameters);
   const [confirm, setConfirm] = useState(false);
   const [queued, setQueued] = useState(false);
   const busy = useDesign((s) => s.busy),
@@ -634,6 +644,11 @@ function FeatureEditor({ feature }: { feature: Feature }) {
   const patternMode = String(draft.mode ?? feature.parameters.mode ?? "linear");
   const descriptors = (fields[feature.type] || []).filter((descriptor) =>
     !(["revolve", "sweep", "loft"].includes(feature.type) && descriptor.key === "target_feature_id"
+      && draft.operation !== "cut")
+    && !(descriptor.key === "channel_group_id" && ["revolve", "sweep", "loft"].includes(feature.type)
+      && draft.operation !== "cut")
+    && !(descriptor.key.startsWith("channel_") && descriptor.key !== "channel_group_id" && !draft.channel_group_id)
+    && !(["revolve", "sweep", "loft"].includes(feature.type) && descriptor.key.startsWith("channel_")
       && draft.operation !== "cut")
     && !(["fillet", "chamfer"].includes(feature.type) && descriptor.key === "edge_set")).map((descriptor) => ({
     ...descriptor,
@@ -671,7 +686,12 @@ function FeatureEditor({ feature }: { feature: Feature }) {
             setDraft((current) => ({ ...current, [k]: v,
               ...(feature.type === "pattern" && k === "mode" ? { datum_id: "" } : {}),
               ...(["revolve", "sweep", "loft"].includes(feature.type) && k === "operation" && v === "add"
-                ? { target_feature_id: "" } : {}) }));
+                ? { target_feature_id: "", channel_group_id: "", channel_port_id: "",
+                  channel_expected_port_count: null, channel_bore_diameter_target_mm: null,
+                  channel_seat_diameter_target_mm: null, channel_seat_length_target_mm: null } : {}),
+              ...(k === "channel_group_id" && v === ""
+                ? { channel_port_id: "", channel_expected_port_count: null, channel_bore_diameter_target_mm: null,
+                  channel_seat_diameter_target_mm: null, channel_seat_length_target_mm: null } : {}) }));
           }}
         />
         <div className="parameter-action">
@@ -896,7 +916,8 @@ function SpecDialog({ onClose }: { onClose: () => void }) {
     { key: "wall_max", label: "最大壁厚", unit: "mm" },
     { key: "clearance", label: "最小器件间隙", unit: "mm" },
   ];
-  function change(key: string, value: string | number | boolean | string[]) {
+  function change(key: string, value: string | number | boolean | string[] | null) {
+    if (value === null) return;
     if (typeof value === "boolean" || Array.isArray(value)) return;
     const n = Number(value);
     setDraft((d) =>
@@ -1213,7 +1234,7 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
     : hasShell ? "component" : hasStock ? "pocket" : hasSheetBlank ? "flange" : "hole";
   const [type, setType] = useState(initialType);
   const [name, setName] = useState(blankProject ? (project.spec.process === "cnc" ? "矩形毛坯" : project.spec.process === "sheet_metal" ? "钣金平板" : "新建零件") : hasShell ? "新器件包络" : "新零件特征");
-  const [params, setParams] = useState<Record<string, number | string | boolean | string[]>>(
+  const [params, setParams] = useState<Record<string, number | string | boolean | string[] | null>>(
     selectedEdgeUsable && topologySelection ? { ...defaults.fillet, target_feature_id: topologyRootId, edge_set: "selected",
       edge_reference_id: topologySelection.reference.reference_id, edge_fingerprint: topologySelection.reference.fingerprint,
       edge_part_id: topologySelection.partId, topology_design_version: topologySelection.designVersion }
@@ -1268,6 +1289,11 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
   const descriptors = (fields[type] || []).filter((descriptor) => {
     if (["fillet", "chamfer", "hollow", "draft", "revolve", "sweep", "loft"].includes(type)
       && descriptor.key === "target_feature_id") return false;
+    if (descriptor.key === "channel_group_id" && ["revolve", "sweep", "loft"].includes(type)
+      && params.operation !== "cut") return false;
+    if (descriptor.key.startsWith("channel_") && descriptor.key !== "channel_group_id" && !params.channel_group_id) return false;
+    if (["revolve", "sweep", "loft"].includes(type) && descriptor.key.startsWith("channel_")
+      && params.operation !== "cut") return false;
     if (type === "pattern") {
       if (patternMode === "linear" && ["row_count", "row_spacing", "datum_id", "angle_degrees"].includes(descriptor.key)) return false;
       if (patternMode === "rectangular" && ["axis", "angle_degrees"].includes(descriptor.key)) return false;
@@ -1310,6 +1336,23 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
   const missingPatternSource = type === "pattern" && !String(params.target_feature_id ?? "");
   const missingPatternDatum = type === "pattern" && patternMode !== "linear" && !String(params.datum_id ?? "");
   const missingDraftDatum = type === "draft" && (!String(params.axis_datum_id ?? "") || !String(params.neutral_plane_datum_id ?? ""));
+  const updateParameter = (key: string, value: string | number | boolean | string[] | null) => setParams((current) => {
+    const next = { ...current, [key]: value };
+    if (type === "pattern" && key === "mode") next.datum_id = "";
+    if (["revolve", "sweep", "loft"].includes(type) && key === "operation" && value === "add")
+      Object.assign(next, { target_feature_id: "", channel_group_id: "", channel_port_id: "",
+        channel_expected_port_count: null, channel_bore_diameter_target_mm: null,
+        channel_seat_diameter_target_mm: null, channel_seat_length_target_mm: null });
+    if (key === "channel_group_id" && value === "")
+      Object.assign(next, { channel_port_id: "", channel_expected_port_count: null,
+        channel_bore_diameter_target_mm: null, channel_seat_diameter_target_mm: null,
+        channel_seat_length_target_mm: null });
+    if (["fillet", "chamfer"].includes(type) && key === "edge_set") Object.assign(next, {
+      edge_reference_id: "", edge_fingerprint: "", edge_part_id: "", topology_design_version: 0,
+      face_reference_id: "", face_fingerprint: "", face_part_id: "", face_topology_design_version: 0,
+    });
+    return next;
+  });
   return (
     <Modal title="添加参数化特征" onClose={onClose}>
       <form
@@ -1358,7 +1401,7 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
               changes: [
                 { tool: "create_sketch", arguments: { sketch } },
                 { tool: "create_feature", arguments: { feature: {
-                  name, type, parameters: { sketch_id: sketchId, length: profileData.length, reverse },
+                  name, type, parameters: { ...featureParameters, sketch_id: sketchId, length: profileData.length, reverse },
                   depends_on: targetDefinition ? [] : dependencies,
                   target_definition_id: targetDefinition ? targetDefinitionId : null,
                 } } },
@@ -1499,6 +1542,9 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
               <label className="parameter-field"><span>拉伸/切除长度</span><div><input type="number" min="0.01" step="any" value={profileData.length} onChange={(event) => setProfileData((value) => ({ ...value, length: Number(event.target.value) }))} /><em>mm</em></div></label>
               <label className="parameter-field"><span>反向</span><div><input type="checkbox" checked={reverse} onChange={(event) => setReverse(event.target.checked)} /></div></label>
             </div>
+            {["cut", "hole"].includes(type) && <ParameterInputs
+              descriptors={descriptors.filter((descriptor) => descriptor.key.startsWith("channel_"))}
+              values={params} onChange={updateParameter} />}
           </>}
           {type === "boolean" && <section className="assumptions">
             <strong>布尔运算</strong>
@@ -1525,16 +1571,7 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
               maxLength={100}
             />
           </label>
-          {!sketchProfileFeature && <ParameterInputs descriptors={descriptors} values={params}
-            onChange={(k, v) => setParams((current) => {
-              const next = { ...current, [k]: v };
-              if (type === "pattern" && k === "mode") next.datum_id = "";
-              if (["fillet", "chamfer"].includes(type) && k === "edge_set") Object.assign(next, {
-                edge_reference_id: "", edge_fingerprint: "", edge_part_id: "", topology_design_version: 0,
-                face_reference_id: "", face_fingerprint: "", face_part_id: "", face_topology_design_version: 0,
-              });
-              return next;
-            })} />}
+          {!sketchProfileFeature && <ParameterInputs descriptors={descriptors} values={params} onChange={updateParameter} />}
           <p className="muted small">
             {sketchProfileFeature ? targetDefinition ? "草图按所选 STEP 零件的局部坐标创建；草图与特征会一起暂存，并在保存版本时验证提交。"
               : targetBodyRoot ? `草图和特征归属到“${targetBodyRoot.name}”；独立零件间不共享特征。`
@@ -4291,6 +4328,7 @@ export default function App() {
               >
                 <button
                   className="feature-select"
+                  aria-pressed={selected === f.feature_id}
                   onClick={() => {
                     state.select(f.feature_id);
                     setInspector("parameters");

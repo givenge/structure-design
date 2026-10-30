@@ -157,6 +157,27 @@ def test_material_volume_regression(enclosure, tmp_path):
     assert result["exact"]["volume_mm3"] == pytest.approx(expected, abs=1e-5)
 
 
+def test_feature_bounds_locate_primitive_feature(enclosure, tmp_path):
+    result = build_geometry(enclosure, tmp_path)
+    assert result["status"] == "success", result["diagnostics"]
+    boss = next(item for item in result["feature_bounds"] if item["feature_id"] == "boss-1")
+    part = next(item for item in result["parts"] if item["part_id"] == boss["part_id"])
+    assert boss["bbox"]["min"] == pytest.approx([6.5, 6.5, 2])
+    assert boss["bbox"]["max"] == pytest.approx([13.5, 13.5, 11])
+    assert boss["bbox"]["max"][0] - boss["bbox"]["min"][0] < part["bbox"]["max"][0] - part["bbox"]["min"][0]
+
+
+def test_feature_bounds_follow_instance_rotation_and_translation():
+    from app.cad import _instance_bbox
+
+    shape = cq.Solid.makeBox(2, 4, 6, cq.Vector(10, 20, 30))
+    instance = {"pose": {"translation_mm": [100, 0, 0],
+                         "rotation_xyzw": [0, 0, math.sqrt(0.5), math.sqrt(0.5)]}}
+    bounds = _instance_bbox(shape, instance, (10, 20, 30))
+    assert bounds["min"] == pytest.approx([106, 20, 30])
+    assert bounds["max"] == pytest.approx([110, 22, 36])
+
+
 @pytest.mark.parametrize("side", ["front", "back"])
 def test_opening_cuts_through_a_drafted_shell_wall(enclosure, tmp_path, side):
     project = deepcopy(enclosure)

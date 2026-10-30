@@ -372,6 +372,113 @@ def _part_process_scope_checks(project: Project, checks: list[dict]) -> list[dic
             "design_version": project.current_version, "rule_set_id": project.rule_set.rule_set_id,
             "rule_set_version": project.rule_set.version,
         })
+    grouped_features = {}
+    feature_by_id = {feature.feature_id: feature for feature in project.features}
+    for feature in project.features:
+        group_id = feature.parameters.get("channel_group_id", "")
+        if not group_id:
+            continue
+        pending = list(feature.depends_on)
+        visited = set()
+        roots = set()
+        while pending:
+            dependency_id = pending.pop()
+            if dependency_id in visited:
+                continue
+            visited.add(dependency_id)
+            dependency = feature_by_id.get(dependency_id)
+            if dependency is None:
+                continue
+            if dependency.type in ("shell", "stock", "sheet_blank", *SOLID_ROOT_TYPES):
+                roots.add(dependency_id)
+            else:
+                pending.extend(dependency.depends_on)
+        if len(roots) == 1:
+            grouped_features.setdefault((group_id, next(iter(roots))), []).append(feature)
+    geometry = project.geometry or {}
+    geometry_valid = geometry.get("design_version") == project.current_version and geometry.get("exact", {}).get("valid") is True
+    reports = {(item["channel_group_id"], item["part_id"]): item for item in geometry.get("channel_checks", [])}
+    for (group_id, part_id), features in grouped_features.items():
+        patterned = any(feature.type in ("pattern", "mirror")
+                        and feature.parameters.get("target_feature_id") in {item.feature_id for item in features}
+                        for feature in project.features)
+        report = reports.get((group_id, part_id)) if geometry_valid and not patterned else None
+        status = "pass" if report and report["status"] == "connected" else (
+            "fail" if report and report["status"] == "disconnected" else "not_checked")
+        count = report.get("connected_component_count") if report else None
+        message = (f"零件 {part_id} 的通道组 {group_id} 由阵列/镜像产生副本；当前连通性结果不覆盖副本"
+                   if patterned else
+                   f"零件 {part_id} 的通道组 {group_id} 切除体积形成 {count} 个连通空腔；入口/出口与外部连通性未检查"
+                   if count is not None else
+                   f"零件 {part_id} 的通道组 {group_id} 缺少当前修订的精确连通性结果")
+        checks.append({
+            "rule_id": "geometry.channel_cut_connectivity", "category": "geometry", "status": status,
+            "severity": "info" if status == "pass" else "error" if status == "fail" else "warning",
+            "feature_ids": [feature.feature_id for feature in features], "position": None,
+            "message": message,
+            "suggestion": "检查切除位置、方向与交汇处；还须单独确认各端口是否通到外部",
+            "design_version": project.current_version, "rule_set_id": project.rule_set.rule_set_id,
+            "rule_set_version": project.rule_set.version,
+        })
+        external_count = report.get("external_port_count") if report else None
+        expected_count = report.get("expected_port_count") if report else None
+        external_status = ("not_checked" if patterned or external_count is None or expected_count is None
+                           else "pass" if external_count == expected_count else "fail")
+        external_message = (f"零件 {part_id} 的通道组 {group_id} 含阵列/镜像副本，端口数量未验证"
+                            if patterned else
+                            f"零件 {part_id} 的通道组 {group_id} 检出 {external_count} 个对外开口；尚未设置目标数量"
+                            if external_count is not None and expected_count is None else
+                            f"零件 {part_id} 的通道组 {group_id} 检出 {external_count} 个对外开口，目标为 {expected_count} 个"
+                            if external_count is not None else
+                            f"零件 {part_id} 的通道组 {group_id} 当前无法确定对外开口数量")
+        checks.append({
+            "rule_id": "geometry.channel_external_port_count", "category": "geometry",
+            "status": external_status,
+            "severity": "info" if external_status == "pass" else "error" if external_status == "fail" else "warning",
+            "feature_ids": [feature.feature_id for feature in features], "position": None,
+            "message": external_message,
+            "suggestion": "为该通道组设置目标端口数量，并确认各开口用途",
+            "design_version": project.current_version, "rule_set_id": project.rule_set.rule_set_id,
+            "rule_set_version": project.rule_set.version,
+        })
+        port_targets = [feature for feature in features if feature.parameters.get("channel_port_id")]
+        measurements = {item["port_id"]: item for item in (report or {}).get("port_measurements", [])}
+        if not port_targets:
+            checks.append({
+                "rule_id": "geometry.channel_interface_dimensions", "category": "geometry",
+                "status": "not_checked", "severity": "warning",
+                "feature_ids": [feature.feature_id for feature in features], "position": None,
+                "message": f"零件 {part_id} 的通道组 {group_id} 尚未绑定口径或承口目标尺寸",
+                "suggestion": "为唯一来源特征设置端口 ID 和目标孔径/承口尺寸",
+                "design_version": project.current_version, "rule_set_id": project.rule_set.rule_set_id,
+                "rule_set_version": project.rule_set.version,
+            })
+        for feature in port_targets:
+            port_id = feature.parameters["channel_port_id"]
+            measurement = measurements.get(port_id)
+            dimension_status = ("not_checked" if patterned or not measurement else measurement["status"])
+            actual = (f"孔径 {measurement.get('bore_diameter_mm')} mm、承口 {measurement.get('seat_diameter_mm')} × "
+                      f"{measurement.get('seat_length_mm')} mm" if measurement and measurement.get("bore_diameter_mm") is not None
+                      else "无法唯一定位此特征对应的外部开口和圆柱面")
+            target_parts = []
+            for key, label in (("channel_bore_diameter_target_mm", "孔径"),
+                               ("channel_seat_diameter_target_mm", "承口直径"),
+                               ("channel_seat_length_target_mm", "承口长度")):
+                value = feature.parameters.get(key)
+                if value is not None:
+                    target_parts.append(f"{label} {value:g} mm")
+            source_index = measurement["source_index"] if measurement else feature.feature_id
+            checks.append({
+                "rule_id": "geometry.channel_interface_dimensions", "category": "geometry",
+                "status": dimension_status,
+                "severity": "info" if dimension_status == "pass" else "error" if dimension_status == "fail" else "warning",
+                "feature_ids": [feature.feature_id], "position": measurement.get("center_mm") if measurement else None,
+                "message": (f"端口 {port_id}（来源 {source_index}）：实测{actual}；目标{'、'.join(target_parts)}"
+                            if measurement or target_parts else f"端口 {port_id}：{actual}"),
+                "suggestion": "确认当前修订的 B-rep 投影唯一；歧义时拆分来源特征或重新建模",
+                "design_version": project.current_version, "rule_set_id": project.rule_set.rule_set_id,
+                "rule_set_version": project.rule_set.version,
+            })
     return checks
 
 
