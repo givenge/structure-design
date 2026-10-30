@@ -1,5 +1,9 @@
 type FeatureBounds = { min: readonly [number, number, number]; max: readonly [number, number, number] };
 
+export function isSelectedPartInstance(selectedId: string | null, partId: string): boolean {
+  return selectedId === `instance:${partId}`;
+}
+
 export function featureTriangleIndices(
   vertices: readonly number[], triangles: readonly number[], bounds: FeatureBounds,
 ): number[] {

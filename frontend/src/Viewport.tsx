@@ -5,7 +5,7 @@ import { Box, Layers3, MousePointer2, Plus, RotateCcw } from "lucide-react";
 import { useDesign } from "./store";
 import type { BrepReference, Feature, Geometry, Pose, StaticField } from "./schema";
 import { createSectionCap } from "./section-cap";
-import { featureTriangleIndices } from "./featureHighlight";
+import { featureTriangleIndices, isSelectedPartInstance } from "./featureHighlight";
 const emptyIds: string[] = [];
 export type ViewOptions = {
   projection: "orthographic" | "perspective";
@@ -97,6 +97,7 @@ export default function Viewport({
     const selectedFeatureBounds = selected
       ? geometry.feature_bounds.filter((item) => item.feature_id === selected)
       : [];
+    const selectedFeatureType = selected ? features?.find((feature) => feature.feature_id === selected)?.type : undefined;
     const focusedPart = selected ? geometry.parts.find(
       (part) => part.part_id === selected || part.feature_ids.includes(selected),
     ) : undefined;
@@ -200,7 +201,9 @@ export default function Viewport({
     for (const part of geometry.parts) {
       if (part.feature_ids.some((id) => hiddenParts.has(id))) continue;
       if (visibleStaticField?.instance_id === part.part_id) continue;
-      const selectedPart = !!selectedPartId && part.part_id === selectedPartId;
+      const selectedPart = isSelectedPartInstance(selectedId, part.part_id)
+        || (part.part_id === selectedPartId
+          && ["shell", "lid", "component", "stock", "sheet_blank"].includes(selectedFeatureType ?? ""));
       const selectedFeature = !!selectedPartId && part.feature_ids.includes(selectedPartId);
       const selectedFeatureBound = selectedFeatureBounds.find((item) => item.part_id === part.part_id);
       const isLid = part.feature_ids.some(
