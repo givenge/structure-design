@@ -2160,3 +2160,10 @@ python3 .artifacts/solvers/linux/run-container.py --offline /bin/sh -ec 'env -u 
 - 服务器 `make build` 成功，systemd `structure-design.service` 为 active。服务重启后第一次立即探测早于 3017 端口就绪而失败；等待重试后本机 health 和 auth-status 均成功，公网 `https://arm.grandy.fun:8096/` 及 `/api/v1/health` 返回 HTTP 200，health `status=ok`、`production_validated=false`，`setup_required=false`。
 - 备份库和现库 SQLite `integrity_check=ok`，所有表记录数一致：3 个项目、53 个版本、31 个设计任务；未做 schema 迁移。只验证服务健康、管理员状态和静态首页，没有在生产项目中运行 Agent/CAD 工作流。
 - 远端构建有既有 Zod 注释位置和 Three.js **508.45 kB** chunk 提醒。P8.1 独立持久数据卷仍未接入，数据目录当前仍与系统盘同卷；生产数据故障隔离/独立卷恢复能力尚未验收。
+
+## 2026-10-30：ARM 浏览器特征高亮复核与修复
+
+- 刷新 ARM 标签页后选中“支管外形拉伸”，当时的 v19 快照 `geometry.feature_bounds` 为空；旧前端因此把融合根体当成整件选中，新前端则没有可用的局部范围。经普通“重算”保存一个 **v20**：操作记录为一次重算写入，13 个特征及全部参数不变，OCCT 几何仍为一个实体。此重算更新项目版本号，但没有修改设计特征。
+- v20 CAD 报告含 **12 条 feature_bounds**；`branch_tube_solid` 范围为 X=[−8,8]、Y=[−39,0]、Z=[−8,8] mm。ARM 浏览器确认支管特征只将支管管段局部染橙、承口与主管保持灰色；`main_tube_solid` 根特征只高亮主管；项目结构中的 `instance:main_tube_solid` 则整件高亮。切换同一根特征与实例时，场景均能刷新。
+- 代码提交 `fbad0f3`、`836b4b4`、`009d74d` 已推送部署。最终本地 `cd frontend && npm test -- --run` → **169 passed /8 files**；`npm run build` 成功（内含 TypeScript 检查）；`npm run test:e2e` → **1 passed /57.5s**；`git diff --check` 通过。ARM `make build` 成功、systemd active，本机 health 为 `ok`、`production_validated=false`。最后一次部署前备份 `/home/ubuntu/structure-design-backups/pre-root-feature-highlight-20261030-836b4b4` 校验 **82 个文件**；服务版本切换未触碰项目数据。
+- 视口按 CAD 特征 AABB 筛最终网格三角面质心并叠加颜色；这不是逐面 B-rep 特征归属，边界重叠时可能包含邻近表面。Boolean 等没有独立几何范围的复合操作仍以零件框定位。此次只验证了浏览器选择显示，没有运行新的 Agent 建模流程；`production_validated=false` 保持。
