@@ -493,7 +493,8 @@ export default function Viewport({
       renderer.domElement.removeEventListener("pointercancel", pointerCancel, true);
       renderer.domElement.remove();
     };
-  }, [geometry, selected, hidden, select, view, features, preview, transformMode, project, topologySelectionMode,
+  // The raw ID distinguishes a feature from its instance when both share the same normalized ID.
+  }, [geometry, selected, selectedId, hidden, select, view, features, preview, transformMode, project, topologySelectionMode,
     staticField, staticRun?.status, staticRun?.design_version]);
   const dims = geometry?.bounding_box.max.map(
     (n, i) => n - geometry.bounding_box.min[i],
