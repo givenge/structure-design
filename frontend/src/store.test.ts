@@ -52,6 +52,7 @@ beforeEach(() => {
     error: null,
     connected: true,
     user: null,
+    authReady: false,
     logs: [],
     chat: [],
     optimization: null,
@@ -61,6 +62,12 @@ beforeEach(() => {
     pendingProjectId: null,
     pendingBaseVersion: null,
     pendingIdempotencyKey: null,
+    draftUserId: null,
+    draftStorageRevision: null,
+    draftUndoStack: [],
+    draftRedoStack: [],
+    draftNotice: null,
+    draftPersistenceError: null,
   });
 });
 describe("transactional editor state", () => {
@@ -149,6 +156,33 @@ describe("transactional editor state", () => {
     await useDesign.getState().savePendingChanges();
     expect(useDesign.getState().error).toContain("实体无效");
     expect(useDesign.getState().pendingChanges).toHaveLength(1);
+  });
+  it("stages sketch deletion and keeps the saved sketch, geometry and retry key when validation rejects it", async () => {
+    const project = projectFixture();
+    project.sketches = [{ sketch_id: "profile", name: "被引用轮廓", plane: "XY", origin: [0, 0, 0],
+      datum_definition_id: null, datum_id: null,
+      entities: [{ entity_id: "edge", type: "line", start: [0, 0], end: [10, 0], construction: false }],
+      constraints: [], created_at: project.created_at, modified_at: project.created_at }];
+    useDesign.setState({ project });
+    mockedRequest.mockRejectedValue(new Error("草图仍被特征引用，不能删除"));
+
+    await expect(useDesign.getState().tool("delete_sketch", { sketch_id: "profile" }, "删除草图"))
+      .resolves.toMatchObject({ pending: true, count: 1 });
+    expect(mockedRequest).not.toHaveBeenCalled();
+    const draft = useDesign.getState().pendingChanges, retryKey = useDesign.getState().pendingIdempotencyKey;
+    expect(draft).toEqual([{ tool: "delete_sketch", arguments: { sketch_id: "profile" }, label: "删除草图" }]);
+
+    await expect(useDesign.getState().savePendingChanges()).resolves.toBe(false);
+    expect(useDesign.getState().project).toBe(project);
+    expect(useDesign.getState().project?.sketches).toHaveLength(1);
+    expect(useDesign.getState().project?.geometry).toBe(project.geometry);
+    expect(useDesign.getState().pendingChanges).toBe(draft);
+    expect(useDesign.getState().pendingIdempotencyKey).toBe(retryKey);
+    expect(useDesign.getState()).toMatchObject({ pendingBaseVersion: 1, busy: null, error: "草图仍被特征引用，不能删除" });
+    expect(JSON.parse(String(mockedRequest.mock.calls[0][1]?.body))).toMatchObject({
+      tool: "apply_design_changes", expected_version: 1,
+      arguments: { idempotency_key: retryKey, changes: [{ tool: "delete_sketch", arguments: { sketch_id: "profile" } }] },
+    });
   });
   it("rejects a successful HTTP response containing an old mesh", async () => {
     const invalid = version(2, 2.4);

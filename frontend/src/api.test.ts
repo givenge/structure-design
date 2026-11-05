@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { manufacturingFixture } from "./materials.fixture";
 import { bomFixture } from "./bom.fixture";
+import { projectFixture } from "./schema.fixture";
+import { sketchSchema, type SketchPreview } from "./schema";
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.resetModules();
@@ -186,6 +188,148 @@ describe("versioned BOM client", () => {
     const { loadBom } = await import("./api");
     await expect(loadBom("synthetic-project", version)).rejects.toThrow("正整数");
     expect(fetcher).not.toHaveBeenCalled();
+  });
+});
+
+describe("version-bound sketch preview", () => {
+  const sketch = sketchSchema.parse({
+    sketch_id: "profile", name: "预览轮廓", plane: "XZ", origin: [1, 2, 3],
+    entities: [{ entity_id: "edge", type: "line", start: [0, 0], end: [10, 1], construction: false }],
+    constraints: [{ constraint_id: "horizontal", driving: true, kind: "horizontal", entity_ids: ["edge"], value: null, positions: null }],
+    created_at: "2026-11-02T00:00:00Z", modified_at: "2026-11-02T00:00:00Z",
+  });
+  const preview = (): SketchPreview => ({
+    source_version: 1,
+    report: { sketch_id: "profile", plane: "XZ", origin: [1, 2, 3], plane_frame: null,
+      datum_definition_id: null, datum_id: null, status: "underconstrained", degrees_of_freedom: 3,
+      redundant_constraints: 0, entity_count: 1, constraint_count: 1, wire_count: 1, closed_wire_count: 0, reference_dimensions: [], diagnostics: [] },
+    entities: [{ entity_id: "edge", type: "line", start: [0, 0.5], end: [10, 0.5], construction: false }],
+  });
+  const respond = (result = preview()) => {
+    const project = { ...projectFixture(), id: "project/1" };
+    const fetcher = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({ project, result })));
+    vi.stubGlobal("fetch", fetcher);
+    return fetcher;
+  };
+  it.each([["horizontal_distance", -6], ["vertical_distance", 0]] as const)("transports signed %s and the original A/B parameter order", async (kind, value) => {
+    const source = sketchSchema.parse({ ...sketch, entities: [
+      { entity_id: "point", type: "point", position: [2, 3], construction: true },
+      { entity_id: "line", type: "line", start: [0, 0], end: [8, 6], construction: true },
+    ], constraints: [{ constraint_id: "axis", driving: true, kind, entity_ids: ["line", "point"], value, positions: [0.75, 0.25] }] });
+    const original = structuredClone(source), result = preview();
+    result.report.entity_count = 2; result.report.degrees_of_freedom = 5;
+    result.report.wire_count = 0; result.entities = structuredClone(source.entities);
+    const fetcher = respond(result);
+    const { previewSketch } = await import("./api");
+    await expect(previewSketch("project/1", 1, source)).resolves.toEqual(result);
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ tool: "preview_sketch", expected_version: 1, arguments: { sketch: original } });
+    expect(source).toEqual(original);
+  });
+  it.each(["concentric", "diameter"] as const)("circular preview transports %s and preserves solved curve identity", async (kind) => {
+    const source = sketchSchema.parse({ ...sketch, entities: [
+      { entity_id: "ref", type: "circle", center: [4, 5], radius: 2, construction: true },
+      { entity_id: "arc", type: "arc", start: [5, 0], through: [0, 5], end: [-5, 0], construction: false },
+    ], constraints: [{ constraint_id: "relation", driving: true, kind, entity_ids: kind === "concentric" ? ["arc", "ref"] : ["arc"],
+      value: kind === "diameter" ? 14 : null, positions: null }] });
+    const original = structuredClone(source);
+    const result = preview();
+    result.report.entity_count = 2; result.report.degrees_of_freedom = kind === "concentric" ? 6 : 7;
+    result.entities = [source.entities[0], { entity_id: "arc", type: "arc", start: [11, 5], through: [4, 12], end: [-3, 5], construction: false }];
+    const fetcher = respond(result);
+    const { previewSketch } = await import("./api");
+    await expect(previewSketch("project/1", 1, source)).resolves.toEqual(result);
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ tool: "preview_sketch", expected_version: 1, arguments: { sketch: source } });
+    expect(source).toEqual(original);
+  });
+  it.each(["midpoint", "point_on_line"] as const)("sends null-valued %s and keeps solved point identities", async (kind) => {
+    const source = sketchSchema.parse({ ...sketch, entities: [...sketch.entities,
+      { entity_id: "reference", type: "point", position: [2, 3], construction: true }],
+      constraints: [{ constraint_id: "relation", driving: true, kind, entity_ids: ["edge", "reference"], value: null, positions: null }] });
+    const result = preview();
+    result.report.entity_count = 2; result.report.degrees_of_freedom = kind === "midpoint" ? 4 : 5;
+    result.entities.push({ entity_id: "reference", type: "point", position: [kind === "midpoint" ? 5 : 12, 0.5], construction: true });
+    const fetcher = respond(result);
+    const { previewSketch } = await import("./api");
+    await expect(previewSketch("project/1", 1, source)).resolves.toEqual(result);
+    expect(JSON.parse(fetcher.mock.calls[0][1].body).arguments.sketch.constraints[0]).toEqual(source.constraints[0]);
+    expect(source.entities[1]).toMatchObject({ position: [2, 3] });
+  });
+  it("sends the immutable draft, revision, session and abort signal without changing project state", async () => {
+    const fetcher = respond(), controller = new AbortController();
+    const { previewSketch, setSessionToken } = await import("./api");
+    setSessionToken("preview-session");
+    await expect(previewSketch("project/1", 1, sketch, controller.signal)).resolves.toEqual(preview());
+    expect(fetcher.mock.calls[0][0]).toBe("/api/v1/projects/project%2F1/tools");
+    const init = fetcher.mock.calls[0][1];
+    expect(JSON.parse(init.body)).toEqual({ tool: "preview_sketch", expected_version: 1, arguments: { sketch } });
+    expect(init.signal).toBe(controller.signal);
+    expect((init.headers as Headers).get("X-Session-Token")).toBe("preview-session");
+    expect(sketch.entities[0]).toMatchObject({ start: [0, 0], end: [10, 1] });
+  });
+  it.each(["valid", "missing", "type", "construction", "duplicate"])("validates solved reference point identity: %s", async (change) => {
+    const source = sketchSchema.parse({ ...sketch, entities: [...sketch.entities,
+      { entity_id: "reference", type: "point", position: [2, 3], construction: true }] });
+    const result = preview();
+    result.report.entity_count = 2;
+    result.entities.push({ entity_id: "reference", type: "point", position: [4, 5], construction: true });
+    if (change === "missing") result.entities.pop();
+    if (change === "type") result.entities[1] = { entity_id: "reference", type: "line", start: [4, 5], end: [6, 5], construction: true };
+    if (change === "construction") Object.assign(result.entities[1], { construction: false });
+    if (change === "duplicate") result.entities[0] = result.entities[1];
+    const fetcher = respond(result);
+    const { previewSketch } = await import("./api");
+    if (change === "valid") {
+      await expect(previewSketch("project/1", 1, source)).resolves.toMatchObject({ entities: [
+        result.entities[0], { entity_id: "reference", type: "point", position: [4, 5], construction: true }] });
+      expect(JSON.parse(fetcher.mock.calls[0][1].body).arguments.sketch.entities[1]).toEqual(source.entities[1]);
+      expect(source.entities[1]).toMatchObject({ position: [2, 3] });
+    } else await expect(previewSketch("project/1", 1, source)).rejects.toThrow();
+  });
+  it.each(["version", "sketch", "plane", "origin", "datum", "count", "entity", "construction", "duplicate", "degenerate"])(
+    "rejects a mismatched or invalid %s in the solver response", async (change) => {
+      const result = preview();
+      if (change === "version") result.source_version = 2;
+      if (change === "sketch") result.report.sketch_id = "other";
+      if (change === "plane") result.report.plane = "XY";
+      if (change === "origin") result.report.origin[0] = 99;
+      if (change === "datum") result.report.datum_id = "other";
+      if (change === "count") result.report.constraint_count = 2;
+      if (change === "entity") result.entities[0].entity_id = "other";
+      if (change === "construction") result.entities[0].construction = true;
+      if (change === "duplicate") result.entities.push(result.entities[0]);
+      if (change === "degenerate" && result.entities[0].type === "line") result.entities[0].end = result.entities[0].start;
+      respond(result);
+      const { previewSketch } = await import("./api");
+      await expect(previewSketch("project/1", 1, sketch)).rejects.toThrow();
+    },
+  );
+  it("returns conflict diagnostics with no solved geometry and rejects failed results that contain geometry", async () => {
+    const result = preview();
+    result.report.status = "contradictory";
+    result.report.diagnostics = ["约束冲突"];
+    result.entities = [];
+    respond(result);
+    const { previewSketch } = await import("./api");
+    await expect(previewSketch("project/1", 1, sketch)).resolves.toMatchObject({ report: { status: "contradictory" }, entities: [] });
+    respond({ ...result, entities: preview().entities });
+    await expect(previewSketch("project/1", 1, sketch)).rejects.toThrow("不能包含求解实体");
+  });
+  it("rejects a different response project and invalid request versions", async () => {
+    respond();
+    const { previewSketch, VersionConflictError } = await import("./api");
+    await expect(previewSketch("other-project", 1, sketch)).rejects.toBeInstanceOf(VersionConflictError);
+    const fetcher = vi.fn();
+    vi.stubGlobal("fetch", fetcher);
+    await expect(previewSketch("project/1", 0, sketch)).rejects.toThrow("正整数");
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+  it("keeps a cancelled preview distinct from a service failure", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const error = new DOMException("Cancelled", "AbortError");
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(error));
+    const { previewSketch } = await import("./api");
+    await expect(previewSketch("project/1", 1, sketch, controller.signal)).rejects.toBe(error);
   });
 });
 

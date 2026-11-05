@@ -459,6 +459,31 @@ button.danger {
   font-size: 11px;
   color: #885534;
 }
+.draft-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 18px;
+  flex: none;
+  padding: 7px 18px;
+  border-bottom: 1px solid var(--line);
+  background: #f2f5f6;
+  color: #344e5a;
+  font-size: 11px;
+}
+.draft-scope { color: #5c6970; }
+.draft-warning { background: #fbf0e7; color: #885534; }
+.draft-actions { display: flex; gap: 8px; margin-left: auto; }
+.draft-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 4px 8px;
+  background: white;
+  font-size: 11px;
+}
 .editor-grid {
   --dock-height: 197px;
   display: grid;
@@ -834,6 +859,12 @@ button.danger {
   color: #426b86;
   font-size: 11px;
   font-weight: 600;
+}
+.topology-selection-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 .topology-selection-panel code {
   overflow-wrap: anywhere;
@@ -2011,6 +2042,15 @@ button.danger {
   gap: 14px;
   margin-top: 14px;
 }
+.sketch-quick-constraints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: end;
+  margin-top: 10px;
+}
+.sketch-quick-constraints .stacked-label { margin-bottom: 0; }
+.sketch-item.selected { border-color: #2184bb; background: #eff8fd; }
 .sketch-editor-section {
   min-width: 0;
   border: 1px solid #dfe7ed;

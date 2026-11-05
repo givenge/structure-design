@@ -1,125 +1,21 @@
 # AI 驱动的通用机械结构平台：开发计划与接续记录
 
-更新日期：2026-10-30（Asia/Shanghai）。状态以本文件和实际验收证据共同为准。
+更新日期：2026-11-05（Asia/Shanghai）。状态以本文件和实际验收证据共同为准。
 
 ## 当前接续点
 
-- 本次特征选择高亮、P2.12 与 ARM 浏览器验证（2026-10-30）：`fbad0f3` 去除“任一所属特征都整件染橙”，改为按特征 AABB 筛最终网格局部三角面；`836b4b4` 区分根特征和零件实例；`009d74d` 监听原始选择 ID，修正同一 ID 在“根特征↔实例”切换时 Three.js 场景不刷新的问题。169 项 Vitest、类型检查/生产构建、Playwright **1 passed /57.5s** 通过；`009d74d` 已部署 ARM，构建成功、systemd active、health `ok`。现场浏览器发现旧 v19 快照没有 `feature_bounds`，支管因此无局部高亮；点击工作台“重算”保存了 **v20**，没有修改特征参数。v20 的 `feature_bounds` 有12条，`branch_tube_solid` 范围为 X=[−8,8]、Y=[−39,0]、Z=[−8,8] mm。部署后浏览器验证：支管特征只高亮支管段，主管根特征只高亮主管段，实例选择整件高亮；v20 仍为1个有效制造实体。特征表面显示是基于 AABB 的视觉近似，不是精确特征 B-rep；复合操作没有独立 bounds 时仅显示所属零件框。此前提交 `2182a768` 的 P2.12 通道连通、对外端口数和接口名义尺寸检查仍已部署；完整受影响后端 **78 passed /160.44s**，P2.12 版本 Vitest **167 passed**、Playwright **1 passed /57.5s**。备份 `/home/ubuntu/structure-design-backups/pre-root-feature-highlight-20261030-836b4b4` 校验 **82 文件**，现库与备份 SQLite `integrity_check=ok`、表记录数一致。当前无运行中任务、无数据库迁移；`production_validated=false` 保持。未验证制造公差、完整产品标准符合、流量、密封/压接、耐压或专业制造能力。下一步为 P8.1：公开 ARM 仍缺独立持久数据卷，卷接入前该部署验收阻塞。
-- 本次 Agent 工作流优化及 ARM 三通续测（2026-10-29，已部署）：实际运行证明 8 轮预算不足，随后把轮数上限与 16 次工具调用预算对齐；几何失败原有 CAD diagnostics 也会安全、限长地传回 Agent；系统提示补充了 Boolean 融合后原生特征必须保持唯一根体依赖的规则。提交 `38c9e29`、`f39d4af`、`3168fac` 均已推送并部署到 ARM，systemd active，3017 health 为 `ok`、`production_validated=false`。`make build`（38c9e29）成功；后续仅改后端，远端 `py_compile backend/app/agent.py` 通过。完整回归 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py` → **20 passed**；`git diff --check` 通过。实际远程项目推进至 v19：Boolean Fuse 合为 1 个实体；主管/支管通孔切除；三端外部 OD22.2 凸台、ID16.2×23 mm 阶梯孔及 Ø14.4 流道清肩；v19 OCCT B-rep 有效、1 实体、体积 16831.685 mm³、包络 124.4×73.3×22.2 mm，精确干涉列表为空，`geometry.exact_solid` 通过；STEP v19 导出工具返回成功。详见 `docs/validation.md`。未验证：流道连通性专项、承口/标准尺寸独立测量、LS/HS 图5基准、交汇区局部壁厚、密封/压接/耐压/流量及专业制造能力；STEP 导出调用未返回文件大小或摘要。当前无运行中任务、无数据库迁移；工作区 `.codegraph/` 是未跟踪索引，不纳入提交。下一步可补通道连通性和尺寸的自动几何验收，再继续通用 CAD 计划。
-- 本次 CI 定向验证与 ARM 部署（2026-10-29）：`5c899c9` 首轮全量 CI `40840616915` 后端 **515 passed /2 failed**，修复 sweep/loft 工程图参数行并推送 `31a7b0b`；对应后端工程图/STEP 回归通过，浏览器流程在120秒总时限超时，本地同流程通过。Playwright 总时限提高至300秒，`74a3aa7` 的浏览器-only CI `40846004600` **成功 /4m31s**，本地 E2E 1 passed/59.5s。公开 ARM 已快进到 `74a3aa7`，SciPy 1.18.1 已安装，`make build` 成功、systemd active、公网首页/health/auth-status HTTP 200。部署前备份56文件并 verify；当前库与备份 SQLite integrity 均为 ok，3项目/1用户/35版本/24任务一致，全部设计版本快照摘要一致。health `production_validated=false` 保持。详见 `docs/validation.md`。下一步继续 P8.1 独立数据卷接入；ARM 登录浏览器 smoke 未做。
-- P2.6（2026-10-29）：空白项目可从无依赖的草图 extrude/revolve/sweep/loft 根特征创建独立制造零件，后续通用特征在该零件内融合/切除；项目树、零件定义/实例同步、真实 OCCT 与 STEP 保存、草图 XY/XZ/YZ 前端入口及 Agent 组合建模规则已接通。主管、支管和两路切孔的真实 CAD→STEP 回归通过。单根限制已由下方 P2.7 扩展；流道连通性检查和制造级压接接口校验仍不在该项范围内。
-- 本次 P2.7（2026-10-29）：同项目支持多个独立参数化根体和一个现有 shell；特征通过直接依赖一个根体明确归属，跨体依赖/目标会在领域模型与 CAD worker 两层拒绝。各根独立增量重算、同步 PartDefinition/PartInstance、允许重复实例并合并为真实多实体 STEP。前端支持选择现有零件或新建独立零件，Agent 规则已更新。定向后端 72 passed、前端 160 passed、Playwright 1 passed；生产构建成功。未部署 ARM。详见 `docs/validation.md`。
-- 本次 P2.8（2026-10-29）：工作台新增独立草图编辑器，支持 XY/XZ/YZ 平面、全局原点、直线/圆弧/圆新增编辑删除、构造几何、当前 schema 的约束增删改；变更经前端 schema 校验后暂存，顶栏统一 CAS 保存，真实 CAD 报告显示状态/自由度/诊断。浏览器通过新建、修改、删除实体和约束及多次真实重算；欠约束可保存、矛盾约束仍由后端拒绝。`test_sketch.py` 4 passed、Vitest 163 passed、Playwright 1 passed/35.5s、生产构建通过。未部署 ARM。详见 `docs/validation.md`。
-- 本次 GitHub CI 故障修复（2026-10-29）：连续失败的运行都卡在两个 SQLite 未知版本测试；结构版本已升至6，但测试仍把6当未来版本。测试现在以 DATABASE_VERSION+1 生成未知版本，当前版本检查改为引用 DATABASE_VERSION。提交 3e3a768、43767bf 已推送；本地相关 6 项测试通过，完整 GitHub CI 运行 40813012994 已完成且成功。未修改 CI workflow。
-- 本次 P2.9（2026-10-29）：草图可绑定任意零件局部平面 Datum；视口唯一平面 B-rep 面可建立来源绑定 Datum，用于局部平面 cut/hole；圆角/倒角新增单条当前 B-rep 边目标，服务端校验零件/修订，重建按指纹唯一找回，失效则原子失败并保留上一版。定向后端 **15 passed**、Vitest **167 passed**、Playwright **1 passed /39.9s**、类型检查/生产构建通过。未部署 ARM。详见 `docs/validation.md`。
-- 本次 P2.10（2026-10-29）：新增原生参数化根体间显式 Fuse/Common/Cut/Split；普通布尔运算更新目标并消耗工具，Split 创建稳定 ID 的独立零件定义/实例。领域层与 CAD worker 同时校验来源、依赖、拆分顺序、工具体/实例状态；拆分件可各自删除/恢复实例，不会在重算时复活。相关后端 **95 passed**、布尔定向 **7 passed**、Vitest **167 passed**、Playwright **1 passed /45.6s**、类型检查和生产构建通过。未部署、提交或推送。详见 `docs/validation.md`。
-- 当前接续（2026-10-29）：用户提出的通用 CAD 路线已写入并完成 P2.8→P2.9→P2.10→P2.11→P5.5，逐项实现与验收后勾选；本轮从实际工作树复核后，组合后端回归 `sh scripts/test-backend.sh -q --tb=short backend/tests/test_sketch.py backend/tests/test_sketch_features.py backend/tests/test_cad.py backend/tests/test_assembly.py backend/tests/test_requirements.py` → **111 passed /286.91s**，Vitest167通过、Playwright1通过/56.4s、构建成功，P1.7/P1.8隔离管理回归另9 passed。 修改入口：草图/局部基准/拓扑引用/布尔和通用特征位于 `backend/app/domain.py`、`cad.py`、`service.py` 及 `frontend/src/App.tsx`/`schema.ts`/`store.ts`；装配配合位于 `backend/app/assembly_mates.py`；对应测试、契约、技能和完整限制见下方及 `docs/validation.md`。 未运行真实 Chrono 子进程；未部署、提交或推送。无运行中任务。目标路线无未完成项；仅 P8.1 Linux部署仍缺公开 ARM 独立持久卷。下一条动作：取得并确认独立卷后完成 P8.1 备份/恢复及无显示器运行验证。
-- 本次 ARM 端到端验收与网页手册（2026-10-29）：生产工作台新建演示外壳，远程模型生成 v2；首次报告发现尺寸超出项目约束，调整演示约束并保存 v3 后，同版检查为 **25 通过、0 需修改、8 未验证**，操作日志确认下载 STEP v3。演示项目已归档，既有项目未改。项目/用户管理在仅绑定 `127.0.0.1:43018` 的临时 `DESIGN_DATA_DIR` 中验证：创建用户/项目、viewer→editor、归档隐藏/恢复、密码重置撤销旧会话、删除普通用户/项目；测试数据、测试服务和 SSH 隧道已清理。网页手册为 `/manual.html`，含10张现场截图；顶部提供入口。代码 commit `f1513a3` 已部署，ARM `make build` 成功（5.06s）、服务 active，手册/截图/health/auth/status 返回200，`production_validated=false` 未变。验收详见 `docs/validation.md`。
-- 本次用户管理增强（2026-10-29）：管理员用户页新增密码重置与普通账户删除；密码重置保留当前管理员会话并撤销目标账户其它会话。删除阻止管理员、项目所有者及有运行中任务/分析的账户，明确提示会移除该用户的成员权限、任务/对话和分析记录，同时清理附件及分析场文件；操作审计中的历史署名保留。项目成员入口改为项目作用域的账户选择框，支持添加及更改现有成员角色。无数据库结构变化；本地构建/语法检查通过，API/浏览器验收尚未运行，待部署 ARM。
-- 本次 ARM 用户管理部署（2026-10-29）：提交 `4b44ede` 已推送并部署。迁移/删除能力启用前另存并验证 `/home/ubuntu/structure-design-backups/pre-user-controls-20261029-4b44ede`（56文件，0700）；远端构建成功，服务 active，HTTPS 首页/health/auth/status 返回200，新 bundle 含重置密码、删除用户和项目用户选择入口。未在生产执行账户重置/删除；SQLite仍为结构6，表计数和版本快照与部署前备份一致，`integrity_check=ok`。无自动/API/浏览器功能验收，P1.8 保持未勾选；P8.1 独立卷阻塞仍在。
-- 最新接续（2026-10-28）：编辑器现用手动保存：参数/特征/草图/装配/工艺/基准与关节/图纸标注先暂存，顶部“保存版本”用一次 `apply_design_changes` 统一校验并提交一个修订，几何编辑最多真实 CAD 重算一次。失败保留草稿；版本冲突会加载最新项目并保留草稿，提示先放弃再按新基准重做。待保存期间禁用导出、分析、候选搜索和结构检查。AI 持久任务按通过验证的写入步骤提交；导入、历史恢复和候选应用仍是明确事务。P7.6 已完成并勾选：唯一当前修订 B-rep 面/边可保存为图纸位置标注；PDF 仅在同版 STEP 唯一匹配时显示参考坐标引线；元数据修订会重签引用，几何变化后保留旧修订来源索引并需重选，历史版本保持原目标。
-- 本次项目管理功能（2026-10-29）：已实现独立项目管理页（成员权限、归档/恢复、永久删除确认）和管理员独立用户管理页；归档项目从工作区隐藏并禁止写入，任务/分析运行期间拒绝归档/删除，删除同时清理版本、候选、操作、成员、任务、分析和受限工件。SQLite 结构升至6，备份工具接受结构5迁移。`npm run build` 成功（1.48s）；后端 `py_compile` 和 `git diff --check` 通过。详见下条 ARM 部署。API/浏览器功能验收与自动测试尚未运行，因此 P1.7 保持未勾选；P8.1 独立卷阻塞仍在。
-- 本次 ARM 项目管理部署（2026-10-29）：提交 `29483a9` 已推送并部署到 `/home/ubuntu/structure-design`。迁移前备份 `/home/ubuntu/structure-design-backups/pre-p1.7-20261029-29483a9` 校验 **56 个文件**、目录 `0700`；远端 `make build` 成功（4.71s），systemd 重启后 active。数据库从结构5迁至6，项目/版本/操作/账号/成员/任务/分析等原有表计数一致，所有版本快照逐项摘要一致，SQLite `integrity_check=ok`，归档数为0。公网 HTTPS 首页、health、auth/status 返回200，新 JS bundle 含项目管理和用户管理入口；未归档/删除生产项目，`production_validated=false` 保持。没有运行端到端测试或浏览器功能操作；P1.7 仍待集成验收。
-- 本次 ARM 模型不可见修复（2026-10-29）：公开服务项目 v20 的 B-rep 有效，2 个制造实体网格完整；空白是 `Viewport` 懒加载外层 `.viewport-lazy-frame` 未建立 flex 布局，内层画布高度为0。CSS 改为纵向 flex 后以 `413d692` 部署；ARM 生产构建成功，重载登录浏览器确认 canvas 从1108×0恢复为1108×480，壳体/盖板/PCB 可见，控制台无错误，模型数据与版本未修改。CI `40797640238` 全通过（468 backend、0 skip、19 solver、160 frontend、build、Playwright）；代码及后续验证记录见 `docs/validation.md`。
-- 仍未完成：P1.7/P1.8 还缺活动任务保护与工件清理边界验收；P8.1 仍未通过最终验收，health 继续返回 `production_validated=false`。x86_64 测试机锁定求解器、静力 API、隔离库备份恢复和独立卷均有实测；本次按用户授权重建 `/dev/sda2` ext4 并挂回原路径，服务 active，但其测试库已清空、`setup_required=true`，回滚归档放在根卷 evidence；`/dev/sda3` 未改动。P8.2 五个真实 Chrono 任务、双槽、取消/超时/崩溃、断线/重启与防重复证据齐全，已验收。P8.3 Actions `40650699680`（GD&T PDF无跳过）、`40676018486` 和 `40797640238` 均成功：468 backend passed/0 skipped、19 solver、160 frontend、生产构建、Playwright 1 passed；已验收。P8.4 同版四工艺/机构/静力交付与 1/2/5 个综合项目资源曲线已完成，已验收；模型结果仍如实包含 `molding.direct_pull=fail`、轨迹 `near` 和未验证项，不构成产品工程合格。公开 Ubuntu ARM64 已使用124包SHA-256锁安装隔离求解器前缀，并从 Chrono 10.0.0 官方 tag 为 Neoverse-N1 编译 PyChrono；当前代码在 ARM64 与 x86_64 锁定 runtime 的动力、机构、静力基线均通过。公开正式服务已接入 Neoverse-N1 锁定 runtime，并以实际服务用户环境完成隔离动力/静力 API 验证；其现有项目库已完成私有备份、校验和新目录恢复，备份与正式库均在根卷。仍缺独立数据卷，因此 P8.1 保持未验收。入口/React/Zod初始 JS 共564.05 kB / gzip约164.91 kB，Three.js chunk 508.45 kB 延迟加载。B-rep 六位小数指纹仍仅在当前修订内有效。
-- 本次 Chrono 部署与验证（2026-10-28）：Debian 12 x86_64 测试主机按 Linux-64 锁安装 PyChrono 10.0.0 `py312h98ab86c_0`；力/力矩、四连杆、曲柄滑块、过约束与奇异机构基线通过。隔离 `TestClient` 项目用真实 `run_chrono` 子进程完成版本绑定和结果持久化。后端 systemd 服务已启用，监听 `127.0.0.1:3017`；测试数据目录为0700。详细结果见 `docs/validation.md`；此项不代表 P8.1 或完整 P8 验收通过。
-- 本次前端部署与管理员验证（2026-10-28）：同一 systemd 服务通过 host-only `deploy_app.py` 从 `frontend/dist` 提供 UI，API 使用同源 `/api/v1`。前端生产构建成功；资源和 health 返回200；新建 `admin` 管理员后，在浏览器登录并加载工作台，控制台无错误。未创建项目或其他测试数据，管理员凭据只回报给用户、不写入仓库。
-- 本次 P8 验证（2026-10-28）：含 `poppler-utils` 的 GitHub Actions `40650699680` 全部成功，P8.3 验收完成；P8.2 任务可靠性和 P8.4 综合项目 1/2/5 并发资源曲线已验收。用户授权后将 x86_64 测试机 `/dev/sda2` 重新格式化并挂载，旧测试库已外置归档；新库等待管理员初始化。公开 ARM64 的锁定 Chrono/Gmsh/CalculiX runtime 已接入 systemd；实际 `ubuntu` 环境隔离动力/静力 API、field 下载、HTTPS health 和来源白名单复验通过。独立数据卷仍缺，P8.1 未验收。详情见 `docs/validation.md`。
-- 本次 P8.1 接续（2026-10-28）：提交 `3285b18` 含 ARM64 manifest 校验与124包SHA-256锁；`python3 -m unittest discover -s scripts/solvers -p 'test_baselines.py' -q` **19 passed**，py_compile、`git diff --check` 通过；Actions `40676018486` 的468 backend/0 skipped、19 solver、160 frontend、构建和Playwright全通过；公开 Ubuntu `make build` 成功。正式 systemd drop-in `solver-runtime.conf` 已接入锁定runtime；实际服务用户的隔离API与数据备份/恢复通过。无运行任务；唯一阻塞为公开机没有独立数据卷。下一步接入专用持久卷并在其上验证备份恢复，P8.1 未验收前保持 `production_validated=false`。
-- 完整 `make test build` → **466 backend passed /1 Starlette-httpx 弃用提醒 /888.44s、18 solver baseline passed、160 frontend passed /6 files**；构建成功（1.47s）：入口 JS **566.36 kB /gzip 164.93 kB**，延迟加载视口 chunk **524.86 kB /gzip 134.60 kB**，CSS **42.29 kB /gzip 9.81 kB**。Rollup 仍提示两个 JS chunk >500 kB。
-- 修改入口：`backend/app/domain.py`/`service.py` 的标注契约、唯一引用验证和元数据修订重签；`backend/app/drawing.py` 的 STEP 指纹唯一映射与 PDF 坐标引线；`frontend/src/schema.ts`、`Viewport.tsx`、`App.tsx` 的选取及暂存入口；`api.ts`/`store.ts` 的手动保存和冲突保护。README、架构、契约、验收矩阵和验证记录同步更新。B-rep PDF 页已用 Poppler 100 dpi 渲染检查。
-- 运行/环境：P7.6 已部署到 Ubuntu；浏览器验收使用临时隔离 `DESIGN_DATA_DIR`，完成 B-rep 面/边点击、标注暂存/保存与 PDF 导出后清理测试项目；`.local-data/` 未访问或修改。Chrono 与前端测试部署在独立 Debian x86_64 主机，systemd 仅监听 loopback；其 `/dev/sda2` 已重新格式化为 ext4 并挂载到私有数据卷，服务 active、health 200；数据库为空且 `setup_required=true`，管理员需重新初始化。回滚归档在该机 `/var/lib/structure-design-chrono-test/evidence/data-volume-pre-wipe-20261028.tar.gz`。公开 Ubuntu 上的既有服务与管理员未改。`production_validated=false` 保持。
-- 下一条可直接执行动作：为公开 Ubuntu ARM64 主机接入专用持久数据卷；挂载前确认设备与文件系统，完成私有权限和该卷上的备份/恢复，再审计 P8.1 全部条件。代码已推送 `3285b18`，CI 与 runtime/API 均通过。P8.1 未验收前不把 health 的 `production_validated` 改为 true。
-
-- 本次文件附件解析（2026-10-27）：设计助手支持 multipart 上传常见参数文档和图片；后端提取 PDF/Word/PowerPoint/Excel/CSV/JSON/YAML/XML/TXT/Markdown/HTML 文本并保留页/表格/单元格等来源，图片作为视觉输入传给配置的远程模型。请求体、文件数/大小、图片像素和 Office 压缩包均有限制；附件按不可信资料处理，临时文件在持久任务暂停时保留、终态清理。扫描 PDF OCR 和旧版 Office 格式未支持，STEP 继续使用专用导入接口。
-- 本次验证：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py backend/tests/test_attachments.py backend/tests/test_tasks.py` → **30 passed /1 Starlette-httpx 弃用提醒**；`cd frontend && npm test -- --run` → **154 passed /6 files**；`cd frontend && npm run build` 成功（保留既有 Zod 注释和 >500 kB chunk 提醒）；`git diff --check` 通过。未运行完整 `make test`。
-- 修改入口：`backend/app/attachments.py` 解析/限额/私有附件包，`backend/app/main.py` multipart API，`backend/app/agent.py` 模型消息，`backend/app/service.py` 持久任务清理，前端聊天上传入口及 store，相关测试和 README/架构/契约文档。无运行中的任务；测试通过隔离目录运行，未访问 `.local-data/`。
-- 远端部署：Ubuntu `/home/ubuntu/structure-design` 已更新至 `3d98f67`；依赖安装成功，`make build` 成功（4.86s），`structure-design.service` 为 active。本机与公网 `/api/v1/health` 均返回200，公网 bundle 确认包含附件入口，远端 CSV 解析冒烟通过，工作树干净。
-- 尚未完成/下一步：附件 P3.5 已部署；扫描 PDF OCR、旧版 `.doc/.xls/.ppt` 仍不支持，完整 `make test` 未运行，也未向真实模型端点发送附件。产品主线继续 P7.6 通用 B-rep 面/边定位与真实 CAD/历史版本回归；`production_validated=false` 保持。
-- 本次通用设计能力移植（2026-10-27）：新增 `skills/mechanical-product-design/SKILL.md`，将用途/装配优先、避免无依据添加零件、按用户指定连接结构选型和如实报告验证边界的指导注入所有模型 Agent 系统提示；不扩展工具权限。新建项目的前端与 API 默认改为空白机械结构，电子设备外壳仍可显式选择。
-- 远端模型复核：移除不适用于收纳箱的螺丝柱/定位销并增加卡扣结构，当前真实 CAD 精确实体有效；同版检查为 **9 通过、2 需修改、6 未验证**，四项卡扣几何检查通过。注塑直抽/侧抽各有一项失败，保持力、挠度、装配力和循环寿命仍未验证。未导出 STEP，未做实物或专业模具验证。模型和项目数据只留在远端应用。
-- 本次验证：`sh scripts/test-backend.sh -q --tb=short backend/tests/test_api.py::test_new_projects_default_to_blank backend/tests/test_api.py::test_local_session_rejects_foreign_origins_and_unauthorized_mutation backend/tests/test_api.py::test_provider_tool_calls_execute_same_validated_service` → **3 passed /1 Starlette-httpx 弃用提醒**；`cd frontend && npm test -- --run` → **153 passed /6 files**；`cd frontend && npm run build` → 成功；最终 `git diff --check` 通过。未运行完整 `make test`，未部署本轮代码。
-- 修改入口：`skills/mechanical-product-design/`、`backend/app/agent.py`、`backend/app/main.py`、默认模板 API 回归和显式 enclosure 测试夹具、前端新建项目默认与空状态、架构/契约/验证文档。无运行中的任务；无外部环境阻塞；未部署远端服务。
-- 尚未完成/下一步：继续 P7.6 通用 B-rep 面/边定位与真实 CAD/历史版本回归。P8.1 `production_validated=false` 不变；本轮通用 Agent 指导仅本地工作树生效，远端服务需后续部署才会采用。
-- 本次服务器更新（2026-10-27）：Ubuntu `/home/ubuntu/structure-design` 快进到 `0da2f86`；远端 `make build` 成功（4.86s），`structure-design.service` 重启后 active。3017 与公网 HTTPS health 均返回200；公网新 JS bundle `index-BJQHLUzv.js` 包含一键 AI 修复按钮。远端工作树干净，项目数据未改；未触发真实 AI 修复设计任务，`production_validated=false` 保持。
-- 本次 UI 改动（2026-10-27）：检查报告新增“AI 修复需修改项”按钮，将当前版本与失败项数量交给现有持久 Agent 任务，失败规则由服务端同版重检；模型仍遵守最多3次修复，缺必要信息时停止并说明。viewer、正在执行任务或忙碌时不可启动；人工接管项目通过已有恢复标志继续。
-- 本次验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`npm run build` → TypeScript/Vite成功（1.48s，JS 1,073.40 kB / gzip 293.81 kB）；`git diff --check`通过。构建保留现有依赖注释提示与 >500 kB chunk 提醒；未运行完整 `make test` 或触发真实模型修复任务。
-- 修改入口：`frontend/src/App.tsx` 检查报告按钮调用现有 `state.agent`，`frontend/src/styles.css` 按钮样式。未改服务端规则或跳过既有任务权限/修订检查；无运行中任务。
-- 尚未完成/下一步：尚未通过真实在线模型在带失败项的项目上执行端到端修复验收；P7.6 通用 B-rep 面/边定位仍需真实 CAD/历史版本回归。
-- 本次 UI 改动（2026-10-27）：检查报告的“通过 / 需修改 / 未验证”计数现在可点击筛选，重复点击或“显示全部”可清除筛选；切换项目会重置。摘要计数保持完整报告总数。
-- 本次验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；`npm run build` → TypeScript/Vite成功（1.50s，JS 1,072.42 kB / gzip 293.38 kB）；`git diff --check`通过。保留现有 Zod 注释提示和 >500 kB chunk 提醒；未跑后端全量测试或浏览器手动交互。
-- 修改入口：`frontend/src/App.tsx` 添加按检查状态筛选及全部复位，`frontend/src/styles.css` 将三个计数做为可操作的筛选控件。没有改变检查结果或后端规则。
-- 尚未完成/下一步：P7.6 通用 B-rep 面/边定位仍需真实 CAD/历史回归；本轮筛选交互尚未手动浏览器验收。
-- 本次服务器更新（2026-10-27）：Ubuntu `/home/ubuntu/structure-design` 从 `0b9d64e` fast-forward 到 `212e859`；远端 `make build` 成功（4.72s），`structure-design.service` 重启后为 active。127.0.0.1:3017 与 `https://arm.grandy.fun:8096` health 均返回 200；公网首页引用新 JS bundle `index-CSPeDPxt.js`，资源包含聊天区拖动控件。远端工作树干净，项目数据未修改；`production_validated=false` 仍保持。
-- 本次 UI 改动（2026-10-27）：聊天/日志 dock 顶部增加水平拖动分隔条；鼠标和触控可调高度，聚焦后支持上下方向键及 Home/End。桌面调整保留视口最小高度，窄屏按视口高度限幅，浏览器尺寸变化时会重新夹定。设置只保存在当前页面状态，刷新后恢复响应式默认高度。
-- 本次验证：`cd frontend && npm test -- --run` → **153 passed /6 files**；本地 `npm run build` 成功（1.48s，JS 1,071.42 kB / gzip 293.15 kB）；远端构建 4.72s；`git diff --check`通过。构建保留 Zod 注释提示和 >500 kB chunk 提醒；未做浏览器手动拖动验收。
-- 修改入口：`frontend/src/App.tsx` 的 dock 分隔条、指针/键盘调整与窗口重置，`frontend/src/styles.css` 的响应式 grid 行高及拖动手柄。未改后端或项目数据；无运行中任务。
-- 尚未完成/下一步：通用 B-rep 面/边定位与真实 CAD/历史版本回归仍是 P7.6 下一项；聊天区高度偏好刷新后不保留。P8.1 的生产验证状态仍未达成。
-- 本次代码修复（2026-10-27）：测试对话暴露出 AI 工具目录永久隐藏 `delete_feature`，因此无法落实用户之前明确提出的“不要电池”；同侧矩形开口也缺少相交检查。现在仅对用户对话中明确排除、且按特征 ID/名称匹配的组件开放删除，服务端再次校验；其它特征仍不能由 AI 删除。新增同侧开口正面积重叠规则，边界相接不算重叠。
-- 本次验证：定向后端回归 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pytest-agent-deletion-overlap-final-real-cad-20261027 backend/tests/test_domain_service.py::test_ai_component_deletion_requires_explicit_current_user_intent backend/tests/test_domain_service.py::test_opening_overlap_rule_checks_same_side_positive_area_only backend/tests/test_domain_service.py::test_delete_requires_confirmation_and_ai_cannot_supply_it backend/tests/test_api.py::test_provider_can_remove_only_component_explicitly_excluded_in_chat backend/tests/test_requirements.py::test_capability_read_lists_only_current_tools_and_features backend/tests/test_api.py::test_provider_tool_calls_execute_same_validated_service backend/tests/test_requirements.py::test_explicit_ai_component_removal_rebuilds_valid_step` → **7 passed /1 warning**；包含真实 CadQuery/OCP 批量删除重算和 STEP 回读；`git diff --check`通过。未跑完整 `make test` 或真实模型端点。
-- 修改入口：`backend/app/agent.py` 的用户意图识别及动态删除 schema，`backend/app/service.py` 的组件类型/授权校验和批量调用传播，`backend/app/rules.py` 的 `opening.overlap`，以及相应后端回归、契约与验证记录。未改测试对话关联的模型项目、远端项目库或 `.local-data/`；没有运行中的任务。
-- 尚未完成/下一步：P7.6 仍需实现带版本绑定的通用 B-rep 面/边定位并补真实 CAD/历史回归。P3.4 已验收、没有环境阻塞；显式删除意图目前只匹配用户对话中的组件 ID/名称，不支持未配置别名的同义词。产品主线直接动作仍是继续 P7.6。
-- 上一项真实外壳创建（2026-10-27）：通过远端 API 新建了独立项目，使用内置参数化外壳模板和真实 CAD worker；已保存 v1，几何成功且 B-rep 有效，STEP 导出通过头部/实体检查（2 个实体）。未覆盖或改写已有项目；项目标识和专有几何不进入代码仓库。远端 systemd 服务仍 active。
-- 前次动作之后的交接：在应用项目列表中打开刚创建的外壳，确认未定材料/防护等级/连接方式后再按需要追加特征；开发主线继续 P7.6 通用 B-rep 面/边定位。
-- 最新部署接续（2026-10-27）：提交 `a590ceb` 将 Zod 升到 4.6.7，并为 `STRUCTURE_ALLOWED_ORIGINS` 增加精确 HTTPS Origin/Host 白名单；Ubuntu 24.04 ARM64 已拉取并构建。systemd drop-in `/etc/systemd/system/structure-design.service.d/remote-access.conf` 仅允许 `https://arm.grandy.fun:8096`，应用仍只绑定 `127.0.0.1:3017`。公网首页与 health 返回200；配置来源返回200，未配置来源返回403。最后复查 `/api/v1/auth/status` 为 `setup_required=false`，首次管理员初始化已完成。P8.1 仍未验收，health 保持 `production_validated=false`。
-- 当前验证：前端 `npm test` **153 passed /6 files**；`npm run build` TypeScript/Vite通过（1.54s，JS 1,069.26 kB /gzip292.22 kB）；后端 Host/Origin 及 HTTPS 配置边界 **3 passed /1 warning**；`npm audit --omit=dev` **0 vulnerabilities**。远端 `npm ci`、`make build`（4.85s）成功；外部 HTTPS 反代 smoke 通过。P3.4 实际模型两轮变更让真实 CAD 从 v1→v2→v3，25项检查通过、8项保持 not_checked；第二轮无效工具参数被模型纠正后成功提交，临时目录已清理。全量后端/求解器套件未运行；完整 npm 安装摘要仍报告 1 moderate、2 critical（被 `--omit=dev` 排除）。
-- 本次修改入口：`frontend/package.json`/lock 与 `schema.ts` 的 Zod 4 迁移，`backend/app/main.py`/`backend/tests/test_api.py` 的来源白名单及回归；运行配置位于上述 systemd drop-in。远端 service active，应用代码为 `a590ceb`，仓库已同步 `origin/main`；项目数据目录仍为 `/home/ubuntu/structure-design-data`（0700）。管理员配置的 `gpt-6-luna` 端点已通过真实模型调用验收；API key 未回显。
-- 下一条开发动作：继续 P7.6，设计带版本绑定的 B-rep 面/边标识与通用位置标注，不将网格三角序号当作稳定拓扑引用。管理员初始化及 P3.4 实际模型验收均已完成。
-- 首次部署快照（2026-10-27，后由上列配置扩展）：Ubuntu 24.04 ARM64 从 `origin/main` 拉取 `701c6605eebe1e7e020a61e4a7e1b0f4bdaaa496` 并部署到 loopback；当时尚无公网 Origin allowlist，Zod 高危项待修复。systemd `structure-design.service` 与独立 0700 数据目录首次建立；旧验证细节见下方 `validation.md` 部署记录。
-- 最新接续（2026-10-27）：P7.5 当前 JSON 导入与 BOM 已完成并勾选。P7.6 已交付网格预览剖切封口、完整设计输入历史差异、0.125 mm 实例定位回归及跨格式修订证据；仍未完成通用 B-rep 面/边定位，该目标在 [工程图验收矩阵](drawing-acceptance.md) 明确归入 P7.6，因此本项保持 `[ ]`。临时预览使用独立 `/tmp` 数据库，已关闭并清理；实际 `.local-data/` 未访问或修改。
-- 实际验证：P7.5 最近完整 `make test` **447后端 passed /1 warning、18求解器基线 OK、149前端 passed /5 files**。本次 P7.6 前端 `npm test` **153 passed /6 files /571ms**；`make build` TypeScript/Vite成功（1.42s，JS 1,025.79 kB / gzip 276.45 kB，>500 kB chunk 提醒）；定向后端 `test_instances_use_local_pose_and_rebuild_versioned_assembly` 与 `test_four_manufacturing_processes_share_one_step_assembly_and_revision` **2 passed /1 warning /100.70s**；`git diff --check`通过。未在本次前端改动后重跑完整 `make test`。
-- 修改入口：产品改动为 `frontend/src/section-cap.ts`/`Viewport.tsx`、`frontend/src/compare.ts`/`schema.ts`、`frontend/src/App.tsx`、前端测试/fixture、`backend/tests/test_assembly.py` 及 README/架构/契约；远端部署入口为 `/home/ubuntu/structure-design-deploy/deploy_app.py` 和 systemd `structure-design.service`。剖切封口仅由显示网格生成；开口或非流形交线不封口、不写入精确 B-rep 或导出。尺寸标注继续由已验收的 P7.4 提供。远端服务运行中，无本地测试/构建或模型任务。P3.4 仍需管理员配置真实模型端点，不阻塞 P7.6。
-- 下一条可直接执行动作：为 PDF/视口设计一个带版本绑定的 B-rep 面/边选择标识，再将它接到一般位置标注；不能把网格三角形序号当作稳定拓扑引用。补齐该项真实 CAD 重建、历史版本与导出回归后再验收 P7.6。
-
-以下接续记录按原文保留；最新状态以以上四项和任务清单为准。
-
-- 本次接续（2026-10-27）：继续完成 XZ/YZ STEP 共面边界两项真实几何验收。相邻不同矩形 profile 共用的内部平壁在布尔切削后从有效单实体 STEP 消失，两个切深和共边长共4项保守退回索引；另一例中多 wire 的5条边矩形被 STEP 合并回4条，切深与未分段 `edge-0` 长度唯一映射，被合并掉的两个3 mm半边长度留索引。另保留 XZ/YZ 多 wire 方向角来源索引的契约边界测试；无生产映射/API/schema 改动。按用户要求，删除 `.artifacts/pdf-qa/` 中修改日期早于2026-10-27的315个目录和189个散落文件，并清除840个 `__pycache__`、`.pytest_cache`、Vite缓存及 `frontend/dist`；中断完整模块后又删除其再生成的 `.pytest_cache` 和215个 `__pycache__`。保留当日 QA 证据、历史验证记录和 `.local-data/`。早期验证结果与 hash 保留，但被清理的旧 QA 文件路径已不可用。
-- 验证：共用直壁回归 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-nonxy-shared-planar-wall-final-step-20261027 backend/tests/test_drawing.py::test_non_xy_profiles_sharing_a_step_line_wall_stay_source_only` → **2 passed /1 warning /4.82s**；共线分段回归 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-nonxy-multiwire-collinear-wall-merge-final-20261027 backend/tests/test_drawing.py::test_non_xy_multiwire_cut_and_entity_lengths_map_after_step_merges_collinear_edges` → **2 passed /1 warning /7.92s**。PDF 索引页（共壁第6页、共线合并第7页）经 `pdftotext` 和 Poppler 115 dpi目检。共壁 PDF/STEP SHA 已记入下方验证章节；共线合并 PDF/STEP SHA-256：XZ `df6b1e7df8d4d2ab44566fa2bde811cc0979b83f3adce4d465051d40570ddf30` / `a58d02af4d6d4016d63f1b6fdfeaa6dd414bc4ca640ea425dbe782f3586454b8`，YZ `51aa0ad3eb203ba26c485788666afcd359e5d942f8a16fbc6bccb975ce031193` / `99b76c777d61c33f7b12dcfb8530a718752fa16b3f07f1763aad8b1ec49eb234`。
-- 尚未完成/下一步：P7.4 保持 `[ ]`；新会话先重跑完整工程图模块，再继续覆盖其它最终 STEP 壁合并/歧义情形及受支持尺寸的来源索引回退。完整模块命令 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-drawing-after-nonxy-wall-cleanup-20261027 backend/tests/test_drawing.py` 被用户要求中断；pytest 报 **99 passed /1 warning /262.85s 后 KeyboardInterrupt**，模块未完成，不能当作全绿。相关入口 `backend/app/drawing.py::_sketch_multiwire_cut_faces`、`_duplicate_profile_feature`、`_step_dimension_annotations`。本次无运行任务，`.local-data/` 未改，`git diff --check` 通过；磁盘可用17 GiB。完整 `test_step_import.py`、`make test`、`make build` 未运行。P3.4 真实模型端点仍待管理员配置，不阻塞 P7.4。
-- 前次接续（2026-10-27，本轮扩展前状态）：P7.4 新增 XZ/YZ 单圆 CNC `cut`/`hole` 投影：深度 `feature.length` 与圆半径约束只在完整 STEP 圆柱壁唯一匹配时出图；XZ 实例绕 Z 轴 30°、YZ 未旋转，以及 `cut`/`hole` 四组合均通过，弧加弦仍只留索引。定向 API/真实 STEP 测试 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-step-import-nonxy-local-axes-regression-20261027 backend/tests/test_step_import.py` → **15 passed /1 Starlette-httpx 弃用提醒 /128.61s**；完整工程图模块 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-drawing-nonxy-local-axes-regression-20261027 backend/tests/test_drawing.py` → **72 passed /1 warning /216.86s**。XZ/YZ PDF 第3页深度、第4页 R2、第7页来源索引已渲染目检。`git diff --check`通过，测试库隔离、`.local-data/`未改，无运行任务；全量 `make test`/`make build` 最近一次在本次生产改动前通过，本次未重跑。P7.4 仍 `[ ]`，接下来继续其它局部投影与 PDF 交付边界；P3.4 真实模型端点仍待配置且不阻塞。
-- 本次接续（2026-10-27）：本工作区全量 `make test` 已通过：后端 **347 passed /1 Starlette-httpx 弃用提醒 /514.41s**，solver 基线 **18 passed**，前端 **142 passed /5 files**；随后 `make build` 成功，TypeScript 检查和 Vite 生产构建通过（1.01 MB 未压缩 JS chunk 触发 >500 KB 体积提醒）。测试数据库按脚本隔离，`.local-data/` 未改；`git diff --check`通过，无运行任务。P7.4 仍 `[ ]`，下一步继续未覆盖的 STEP 局部投影与 PDF 交付边界；P3.4模型端点仍待配置但不阻塞P7.4。
-- 本次接续（2026-10-27）：关闭沉孔来源说明生产改动后，重新运行完整工程图模块：`sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-drawing-disabled-counterbore-reason-full-20261027 backend/tests/test_drawing.py` → **72 passed /1 Starlette-httpx 弃用提醒 /212.08s**。无沉孔零值目标、普通/沉孔通孔、盲孔、重复面去重、姿态和完整 PDF 分页均通过；针对新原因的9页真实 PDF 第9页已在上个回归中目检。`git diff --check`通过；无运行任务。未运行全量`make test`/`make build`，也未改前端。P7.4 仍 `[ ]`，下一步继续未覆盖的 STEP 局部投影与 PDF 交付边界；P3.4真实模型端点仍待配置且不阻塞P7.4。
-- 本次接续（2026-10-27）：完善关闭沉孔标注的 PDF 回退原因：`counterbore_diameter=counterbore_depth=0` 时，`counterbore_diameter`/`counterbore_depth` 来源索引明确写“沉孔已关闭，没有对应 STEP 圆柱面”，普通通孔的孔径/深度/x/y投影不变。定向真实 STEP/PDF 回归 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-counterbore-disabled-reason-pdf-20261027 backend/tests/test_drawing.py::test_cnc_counterbore_dimensions_map_to_unique_step_cylinder_faces` → **1 passed /1 Starlette-httpx 弃用提醒 /6.45s**；9页A3 PDF第9页来源索引经Poppler 130 dpi目检，STEP/PDF SHA-256 `3aafa57ed2b5d6fd1d528a443de46a153ef0bc3da23e3d82e02f47a92b950ce7` / `97c3dcfbb5ea91476d27a25a398e68f8e493aea489ee28d045693ea7a3364c5a`。仅调整 PDF 回退说明并强化断言，不改变几何、尺寸映射、API或schema。测试库隔离、`.local-data/` 未改，`git diff --check`通过；最近完整绘图模块72项是在本次生产改动前，定向测试覆盖改动分支及同一counterbore用例的盲孔/沉孔通孔/无沉孔/姿态/去重场景；无运行任务，全量`make test`/`make build`未运行。P7.4 保持 `[ ]`；下一步继续未覆盖的投影与PDF交付边界；P3.4模型端点仍待配置且不阻塞P7.4。
-- 本次接续（2026-10-27）：在同版工程图回归中再覆盖“关闭沉孔”选项：`counterbore_diameter=0` 且 `counterbore_depth=0` 的真实 Ø4×20 mm全厚通孔 STEP 只有一个小孔圆柱壁；孔径、总深度和x/y定位四项生成PDF尺寸，零值沉孔直径/深度仅留来源索引，不生成沉孔投影。扩展后定向命令 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-counterbore-disabled-through-hole-projection-20261027 backend/tests/test_drawing.py::test_cnc_counterbore_dimensions_map_to_unique_step_cylinder_faces` → **1 passed /1 warning /6.45s**。A3 PDF共9页，第4页通孔深度、第9页来源索引经Poppler 130 dpi目检；STEP/PDF SHA-256 `1ca99e5bc08f81ae43528ecb742c5fbd71be07a39f8b60ac6730220756d822f0` / `11cd7187e87c1e3aa9d03072e50398fa0bb66aee11bb1fad9fdffef90173735f`。未改产品代码；最近完整 `test_drawing.py` **72 passed /1 warning /209.75s** 在本变体前通过，本次定向测试包含同一用例既有盲孔、带沉孔通孔、姿态和重复目标场景。测试库隔离，`.local-data/` 未改，`git diff --check` 通过，无运行任务；全量`make test`/`make build`未运行。P7.4 仍 `[ ]`，下一步继续未覆盖的投影与PDF交付边界；P3.4模型端点仍待配置且不阻塞P7.4。
-- 本次接续（2026-10-27）：复验工程图同版交付 API：`sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-drawing-integrity-api-20261027 backend/tests/test_drawing_integrity.py` → **4 passed /1 Starlette-httpx 弃用提醒 /14.78s**。包围盒、体积、实体数任一有效 STEP 与修订记录不符时，PDF 导出和批准均拒绝且不写批准记录；恢复原 STEP 后同修订 PDF 内容 SHA/字节恢复一致；v2/v3 PDF 对应各自真实 STEP，v3 批准绑定 v3 STEP SHA，之后仍可下载 v2 原文。此组 API 同版/历史版本回归不在上一轮72项 `test_drawing.py` 模块中。仅复验未改产品代码；`git diff --check` 通过，测试数据库隔离、`.local-data/` 未改，无运行任务；未运行全量 `make test`/`make build`。P7.4 仍 `[ ]`，下一步继续处理其它未覆盖的 STEP 投影与 PDF 交付边界；P3.4模型端点仍待配置但不阻塞P7.4。
-- 本次接续（2026-10-27）：扩展 `test_cnc_counterbore_dimensions_map_to_unique_step_cylinder_faces`，新增 `depth=stock height=20 mm` 的真实通孔加4 mm沉孔 STEP/PDF；最终单实体有效，`hole_diameter` 精确匹配剩余16 mm小孔圆柱壁，`counterbore_depth`匹配4 mm沉孔壁，`depth`映射完整20 mm，并保留孔径/沉孔径/x/y，共六项唯一投影。定向隔离回归 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-counterbore-through-hole-projection-final-20261027 backend/tests/test_drawing.py::test_cnc_counterbore_dimensions_map_to_unique_step_cylinder_faces` → **1 passed /1 warning /5.67s**；11页PDF第6页深度投影与第11页来源索引经Poppler 130 dpi目检。STEP/PDF SHA-256 `fc3646128ba66f33cf03dfb9c8afc47a4e07e431bee565fb96dfa4eca9029ab0` / `5f7f7b8fc5d938182787c0b3e9cd8f26f00132dca852b247f476f17a5d7ed215`。未改生产映射/API；最近完整绘图模块 **72 passed /1 warning /209.75s** 在本次扩展前通过，本次由包含既有盲孔/姿态/重复目标场景的定向测试覆盖；测试库隔离，`.local-data/` 未改，`git diff --check`通过，无运行任务。未运行全量`make test`/`make build`。P7.4 保持 `[ ]`；下一步继续其余局部投影与PDF交付边界；P3.4真实模型端点仍待配置且不阻塞P7.4。
-- 本次接续（2026-10-27）：新增 `test_square_sheet_slot_maps_planar_dimensions_but_not_zero_radius`，用有效矩形钣金槽真实 STEP/PDF 验证零圆角槽的 x/y/length/width 四张平面壁唯一映射，`corner_radius=0` 只列来源索引且不出 R0。定向隔离回归 **1 passed /1 warning /3.39s**；A3 PDF 第7页尺寸投影、第10页来源索引经 Poppler 130 dpi目检，STEP/PDF SHA-256 `6cd22421f78e5086fa0f0af8cc2df7f1cf0fdcf66804f39f9991efaa57bd3234` / `43f61eaf034d901f4a11aea05147b0a697369d953197ac374384792adb26c269`。完整 `test_drawing.py` 命令 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-drawing-square-sheet-slot-zero-radius-final-20261027 backend/tests/test_drawing.py` → **72 passed /1 warning /209.75s**。本轮只增真实几何测试并修正文档：零圆角方槽仍可映射唯一平面尺寸，圆角半径留索引；未改生产映射/API。隔离测试未改 `.local-data/`，`git diff --check` 通过，无运行任务；全量 `make test`/`make build` 未运行。P7.4 保持 `[ ]`，下一步继续核对其余局部投影与 PDF 交付边界；P3.4 仍待真实模型端点，不阻塞 P7.4。
-
-- 本次接续（2026-10-27）：扩展 `backend/tests/test_drawing.py::test_tilted_multiwire_circle_and_line_dimensions_project_step_walls`，加入半径 2.5 mm 的第二圆和 `right-radius` 约束；根件与绕任意轴倾斜30°的副本分别唯一映射 R1.5、R2.5 和三角形直边，共六项。真实 STEP/PDF 定向回归 **1 passed /1 warning /5.30s**；完整 `test_drawing.py` `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-drawing-tilted-multi-circle-radii-final-20261027 backend/tests/test_drawing.py` → **66 passed /1 warning /190.66s**。11页 PDF 的圆半径投影页与索引页经 Poppler 130 dpi目检；文本确认两种半径、直边长度与索引 ID。STEP/PDF SHA-256 `661a4adb865570f11b24fe5b26b6e0f9841ed4d3f7ee423d198edd2fa60f2ca1` / `ce1ae2f8dbd3a59a272f96e6657371f1d60b361bedd8ad452f20c00616e8c034`；`git diff --check` 通过。仅测试 fixture 和计划/验证记录有本次增量，未改生产映射、API或契约；测试库隔离，`.local-data/` 未改。P7.4 保持 `[ ]`；无运行任务。未运行全量 `make test`/`make build`。下一步继续验收其他曲线 profile 与最终 STEP 局部投影边界；P3.4 仍待管理员配置真实模型端点，此阻塞不影响 P7.4。
-
-- 本次接续（2026-10-27）：修复 `backend/app/drawing.py::_duplicate_profile_feature` 对 cut/hole 深度的精确浮点比较；现采用最终 STEP 面匹配的 `rel_tol=1e-7` 与 `abs_tol=1e-4 mm`，并增加 10,000 mm 尺度的相对容差断言。真实圆孔 STEP 中深度差 0.000005 mm 的两个 profile 现都回退来源索引，避免重复认领同一侧壁；圆心和切深分别差 0.000005 mm 的两个草图独立都能匹配同一 STEP 圆柱，最终四项尺寸均回退并在 PDF 索引注明原因；相邻两个120° D形 profile 共用60°弧段时，只有B弧半径/角度唯一映射，两项切深和A弧半径/角度保留来源索引；不同草图 ID 的同矩形即使一份由4条边、另一份由8条共线线段表达，矩形专用切深/约束快速路径也会拒绝重复认领，纯直线 wire 签名先合并共线分段，十项尺寸均回退来源索引；多圆 profile 再覆盖实体顺序重排与局部原点平移，两个切深和四个半径共六项均回退来源索引；单 wire 纯直线轮廓的共线分段在最终 STEP 合并后仍能唯一映射 `cut.length`；多 wire 纯直线轮廓逐 wire 合并共线段后映射切深；混合弧/弦 wire 仅合并连续共线直边、保留弧段边界，弦分段和独立圆 wire 的最终 STEP 唯一匹配时切深可映射；倾斜多 wire 中若 solver 实体边对应的 STEP 侧壁仍单独存在，则切深与该边方向角均唯一映射；相同圆孔由不同类型的 `hole`/`cut` 特征引用时，双方切深和半径四项均回退；倾斜 XY 单线框矩形 `cut.length` 现经四个唯一 STEP 直壁映射，缺壁时回退来源索引；倾斜单圆 `cut.length` 与半径分别映射同一唯一圆柱壁，A3 PDF 第3页经渲染目检；回归位于 `backend/tests/test_drawing.py::test_duplicate_single_circle_profiles_do_not_claim_the_same_step_hole`、`test_duplicate_rectangle_profiles_do_not_double_claim_step_walls`、`test_duplicate_multi_circle_profiles_with_reordered_entities_stay_source_only`、`test_cut_and_hole_features_do_not_double_claim_the_same_step_circle`、`test_mixed_arc_chord_cut_depth_maps_when_chord_segments_merge_in_step`、`test_same_arc_chord_profile_with_different_arc_and_chord_segmentation_is_source_only`、`test_circle_and_two_semicircles_do_not_double_claim_the_same_step_hole`。`hole`/`cut` 跨类型重复圆孔 STEP/PDF 定向回归 **1 passed /1 warning /3.41s**；实体顺序重排/局部原点平移的双圆 profile STEP/PDF 定向回归 **1 passed /1 warning /4.05s**；定向去重测试 **2 passed /1 warning /3.34s**；`sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-drawing-circle-semicircle-duplicate-profile-final-20261027 backend/tests/test_drawing.py` → **65 passed /1 warning /170.86s**；混合弧/分段弦及共享弧/胶囊槽定向回归 **4 passed /1 warning /8.95s**；单 wire 共线分段多边形切深 STEP/PDF 定向回归 **1 passed /1 warning /3.13s**；随后扩展近曲线 fixture 的 STEP/PDF 定向回归 **1 passed /1 warning /3.16s**；相邻弧段共壁 STEP/PDF 回归 **1 passed /1 warning /3.90s**；重复矩形快速路径 STEP/PDF 回归 **1 passed /1 warning /4.04s**；未运行全量 `make test`/`make build`，`.local-data/` 未改。倾斜 D 形/矩形/单圆切深定向回归 **3 passed /1 warning /10.49s**；P7.4 仍进行中；当前无运行任务。下一步继续审计其它重复/相邻轮廓拓扑和未覆盖的最终 STEP 尺寸目标；P3.4 仍等待管理员配置模型端点。
-
-- 本次补验（2026-10-27）：扩展 `backend/tests/test_drawing.py::test_circle_and_two_semicircles_do_not_double_claim_the_same_step_hole`，加入由四段90°圆弧组成的同圆轮廓；整圆/双半圆/四段弧的 wire 边数为 1/2/4、面积与切除体积相等。最终 STEP 只含一个圆孔，三项切深及整圆半径均留在来源索引。定向真实 STEP/PDF 回归 **1 passed /1 warning /3.70s**；完整 `backend/tests/test_drawing.py` **65 passed /1 warning /172.44s**；A3 PDF 第7页经 Poppler 160 dpi目检。PDF SHA-256 `5fb58357e9ed7fc4392efed8ad90be22e9fd21872440d9110060ef11686f3022`，STEP SHA-256 `6701a3b0783b2a434ad67c4b1786908a28887d3b083b2c2f9d327ec27a73cd59`；`git diff --check` 通过。P7.4 保持 `[ ]`，其它曲线/重复 profile 和局部投影边界仍待验收。
-
-- 本次补验（2026-10-27）：扩展 `test_duplicate_single_circle_profiles_do_not_claim_the_same_step_hole`，同一圆轮廓分别切6/10 mm而最终 STEP 仅保留10 mm孔壁；6 mm特征的切深/半径留来源索引，10 mm特征的二者唯一映射。真实 STEP/PDF 回归 **1 passed /1 warning /4.45s**，8页 PDF 第5、8页渲染目检。
-
-- 本次补验（2026-10-27）：扩展 `test_drawing_pdf_continues_long_material_lists_and_includes_analysis_conditions`，从真实17页PDF文本检查13个零件的封面/续页、40个基准ID、1000字符失效原因及动力学/静力摘要；Poppler 渲染目检封面、第16页基准续页和第17页零件续页。定向隔离回归 **1 passed /1 warning /6.96s**，`git diff --check` 通过；仅增强测试断言，生产代码/契约/API/前端未改。P7.4 保持 `[ ]`；下一步继续其它曲线 profile 与未覆盖的最终 STEP 投影边界。
-
-- 本次补验（2026-10-27）：把 PDF续页集成用例改为先经 API 创建受约束草图与全边 fillet（修订v3），再从同版真实 STEP 导出18页 PDF；原有13零件、40基准、长失效原因及分析摘要仍检查。新增 `pdftotext -raw` 断言实际参数索引含 `edge-treatment.size`、`depends_on[1]` 和 `index-sketch:fixed-line`；第12页 STEP 详图及第15页参数/依赖/草图约束索引经120 dpi目检。定向集成回归 **1 passed /1 warning /12.91s**。
-
-- 本次补验（2026-10-27）：扩展 `backend/tests/test_sketch_features.py::test_shell_edge_treatments_produce_real_geometry_and_reject_bad_sizes`，实际生成/回读 `edge_set=all` 的 fillet 与 chamfer STEP；两种 `size` 标注都进入 PDF 来源索引并明确无 STEP 尺寸映射，不选任意边作引线。超限 size 仍拒绝写入且版本3 STEP 字节不变。隔离 API/CAD/STEP/PDF 回归 **2 passed /1 warning /15.51s**；PDF 第17页 160 dpi目检，`git diff --check` 通过。生产映射逻辑未改，P7.4 仍进行中；一般圆角/曲线投影和其它姿态边界待做。
-
-- 本次补验（2026-10-27）：扩展 `backend/tests/test_drawing.py::test_partially_shared_arc_profiles_map_only_the_unique_step_arc`，让 B 的120°圆弧在与 A 共用的60°端点处分段。原单弧对照仍只映射完整唯一的 B 弧；分段重叠时双方切深和 A 的半径/圆弧角都退回来源索引。真实 STEP/PDF 定向回归 **2 passed /1 warning /5.60s**；完整模块 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-drawing-partial-arc-segmentation-final-20261027 backend/tests/test_drawing.py` → **66 passed /1 warning /172.69s**。分段版 PDF 第6页160 dpi目检；不改生产代码，P7.4 保持 `[ ]`。
-- 产品版本原则：项目处于开发初期，只维护一套当前 Project 模型、一套 API 契约和一套设计 JSON 结构；功能直接修改当前结构，不增加旧格式读取、转换或双写。当前唯一产品契约为 `schema_version: "1.0"` 与 `/api/v1`。历史记录里的 API/模型 `v1`/`v2` 指已删除的早期原型；`v1`–`vN` 若指某项目或快照，则是设计修订号。`current_version` 只表示项目设计修订号；SQLite 结构号只用于本机运行数据的安全升级，不是第二套产品格式。
-- 本轮接续开发（进行中）：继续 P7.4 同版 STEP 几何一致性拒绝、来源局部姿态尺寸映射、完整参数/依赖与草图约束索引和真实最终 STEP 泛用详图。倾斜 mixed-wire cut.length、pocket 长宽/圆角、counterbore 四项尺寸，以及 line/arc/full-circle mixed-wire 的 orientation 唯一映射与缺壁整体回退均经真实 STEP 验收；旋转毛坯长宽高按局部尺寸唯一映射、方形同值长宽保留来源索引。真实 sweep/loft 及导入 STEP 切削件在实例倾斜后的最终 STEP 局部详图保持尺寸与轮廓一致；嵌套导入 STEP CNC 子件的 cut/hole.length 与 hole-radius 在父/子复合姿态下唯一映射，同定义双实例分别出图，重合实体歧义时整项回退来源索引；孔壁被破坏后，hole 深度与半径均精确回退来源索引并在真实 PDF 中保留原因；两个不同草图定义同一单圆孔时，孔深/半径都拒绝重复映射并回退索引；两个不同草图 ID 的圆弧加弦 profile 即使实体 ID 和局部原点不同，切深、圆弧半径/角度也只列来源索引；两个闭合轮廓共享同一圆弧或直线侧壁时不重复认领；相邻120°圆弧轮廓共享60°侧壁时仅完整唯一的B弧映射，切深与A弧尺寸回退；直线副 profile 使用不同局部原点和反向边 ID，并在二次真实切削后的最终 STEP 验收；同径同深的 full-circle/arc-chord 共壁时，仅最终 STEP 唯一弧段投影，整圆尺寸与弧深度回退；同一 120° 圆弧改为双 60° 段但内轮廓不同后，单弧尺寸仍唯一映射、双弧切深回退；完整弧弦 profile 单弧/整弦与双弧/分段弦等价时双方切深和单弧尺寸均回退；整圆、双半圆弧与四段90°象限弧表达同一圆孔时三项切深与整圆半径均回退且不重复认领；相同 profile 的 cut 深度差在 1e-4 mm 内时也按共享 STEP 侧壁保守回退；零拔模 boss 外径/孔径均唯一映射同版 STEP 圆柱面，壳体有拔模时两项保留来源索引。倾斜单 wire XY D 形轮廓的 cut.length、arc radius/arc_angle 唯一映射且缺壁整体回退；倾斜单 wire 矩形的 cut.length 与 line length、distance、angle、orientation（侧壁缺失时回退），胶囊槽 cut.length 和单圆 cut.length/radius 也经最终 STEP 验收；XZ/YZ 单圆 cut/hole 的 feature.length/radius 与单弧加弦 CNC cut 的 feature.length/radius/arc_angle 已完成真实 STEP/PDF 唯一映射验收，两个平面和绕全局 Z 轴旋转均覆盖；其余非 XY profile 与不支持姿态仍只保留索引；XZ 单圆 cut PDF 的批准记录绑定确切工程图 SHA 与 STEP SHA，删除标注形成新修订后不复用旧批准。Revolve 并入单实体 shell 后，详图显示最终所属零件局部 B-rep。四工艺 101 页真实 PDF 已重渲染，参数索引的长 ID/约束标签换行并目检通过。其余工程图详图边界和交付验收仍需逐项完成，P7.4 保持 [ ]。
-- 当前阶段：**P0–P2.7、P3.1–P3.5、P4.1–P4.7、P5.1–P5.4、P6.1–P6.4、P7.1–P7.6、P8.2–P8.4 已验收**；P1.7/P1.8 仍需补齐活动任务与文件清理边界验收，P8.1 Linux 部署仍缺独立数据卷，完整版本尚未交付。
-- 环境阻塞：公开 Ubuntu 24.04 ARM64 上的 Neoverse-N1 锁定求解器 runtime 已构建并完成隔离 API 验证，已接入正式 systemd 服务，实际服务用户环境的动力/静力 API 已通过；主机没有独立挂载的数据卷。公开项目库已完成私有备份、校验和新目录恢复，备份仍在同一根卷。P8.1 未验收前 `production_validated=false` 保持。
-- 本次接续完成：零拔模 `rib.x/y`、`boss.x/y`、CNC `pocket.x/y`、`counterbore.x/y`，导入和根件显式钣金平板 `sheet_blank.length/width/thickness`，以及钣金孔/槽 `sheet_cutout.x/y`、孔径、槽长宽和圆角的同版 STEP 映射经真实几何验收；旋转/任意轴姿态按来源局部坐标恢复，重复/共面/等跨度/缺壁目标回退来源索引。槽尺寸线接触真实轮廓极值，R 引线落在唯一 STEP 圆柱角壁；合并槽边界的十项标注均回退。`component` 是不进入物理 STEP 的器件包络，其长宽高标注明确保留参数索引。P7.4 仍保持 `[ ]`。
-- 本次验收：组件包络 source-only 和根平板真实 STEP/PDF 定向回归 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-component-root-sheet-audit-20261027 backend/tests/test_drawing.py::test_component_envelope_dimensions_remain_in_parameter_index backend/tests/test_drawing.py::test_root_sheet_blank_dimensions_map_unique_step_axes backend/tests/test_cad.py::test_exact_component_interference_including_rounded_wall` → **3 passed /1 warning /4.18s**；sheet_cutout 定向/尺寸 STEP/PDF **1 passed /1 warning /4.81s**；四工艺真实 API/STEP/PDF 集成（孔/槽 x/y 及通孔直径）→ **1 passed /1 warning /73.51s**；最终绘图与相关 CAD 回归 `sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-component-root-sheet-final-regression-20261027 backend/tests/test_drawing.py backend/tests/test_cad.py::test_opening_cuts_through_a_drafted_shell_wall backend/tests/test_cad.py::test_drafted_shell_bosses_ribs_and_lid_holes_round_trip backend/tests/test_cad.py::test_exact_component_interference_including_rounded_wall` → **60 passed /1 warning /153.55s**。PDF 经 Poppler 100 dpi 目检；`git diff --check` 通过。全量 `make test`/`make build` 未运行。
-- 当前进展：单个 CNC cut 支持混合闭合 XY 直线多边形、圆弧/弦和完整圆 wire。多 wire 的 feature.length、目标 arc 的 radius/arc_angle、目标 full-circle entity 的 radius，以及直线实体 ID 的 length/orientation/distance/angle 公差均已在最终 STEP 的平面/圆柱面唯一匹配后投影；同半径左右圆分别注释时，根件与45°副本的圆心和 STEP 圆柱中心均按各自 entity ID 匹配。倾斜实例可沿真实圆柱轴投影完整圆 radius，映射 line entity-ID 的多wire length/distance/angle，以及在由直线、圆弧和完整圆组成的 wire 中按目标直线 ID 映射 orientation；混合轮廓还覆盖目标线 fixed、目标线中点 fixed_point 和其他 wire fixed 约束。各条线/弧/圆的最终 STEP 侧壁仍须逐一唯一匹配，视图按局部草图平面输出。定位取求解后测点，夹角另验切深两端公共顶点。倾斜混合弧 radius/arc_angle 与方向角均已生成真实 STEP PDF页并渲染目检；orientation 另覆盖世界 XY 投影退化的90°侧向姿态和父子复合姿态；失效命名基准的状态与原因进入可换行索引，40项含最大1,000字符原因的 PDF 可分页排版；10种参数化详图及sheet_cutout孔/槽形式均已渲染验收。局部公差/GD&T 来源行保留完整原文并走统一全角宽度分页；120字符来源引用、100字符特征名/项目名/零件名 PDF 均已验证可读，长标题按行排版，超长材料名在封面标明缩写并在分页索引保留完整值。求解实体/尺寸、STEP 面或多实例任一不唯一仍回退来源索引；重复导出倾斜 STEP 实体时 orientation 与 cut.length 同时整项回退；不同 feature 重复消费同一倾斜三角 profile 时 orientation 也保留来源索引；其它 wire 间冲突会拒绝提交。
-- 最近验证：最近全量 `make test` → **347 backend / 18 solver / 142 frontend 通过**（见下方验证记录）。本轮绘图/GD&T/来源/完整性回归 **49 passed /1 warning /112.47s**；固定约束与单 wire 倾斜方向角 **5 passed /1 warning /17.84s**；嵌套/重叠多 wire CAD 拒绝 **3 passed /1 warning /7.93s**；非 XY 多 wire CAD 拒绝 **1 passed /1 warning /4.06s**；四工艺真实 STEP/PDF 集成 **1 passed /1 warning /67.37s**；来源详图全套 **2 passed /1 warning /21.38s**；单件导入 STEP 倾斜局部详图 **1 passed /1 warning /3.33s**；嵌套 STEP CNC 子件 cut/hole、双实例映射及重合歧义回退 **2 passed /1 warning /7.43s**；`sh scripts/test-backend.sh -q --tb=short --basetemp=.artifacts/pdf-qa/pytest-drawing-nonxy-source-full-regression-20261026 backend/tests/test_drawing.py backend/tests/test_drawing_gdt.py backend/tests/test_drawing_sources.py backend/tests/test_drawing_integrity.py backend/tests/test_step_import.py::test_imported_descendant_cut_detail_restores_parent_and_child_poses backend/tests/test_step_import.py::test_non_xy_sketch_dimensions_are_kept_in_pdf_source_index` → **62 passed /1 warning /146.82s**，含共享圆弧侧壁回退、GD&T/来源/完整性、嵌套孔姿态和 XZ/YZ source-only API/PDF；随后加入审签与变更失效断言的定向回归 **6 passed /1 warning /12.60s**；共享直线侧壁与局部原点/反向边真实 STEP/PDF 回归 **1 passed /1 warning /7.02s**；full-circle/arc 共壁真实 STEP/PDF 回归 **1 passed /1 warning /3.72s**；单/双弧分段及胶囊槽映射回归 **2 passed /1 warning /5.60s**；完整 `backend/tests/test_drawing.py` **57 passed /1 warning /151.63s**；最终 PDF 签名断言定向复跑 **1 passed /1 warning /4.94s**；boss 外/内径与拔模回退加既有拔模 STEP 回读 **47 passed /1 warning /91.29s**；`revolve` 最终实体详图回归 **1 passed /1 warning /10.52s**。倾斜 sweep/loft、导入装配及 D 形/矩形/胶囊局部详图的 STEP SHA、参数来源和投影页经 PDF 文本及 Poppler 100 dpi检查。前端未改，本轮未另跑全量 `make test` 或生产构建。
-- 当前接续：P7.2、P7.3 已标 [x]；P7.4 保持 [ ]。单个 XY cut 支持多个互不重叠且不嵌套的闭合 wire，实体限直线、圆弧和完整圆；每个 cutter 都须与当前目标材料相交，实体 ID 与最终 STEP 平面/圆柱侧壁唯一匹配时才投影；嵌套、重叠及非 XY 多 wire 在 CAD 构建阶段拒绝并保持修订不变。根件已覆盖多wire feature.length、弧 radius/arc_angle、同半径多圆 entity-ID radius、直线 length/orientation/distance/angle；倾斜 CNC 实例已覆盖 mixed-wire cut.length、single-circle cut.length/radius、full-circle radius、混合弧 radius/arc_angle、line entity-ID length/distance/angle、目标直线在 line/arc/full-circle mixed-wire 中的 orientation、单 wire D 形 arc radius/arc_angle/cut.length、单 wire 矩形 cut.length、line length/distance/angle/orientation，并对4边/8边共线分段表达的同矩形 profile 十项尺寸/约束统一回退、单 wire 与多 wire 纯直线轮廓共线分段在 STEP 合并后仍映射 `cut.length`，弧加弦 mixed-wire 仅合并共线直边且保留弧分段后仍可映射切深，倾斜多 wire 中保留的唯一实体侧壁仍支持方向角、胶囊槽 cut.length、单圆 cut.length/radius、revolve 最终所属零件 B-rep 详图、pocket 长宽/圆角/x/y 局部定位及 counterbore 孔径/沉孔径/沉孔深度/总深度/x/y 局部定位。倾斜导入装配子件的 cut/hole.length 与 hole.radius 在父 yaw 和子任意轴倾斜组合后仍按同版 STEP 唯一映射；损坏孔圆柱壁使两项均回退，并在 PDF 来源索引注明原因；两个不同草图定义同一单圆孔时，孔深和半径都拒绝重复映射；双圆 profile 实体顺序重排并平移局部原点后，两个切深和四个半径也都保留来源索引；同圆孔由不同类型的 hole 与 cut 特征引用时，两项深度和两项半径均回退来源索引；两个不同草图 ID 的相同圆弧加弦 profile 即使使用不同实体 ID 与局部原点，切深、圆弧半径和角度也均回退来源索引；不同闭合线框共享同一 STEP 圆弧或直线侧壁时，相关深度/尺寸不重复认领；部分重叠60°弧的例子中只有完整唯一圆柱面对应的B弧半径/角度映射；直线边反向且局部原点平移的 profile 经二次 CAD 切削回读验收；同径同深 full-circle/arc 共壁仅弧半径/角唯一映射，整圆深度/半径及弧深度回退；同一 120° 圆弧在不同内轮廓下以单弧/双弧分段表达时，单弧目标仍可映射、双弧切深回退；完整弧加弦 profile 仅改变弧/弦分段时则按规范化完整轮廓识别为同一 STEP 切削，双方切深及单弧半径/角度均回退；零拔模 CNC boss 外径/孔径分别唯一对应实际 STEP 外圆与孔圆柱侧壁，1° 壳体拔模时两项回退来源索引；`boss.x`/`boss.y` 在内外圆柱中心唯一时由局部 XY 原点映射，重复柱位和1°拔模均回退。`pocket.x`/`pocket.y` 从非零局部 STEP 边界量到腔槽起点，绕 Z 轴及任意轴倾斜后仍使用来源局部坐标；重复腔槽底面不重复认领。零拔模筋肋的 `length`、`height` 已分别唯一映射到两侧最终 STEP 平面壁；相邻共面筋肋合并侧壁时首根筋肋的 `length`/`height`/`thickness`/`x`/`y` 与第二根的 `length`/`thickness`/`x`/`y` 共九项均回退来源索引；单筋肋两个轴向位置尺寸都由同版 STEP 局部 XY 原点唯一恢复。同定义两实例的尺寸分别出图，第三个重合实体使投影与详图回退来源索引。XZ/YZ 单 wire D 形 CNC cut 的切深、半径、圆弧角已在最终同版 STEP 唯一面匹配时投影；XZ/YZ 单圆 cut/hole 的深度和半径也完成唯一投影。其他非 XY profile 仍只列来源索引；XZ 单圆 cut 的同版审批记录绑定工程图/STEP SHA，删除标注产生新修订后不复用旧批准。方向角现在仅在每个最终 STEP 直壁/弧壁唯一映射后出图，破坏侧壁会让整项方向角和切深回退索引。完整圆 wire 方向角已验；含目标线 fixed、fixed_point 及其他 wire fixed 约束的倾斜混合轮廓方向角也通过唯一 STEP 壁映射，缺壁仍回退来源索引。旋转 stock 长宽高沿实例局部轴映射；同值长宽不唯一时留来源索引。真实 sweep/loft 与导入 STEP 切削件倾斜后的泛用最终 STEP 局部详图均已验，仍不推断中间状态或曲面尺寸。混合 101 页真实 PDF 参数索引长 ID/标签换行与来源记录已渲染目检；本轮40项基准跨两页，最大1,000字符失效原因按全角宽度换行且表头/正文均可读。完整 `make test` 最近通过347后端/18求解器/142前端。boss 外径和孔径的同版圆柱侧壁映射及拔模锥面索引回退已验。侧壁缺失、共线合并、圆柱壁切分和重复 STEP 实体回退已验；局部视图已覆盖30°倾斜、90°侧向及父子复合姿态，无法唯一映射仍只列来源索引。 同 profile 深度差 0.000005 mm 的 STEP 共享侧壁也已验证回退来源索引；倾斜矩形 cut.length 在四壁唯一时映射、缺壁时回退，倾斜单圆 cut.length 与半径均唯一映射并经 PDF 目检；下一步继续检查其它重复曲线 profile 和未覆盖的最终 STEP 尺寸目标。
-- 真实数据验证：原 `.local-data/` 只读备份到 `.artifacts/p0-verified-backup-20261019`，恢复至 `.artifacts/p0-restored-20261019`；4历史版本STEP真实读回、3候选真实重算、历史原文/候选记录保持。原库及全部文件前后hash相同，未迁移原库。
-- 当前应用仍为本机工程工作台；STEP 装配可经界面或受保护 API 创建/追加，原始源文件、层级、名称、位姿和单位绑定设计修订。项目可从需求记录与空白结构开始；Agent 写入前读取当前能力/设计，变更按同版检查提交。装配树支持定位、工艺材料快照与局部命名基准；零件属性面板可建固定/转动/移动关节并查看开链/闭环拓扑，运行 Chrono 后可获得刚体轨迹和关节响应，轨迹再通过同版 B-rep 作离散采样检查。任意拓扑自由度/秩仍未诊断。混合装配可为 CNC 零件添加 +Z 顶面腔槽/沉孔并输出独立 STEP，为 FDM 零件输出定向 STL；钣金零件需用户显式给平板尺寸与匹配折弯来源后可建法兰并输出 DXF。静力结果仅覆盖选定制造零件的线弹性单步求解，区域当前按全局轴对齐包围盒平面选择；云图只可叠加到同版实体。没有工艺原生特征的检查保持 `not_checked`。CNC 源边余量/装夹/刀路、钣金成形能力仍未验证；静力数值证据目前仅覆盖矩形拉杆、单根悬臂和一个三体动力快照，复杂件/薄壁结构/工程强度判定尚未验证。账号和项目角色仅支持本机工作台，TLS 远程部署仍未实现。
-- 环境：macOS arm64 / Python 3.13；GitHub 私有仓库 `https://github.com/givenge/structure-design`，当前开发分支 `main`，提交完成后核对 `origin/main`。项目无 `.codegraph/`，不自动创建索引。
-- P3.2 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_api.py::test_agent_blocks_writes_until_it_reads_the_current_design backend/tests/test_api.py::test_agent_reads_the_relevant_structure_before_sketch_or_assembly_writes backend/tests/test_api.py::test_agent_stops_after_three_failed_repair_attempts backend/tests/test_api.py::test_provider_tool_calls_execute_same_validated_service` → **7 passed / 2.13s**；持久任务重放与权限撤销回归 → **2 passed / 0.55s**。
-- 当前风险：注塑拔模角、螺钉杆径/头径/长度、孔隙、最小啮合长度、定位销和卡扣尺寸为未按载荷/供应商验证的示例；螺纹强度、防松、疲劳、密封和卡扣保持力未计算。CNC 参数化毛坯和 STEP 零件特征只支持 +Z 顶面加工；导入件切削按源实体局部包围盒定位，源边余量/装夹/刀路碰撞、切削参数、粗糙度与材料数据未验证。钣金为恒厚平板/90°法兰；DXF 依赖用户给的 K 因子来源，孔槽与折弯区距离、回弹、裂纹、成形能力未验证。FDM 用用户阈值，STL 姿态/闭合已验样件；没有支撑生成或切片器验证。P5.3 仅沿求解器输出时刻作线性平移/SLERP 插值和有限采样，不构成连续无碰撞证明；P5.4 只验有限机构样件，不是任意拓扑秩诊断。P6.2–P6.4 静力数值证据限于矩形拉杆与单根悬臂；近固定端最大应力仍可能是奇异值，网格收敛不证明复杂零件强度。P6.3 旋转惯性按体积权重保等效合力矩，不是逐单元体力场；真实样件有限。缺少来源明确的允许应力时安全系数为 null；当前结果不代表强度合格。
-- P3.1 需求解析目前只认有限的明确词条，复杂语义、冲突消解和真实模型 CAD 对话尚未验收；P3.4 需配置真实模型端点完成验收。
-- 历史环境阻塞（已解除）：P3.4 真实模型端点已于 2026-10-27 配置并完成验收，详见 validation.md；当前无环境阻塞。
-- 修改入口：`backend/app/drawing.py` 的 `_sketch_polygon_distance_faces/_sketch_polygon_angle_faces/_sketch_polygon_orientation_faces` 按 solver entity ID 验证倾斜 STEP 侧壁；方向角按 STEP 平面侧壁和圆柱侧壁逐一映射，倾斜圆/弧复用统一曲线壁匹配并以同版 B-rep 生成局部轮廓。`_drawing_schedules/_drawing_schedule_pages` 保留失效基准原因并按全角宽度换行分页；局部公差/GD&T 原文不预先截断，复用相同的按内容分页。参数详图和 STEP 投影页标题在单行超宽时换行并调整说明/视图位置。`_part_instance_location` 区分生成件包围盒枢轴与导入 STEP 层级姿态；`_feature_detail_pages` 为无参数特征生成保守的同版最终 STEP 局部视图；`_duplicate_profile_feature` 比较不同草图共享的无序边签名，以 0.0001 mm 容差拒绝重复单圆孔、圆弧加弦及共享侧壁的深度/尺寸映射；`_boss_diameter_cylinder_face` 按中心、半径、轴向范围和面面积匹配零拔模 boss 内外圆柱壁，拔模件退回来源索引；两弧两线但不满足胶囊槽壁匹配时，索引原因按曲线轮廓描述。`backend/app/domain.py` 允许语义有效的 XZ/YZ CNC cut/hole 草图标注以来源索引保存。`backend/app/cad.py` 将目标定义特征加入对应零件 `geometry.parts[].feature_ids`，供 sweep/loft 最终 STEP 详图归属，并为生成零件保存来源 `local_bbox`。`backend/tests/test_drawing.py` 覆盖 solver 坐标变化、混合圆/弧/线、positions 默认/中间值、reverse、父子复合姿态、STEP 回读、PDF、缺壁/共线回退、单/双弧分段共享曲面及 boss 尺寸 API/PDF 映射；`test_drawing_sources.py` 覆盖 sweep/loft；`test_step_import.py` 覆盖导入 STEP 切削件姿态/多实例及 XZ PDF 审签 SHA 绑定、标注删除后的新修订失效；`test_sketch_features.py` 覆盖 revolve 并入零件后的最终局部详图。契约结构不变。
-- 运行状态：无浏览器会话、无运行中任务/服务/求解器。opening、rib、boss、pocket、counterbore、sheet_blank 尺寸与 sheet_cutout 尺寸/定位映射，重复/合并/等跨度/缺壁歧义回退，旋转与任意轴姿态 STEP/PDF 和相关 CAD 回归均通过；修改尚未提交/推送。测试脚本隔离项目库，`.local-data/` 未改动；全量 `make test`/`make build` 未运行。
-- 本轮修改入口：`backend/app/drawing.py::_step_dimension_annotations` 将 `component.length/width/height` 明确列为器件包络的参数索引，因为其 `kind=envelope` 且不进入最终物理 STEP；根件 `sheet_blank` 沿用唯一 STEP 跨度映射。`_sheet_cutout_faces` 按孔圆柱面、槽平面壁和四个角部圆柱壁唯一匹配后映射孔槽尺寸/定位，不能唯一匹配时回退索引。`backend/tests/test_drawing.py::test_component_envelope_dimensions_remain_in_parameter_index`、`test_root_sheet_blank_dimensions_map_unique_step_axes`、`test_sheet_cutout_positions_map_unique_hole_and_slot_walls` 与 `backend/tests/test_cad.py::test_exact_component_interference_including_rounded_wall` 覆盖 source-only、真实 STEP/PDF 和物理 STEP 排除器件包络；contract/architecture 已同步，Project/API schema/前端未改。
-- 下一条可执行动作：继续 P7.4 清单中尚未验收的重复/同曲线 profile 与局部投影边界；从能由现有线/圆弧/整圆切削构造的最小未覆盖最终 STEP 样例开始，逐项验证唯一映射或来源索引回退。P7.4 保持 `[ ]`。
+- 当前进行中（2026-11-05）：P9.3 受限 shared-arc 截面／XZ 开放两 LINE elbow path 的 solver-only weld sweep **已初实现，整项未验收**。前端已开放空白通用项目的扫掠入口；不得从原“尚未实施”的失败基线重新开始。scope 仍限无 innerWire 的共享弧截面与上述开放路径。
+- 当前源码基线：`backend/app/cad.py` SHA256 `f4ade8fc889fae40cffee4bb06b21d8457d136b97103095537f212879b17f335`；`backend/app/topology.py` `d05735586336c137f4ffa99f9fa72d58b9d5ac944c09150ef121a8eee93b2373`；`frontend/src/App.tsx` `4bd536c106267f2ca00716c7da351fd8f50c09e225c48a7db2285c9537e92798`。本次按文件字节与原验收 manifest 复核，不把旧 loft SHA 或旧“after/current一致”套用到新实现。
+- 已有同版实跑证据：sweep 低层 **7 passed /13.823s /exit0**；正式拒绝保护 **9 passed /10.998s /exit0**；修正 fixture 后 API **9 passed、2 failed /52.269s /exit1**。38/140/49 份各自源码 manifest 前后及本次当前文件一致；最新输出trim探针的40份源码也一致。前端 **450 passed /25 files /2.03s /exit0**，tsc/Vite build 通过（Vite1.75s）；入口 App SHA 与当前一致。以上为原运行记录核对，本次没有重跑产品测试。
+- 尚未完成：产品中的R5/L8 `outer-b/trajectory` CYLINDER面积descriptor问题及API两失败、后端联合/browser/独立STEP/视觉验收。最新 `area-probe-output-trim` 候选已把该曲面的六位面积对齐为83.775802，但14个角色只13个匹配，`start-cap` 仍0匹配；该探针1 passed只验证候选局部修复和保护，尚未集成产品，不能算14来源通过。API两失败分别为10条标注PDF只出现9条参考坐标、完整两孔消费者链找不到同版STEP目标。原trim probe的2 passed/1 failed保留，不放宽指纹、材料门、公差或默认closed helper。
+- 最近已完成的依赖：四 LINE Prism 焊接与恰两四 LINE 截面 smooth/ruled loft 的受限子阶段已有完整验收；loft 首批 STEP 身份只覆盖2个端盖和8条截面边，多输入轨迹保留歧义。它们是既有来源范围的依赖证据，不是当前 sweep 的同版全量验收；详情保留在 [验证记录](validation.md) 和 [历史接续](archive/development-history.md)。
+- 证据与修改入口：`.artifacts/p93-solver-weld-sweep-20261105/` 的 `implementation-first-acceptance.json`、`formal-guards-{result,acceptance}.json`、`formal-guards-handoff.md`、`api-implementation/fixture-recovered/acceptance.json`、`frontend-entry-handoff.md`；JSON 的 `command` 保存完整实际命令。后续产品入口为 cad/topology、`backend/tests/test_solver_weld_sweep_{topology,references,guards}.py` 和前端 App/扫掠 e2e。原未实现基线与失败记录保留原日期和结论，不能改写成通过。
+- 下一条可直接执行的动作：先读同目录 `area-probe-output-trim.py::test_formally_copied_output_line_trim`、`area-probe-output-trim-acceptance.json` 与 `area-probe-output-trim-tmp/test_formally_copied_output_li0/output-trim.json`，定位正式Copy/输出trim候选的 `start-cap` 方向与最终成员映射，取得14角色STEP对应和原输入/材料保护终态；通过后再将受限修复集成产品。冻结新源码后联合重跑低层、拒绝保护、API两失败及兼容，再完成浏览器、独立STEP和视觉验收。`formal-guards-handoff.md`、API修正后JUnit保留消费方要求，不从未实施状态重建已通过的formal history/status保护。
+- 并行解锁：P9.6 参数表达式基础、P9.12 草稿恢复和 P8.5 综合验收可独立推进；关联投影、基准、测量按 [P9.3验收节点](#p93-验收节点与下游解锁) 复用已验收来源子集，无需等待整个 P9.3 勾选。sweep 尚未通过的来源不得作为已验收依赖。
+- 服务器与发布：x86_64 和 ARM64 是两台分别做过测试的独立单机服务器，既有证据均保留，详见 [两台服务器验收范围](#两台服务器验收范围)。P8.1 的独立持久卷阻塞归属 ARM64；首版还须完成新增 P8.5 综合验收，`production_validated=false` 保持。两机各自独立测试不代表多服务器集群已实现。
+- 服务器状态（2026-11-05）：按用户要求清理了 `192.168.110.3` 上 x86_64 测试部署，删除项目代码、求解器运行时、私有数据/远端证据、systemd 服务与账号。`/dev/sda2` 为通用 ext4 卷，卷标 `storage`，永久挂载到 `/mnt/storage`；`/dev/sda3` 未改。该机的 P8 历史验收结论保留为历史结果，但其远端证据文件已随清理删除；当前状态和命令证据见 [验证记录](validation.md#2026-11-05x86_64-测试机清理与-sda2-永久挂载)。
+- 本次计划修复：更新接续与 SHA、新增 P8.5 待办和统一门槛映射、明确 P9.3-A/B 解锁节点、区分两台服务器证据；保留原已完成项状态。文档核验命令为 `python3 .artifacts/plan-fixes-20261105/check.py` 和 `git diff --check -- docs`，两项均通过（24份文档、168个链接/锚点，原102项状态保留，新增P8.5后共103项），结果见 [本次核对](validation.md#2026-11-05开发计划审查修复与-sweep-状态核对)。修改入口为开发计划、验证/索引、差距说明、求解器基线及历史接续。
+- 运行状态与未检查范围（2026-11-05）：本次完成 x86_64 测试部署清理和数据卷格式化/挂载，没有运行 CAD、前后端、真实模型或求解器测试；没有重启服务器验证开机自动挂载。3017 服务和对应 systemd unit 已移除，P9.3/P9.5/P9.12及完整开发目标仍未完成；P9.3 下一步保持上方记录。
 
 ## 1. 已确认目标与边界
 
@@ -134,8 +30,9 @@
 - 输入自然语言、参数资料和 STEP；不承诺恢复导入 STEP 的原软件特征历史。
 - AI 自动推进并生成可回退版本；人工可暂停、修改和锁定参数。只追问关键缺失、冲突和未授权破坏性操作。
 - 5–20 人团队私有部署，最多 5 个活跃设计任务；管理员配置云端或内网模型。
+- 首版 P0–P8 之外，用户已确认规划通用 CAD 与完整多学科长期路线 P9–P14，包括 PDM/PLM、ECAD、BIM、渲染/动画、点云和生成式设计。P9–P14 是后续范围，不代表当前已支持，也不改变首版验收边界。
 
-四种工艺、动力学、静力分析和团队部署均完成验收后才交付完整首版。中间阶段保持可运行，不将计划能力显示为已支持。
+四种工艺、动力学、静力分析和团队部署均完成验收，且 P8.1 与 P8.5 通过后才交付完整首版。中间阶段保持可运行，不将计划能力显示为已支持。
 
 ## 2. 基线与技术决定
 
@@ -143,7 +40,7 @@
 
 保留 React/TypeScript/Vite/Three.js/Zustand/Zod 前端，FastAPI/Pydantic/SQLite 业务层，独立进程中的 CadQuery/OCP/OCCT。保留严格参数、DAG、增量重算、版本 CAS、失败回滚、真实 STEP/STL、候选对比及历史。
 
-现有硬限制：注塑项目为单 shell + 至多一个 lid；初始 CNC 仅为单矩形 stock + 顶面腔槽/钻孔，尚无侧向刀路；每项目一个材料配置。AI 逐工具立即提交、无持久会话；CAD jobs 在内存。账号与项目角色已支持本机多用户；默认 loopback，可用 `STRUCTURE_ALLOWED_ORIGINS` 限定可信 HTTPS 反向代理来源，但仍未完成 P8.1 验收。
+当前模板与部署边界：注塑模板为单 shell + 至多一个 lid；初始 CNC 为单矩形 stock + 顶面腔槽/钻孔，尚无侧向刀路。制造零件已有独立材料/工艺快照，项目提供默认值；AI 已有持久任务、对话、暂停/恢复和幂等提交，按通过验证的工具步骤保存版本。账号与项目角色支持本机多用户；默认 loopback，可用 `STRUCTURE_ALLOWED_ORIGINS` 限定可信 HTTPS 反向代理来源，P8.1 独立持久卷验收仍未完成。
 
 ### 领域与契约
 
@@ -190,7 +87,7 @@
 
 ### 团队部署
 
-单台 Linux x86_64 服务器、TLS、管理员建号、owner/editor/viewer；服务端会话和写请求 CSRF 验证替换公开共享 token，所有项目数据/文件/任务检查成员权限。AI 按发起人权限执行，撤销权限后不能继续提交。
+采用独立单机 Linux 部署；已分别在 x86_64 与 ARM64 两台服务器测试，各自使用锁定运行环境和独立数据目录，不组成集群。两机证据按下方验收范围记录。TLS、管理员建号、owner/editor/viewer；服务端会话和写请求 CSRF 验证替换公开共享 token，所有项目数据/文件/任务检查成员权限。AI 按发起人权限执行，撤销权限后不能继续提交。
 
 继续 SQLite WAL + 本机 SSD + 一个持久调度器 + 私有文件卷；最多 5 个活跃设计任务、默认 2 个重计算槽，按 CPU/内存预算排队。模型等待不占计算槽。不预先引入 Redis/Celery/Postgres。CAD/solver 采用独立进程或镜像，真实终止超时进程；不向 solver 暴露模型密钥。
 
@@ -240,7 +137,7 @@
 - [x] **P3.1 需求创建与持久对话**：空白/外壳模板新建、明确需求提取、澄清问题/答复/用户确认假设的版本化保存、刷新续聊与当前唯一 Project 绑定通过。空白首个壳体经真实 OCCT/STEP 回读。验证见第5节及 validation.md。
 - [x] **P3.2 工具编排与自动修复**：Agent 写入前读取动态能力、需求、规格、特征、几何与检查；草图/装配变更读取对应结构。关联修改批量提交，CAD 结果回传同版检查。修复预算最多三次并持久化；达到上限停止后续写入，报告工具代码/规则编号并保留当前有效版本。`make test` 与生产构建通过；详见第5节及 validation.md。
 - [x] **P3.3 人工辅助交互**：UI 显示任务阶段、同版修改说明和安全暂停/取消/继续状态；锁定沿用服务端保护；对话仅呈现 user/assistant 文本。前端状态回归与契约构建通过，详见 validation.md。
-- [x] **P3.4 真实模型验收**：2026-10-27 使用管理员配置的 `gpt-6-luna` 在隔离临时项目完成真实请求；基于当前需求将壁厚从2.0改为2.7、再改为2.9，经历两次真实 CAD 重建和同版制造检查（各25项 pass、8项 not_checked）。第二轮模型先给出一次无效工具参数，随后纠正并提交成功；项目版本 v1→v2→v3。API key 未回显，测试项目与配置副本均已清理。具体输出见 validation.md。
+- [x] **P3.4 真实模型验收**：2026-10-27 使用管理员配置的 `gpt-6-luna` 在隔离临时项目完成真实请求；基于当前需求将壁厚从2.0改为2.7、再改为2.9，经历两次真实 CAD 重建和同版制造检查（各25项 pass、8项 not_checked）。第二轮模型先给出一次无效工具参数，随后纠正并提交成功；项目版本 v1→v2→v3。API key 未回显，测试项目与配置副本均已清理。具体输出见 validation.md。 本项保留真实端点及二次修改的已验收子集；四工艺/混合机构与人工接管等完整 AI 闭环由 P8.5 收口。
 - [x] **P3.5 参数资料与视觉附件输入**：设计助手接受常见图片、办公文档和参数文件；服务端限量解析并保留可用来源信息，图片作为视觉输入；持久任务暂停/恢复保留附件，任务结束后清理。API、解析器、模型 payload、前端上传和任务生命周期定向回归通过。扫描 PDF OCR 与旧版 Office 格式不在当前支持范围，详见 validation.md。
 
 ### P4 四种工艺（依赖 P1.2、P2；四条路径可并行）
@@ -258,7 +155,7 @@
 - [x] **P5.1 关节与驱动**：当前 Project 为 PartDefinition 保存命名 point/axis/plane/frame 基准，在 PartInstance 间定义 fixed/revolute/prismatic 关节；固定两端要求 frame，运动关节用 axis/frame。支持单位受约束的限位和常量位置/速度/力/力矩设定。`list_assembly` 派生图拓扑开链/闭环/孤立实例，明确不是运动学求解。基准或实例删除会将关联关节保留为 invalid，用户可重新绑定；批量写入原子版本提交，几何不重算而同版重绑。前端具备基准/关节创建编辑删除入口，Agent 写入要求先读取装配。API/数据边界、失效和闭环拓扑回归通过；详细边界见 validation.md。
 - [x] **P5.2 Chrono任务**：CAD 实体给出纯几何质心/惯量，同版制造材料密度转换为 SI；持久分析绑定设计修订、材料修订与输入摘要。独立 PyChrono 10.0.0 worker 接入重力、fixed/revolute/prismatic 常量驱动、线性/转动弹簧阻尼，输出初始与后续时刻的质心位置/速度/加速度、角运动及关节/弹簧反力；初始未求解反力为 null。Worker 限制 2,000 步、128实体/关节、64弹簧和45 MB结果，并支持取消、120秒容器超时、失败持久化及重启标记。P5.2 的真实 API+OCCT 自由落体、扭矩关节与弹簧响应通过；闭环/奇异与约束响应由 P5.4 单独验收。接触碰撞、复杂机构拓扑及目标服务器部署仍未验证。详见 validation.md。
 - [x] **P5.3 轨迹和干涉**：Chrono 完成后从来源设计修订重建同版 B-rep；按质心平移与旋转 SLERP 更新实体位姿，使用精确距离/相交体积和 AABB 下界，并按最大表面位移细化采样。报告近距、采样碰撞时刻、最大重叠、初始穿透、采样数量/覆盖及次数上限；覆盖截断时无碰撞为 `inconclusive`，B-rep 检查失败为单独 `failed`。全套回归234后端、8求解脚本、133前端通过；真实 PyChrono API + CAD 完整覆盖返回同版 `near`，真实 OCCT 两块体穿越检出0.375s采样碰撞，旋转上界/初始穿透/预算截断通过。仅为离散采样结果，不构成连续无碰撞证明。详见 validation.md。
-- [x] **P5.4 数值验收**：真实 PyChrono 10.0.0/Python 3.12 worker 对单自由体 F=ma/τ=Iα 在 dt=1/0.5 ms 下通过；四连杆与曲柄滑块在 dt=2/1 ms 下，解析末位姿最大误差分别为 `1.4814e-7 m`/`4.3595e-8 m`，步长减半位置变化 `1.2640e-5`/`4.9581e-6`。无关节自由体正常响应；固定约束与驱动冲突在 0.002 s 返回枢轴残差失败，伸直奇异四连杆在 0.011 s 返回残差失败。生产 worker 用 MINRES 500 次迭代/1e-10 容差，对每个输出时刻限制关节位置残差≤0.1 mm、轴/固定方向偏差≤0.5°，终点转动速度与命令偏差≤max(1e-4 rad/s,2%)；不是任意机构自由度或约束秩诊断。证据及复跑命令见 validation.md。
+- [x] **P5.4 数值验收**：真实 PyChrono 10.0.0/Python 3.12 worker 对单自由体 F=ma/τ=Iα 在 dt=1/0.5 ms 下通过；四连杆与曲柄滑块在 dt=2/1 ms 下，解析末位姿最大误差分别为 `1.4814e-7 m`/`4.3595e-8 m`，步长减半位置变化 `1.2640e-5`/`4.9581e-6`。无关节自由体正常响应；固定约束与驱动冲突在 0.002 s 返回枢轴残差失败，伸直奇异四连杆在 0.011 s 返回残差失败。生产 worker 用 MINRES 500 次迭代/1e-10 容差，对每个输出时刻限制关节位置残差≤0.1 mm、轴/固定方向偏差≤0.5°，终点转动速度与命令偏差≤max(1e-4 rad/s,2%)；不是任意机构自由度或约束秩诊断。证据及复跑命令见 validation.md。 本项保留已有解析终点/约束验收；统一门槛中的小角度摆及响应峰值收敛仍由 P8.5 补齐，末端位置比较不能代替峰值比较。
 - [x] **P5.5 装配配合求解**：`Project.mates` 提供版本化点/面重合、同轴、距离、角度配合及明确的父/子实例 Datum 引用；支持 plane-plane、point-plane、point/frame 原点和 frame-frame 重合。用户显式锁定实例作为锚点，SciPy least-squares 以有限差分 Jacobian 报告局部 DOF；位置/角残差超限报冲突，约束冗余报过约束。只有求解成功、残差合格、局部满秩且无冗余才写回未锁实例并重算真实几何/STEP；其它状态完整保留原位姿。报告绑定 source/design version；mate、datum、实例或其它设计修订会清除旧报告，删除引用对象会将 mate 保留并标为 invalid。工作台支持配合 CRUD、显式锁定及状态/残差展示；mate 写入走待保存列表与原子批量 CAS。真实三实体装配 STEP 回读、初始/写回位姿、后续 `prepare_dynamics` 同版输入、点/面/平面重合、同轴/距离/角度欠约束、冲突、重复过约束、锁定保护和失效/CRUD 均通过；Playwright 走通 UI 到真实求解。每次最多16个移动实例和256个 mate；满秩仅表示局部唯一，不是全局唯一；Mate 不作为 Chrono 运动关节。测试命令与限制见 `docs/validation.md`。
 
 ### P6 线弹性静力（依赖 P2、P0.5–P0.6；载荷衔接依赖 P5）
@@ -279,126 +176,150 @@
 
 ### P8 私有部署与发布（依赖 P1–P7全部对应功能验收）
 
-- [ ] **P8.1 Linux部署**：TLS、私有卷、秘密配置、固定运行环境、迁移/备份恢复、无显示器CPU运行。
+- [ ] **P8.1 Linux部署**：TLS、私有卷、秘密配置、固定运行环境、迁移/备份恢复、无显示器CPU运行。 两机均有实测，未完成的是 ARM64 独立数据卷上的挂载、权限、迁移与备份/新目录恢复；x86_64 独立卷与恢复证据保留。
 - [x] **P8.2 任务可靠性**：五个真实 Chrono 任务同时提交、双重计算槽；真实取消/超时、进程崩溃隔离、断线/重启状态恢复与重复请求拒绝均有实测，详见 `docs/validation.md`。
 - [x] **P8.3 自动化全流程**：GitHub Actions 完整测试/构建/Playwright 浏览器关键流程及 GD&T PDF 文本读回均通过；后端套件覆盖权限与旧库迁移，详见 `docs/validation.md`。
-- [x] **P8.4 性能与发布验收**：同版四工艺+机构+静力完整交付以及 1/2/5 项目并发下的排队和资源曲线完成；报告保留真实失败/未验证状态，未伪报产品工程合格，详见 `docs/validation.md`。
+- [x] **P8.4 性能与发布验收**：同版四工艺+机构+静力完整交付以及 1/2/5 项目并发下的排队和资源曲线完成；报告保留真实失败/未验证状态，未伪报产品工程合格，详见 `docs/validation.md`。 已完成的1/2/5项目资源曲线归属 x86_64 测试服务器；ARM64 的已测范围另列，不因两机架构不同撤销本项。
+
+- [ ] **P8.5 首版综合验收收口**（补足现有统一门槛，未执行）：按第4节逐项登记来源修订、样件、命令、结果、运行环境与未覆盖范围；已有 P0–P8 子集证据可复用，但不能用不同范围的成功替代缺项。重点补齐真实模型完成注塑/CNC/钣金/FDM代表件及混合机构的需求→建模→检查/分析→导出链，覆盖澄清、自动修复、人工锁定/接管和暂停/续聊/续做；另补小角度摆解析误差≤2%及步长减半响应峰值变化≤2%，先冻结工况、时长、对照量和误差口径。所有结果与几何/工况同版，失败/未知保持如实状态。功能与数值验收可在 P8.1 阻塞时独立推进；最终首版发布必须 P8.1、P8.5 均通过，不能仅补独立卷即发布。两台服务器的结果按各自实际测试范围引用，不要求无依据地撤销或重跑已有验收。
 
 P8 验收进度（2026-10-28）：P8.2–P8.4 已验收，P8.1 仍未完成，因为公开 Ubuntu ARM64 主机没有独立挂载的数据卷。公开 systemd 服务现使用 Neoverse-N1 锁定 runtime；实际 ubuntu 服务用户环境的隔离 API 完成同版 Chrono（6 samples）与 CalculiX（1,480 nodes /747 C3D10），field 下载46,660 bytes。正式库备份与新目录恢复经当前脚本验证，SQLite完整性通过且 project/user/version 记录数相同；备份与正式库均在 /dev/sda1 根卷，不能证明独立磁盘故障恢复。data 目录0700、模型配置0600；HTTPS health与允许/拒绝来源检查通过，production_validated=false 保持。P8.2 五任务/双槽与故障恢复、P8.3 Actions 40676018486（468 backend、19 solver、160 frontend、Playwright通过）及 P8.4 同版综合交付和1/2/5项目资源曲线均有证据，详见 docs/validation.md。
 
+
+### 两台服务器验收范围
+
+用户已确认两台不同服务器都进行过测试。以下列出已记录的范围与仍需处理的事项；日期为原实跑日期，2026-11-05 只整理证据，不表示再次运行。
+
+| 服务器 | 已有实测证据 | 剩余事项与范围 |
+| --- | --- | --- |
+| Linux x86_64 测试服务器，20 CPU /31.16 GiB | 锁定运行环境、真实 CAD/Chrono/CalculiX、独立 `/dev/sda2` 卷及备份/恢复；五任务/双槽、取消/超时/崩溃/重连；四工艺+机构+静力同版交付及1/2/5项目资源曲线。[2026-10-28记录](archive/validation-delivery.md#2026-10-28p81-测试机数据卷重建p84-综合负载曲线) | P8.2/P8.4 的上述证据继续有效；其资源曲线只描述这台服务器和这些样件。测试库后来按授权重建，历史验收记录仍保留。 |
+| Ubuntu ARM64 /Neoverse-N1 服务服务器，4 vCPU /约24 GiB | 锁定源码版 Chrono runtime、HTTPS/权限、真实 CAD 与同版 Chrono/CalculiX API、正式库验证备份和新目录恢复。[2026-10-28记录](archive/validation-delivery.md#2026-10-28p81-arm64-systemd-runtime-部署独立数据卷仍缺) | P8.1 仍缺独立挂载的数据卷；根卷上的恢复不替代独立盘故障隔离。已有记录没有与 x86_64 相同的1/2/5资源曲线，不据此否定已做测试，也不外推另一台的容量数值。 |
+
+P8.5 使用上述已有记录汇总发布证据；若后续对某台服务器承诺具体并发容量，应附该台对应样件/配置的测量。两台独立测试不改变当前单机架构，也不新增集群支持范围。
+
+### P9 通用 CAD 建模与互通（P9.1 已验收；其余未完成）
+
+- [x] **P9.1 交互式草图器**：在现有参数化草图和约束求解基础上，完成局部平面视口内绘制、拖动编辑、捕捉、图形约束和尺寸标注；新增矩形/连续折线与水平/竖直/平行/垂直/等长或等半径约束。真实预览显示自由度，区分欠约束、可满足的冗余过约束和冲突；只读预览不提交修订或工件，保存仍经同版CAS/真实CAD。创建/编辑/删除、约束求解、真实实体与STEP回读、保存重载、过期/权限/中断、引用保护和失败回滚验收通过。后端56+183项、前端200项、Playwright完整流程1项与生产构建通过；证据和未验证范围见 `docs/validation.md`。
+- [ ] **P9.2 曲面、自由形与直接建模**：在现有扫掠/放样基础上增加导轨、截面对应、路径姿态/扭转控制，以及曲面创建、修剪、缝合、加厚、实体化和受控 NURBS 自由形编辑；支持导入 B-rep 的移动/偏置/删除/替换面及修补。明确 G0/G1/G2 连续性、缝合容差、斑马纹/曲率检查和实体/曲面/网格边界。先验收导轨放样罩壳与缺面导入件，再扩展工具：量化间隙/连续性、厚度、有效性和 STEP 回读；自交、退化、修补超差或引用歧义必须失败并保留上一版。
+- [ ] **P9.3 稳定几何引用**：改进面/边、拓扑顶点及特征来源在参数重算、历史编辑和导入几何修改后的恢复；补边端点、圆心等派生点的语义身份，以 P9.3-A 解锁所用来源的下游开发，并在 P9.3-B 与 P9.5 投影、P9.7 基准和 P9.9 测量联验；圆角消耗顶点或派生点不唯一时明确失效，不吸附最近点。保留来源关系、失效原因及下游影响列表。验收覆盖拉伸尺寸变化、圆角、阵列、面分裂/合并及导入件替换；区分唯一恢复、目标消失和重复/近似目标歧义。无法唯一匹配时要求重新选择，禁止静默就近绑定；历史修订、草图、配合、图纸及分析选择均须保持各自来源。 **进行中**：已接入无重合边的单轮廓拉伸/旋转、截面和路径可追踪的扫掠、可证明作者贡献的放样及固定 STEP 来源、OCCT 修改历史、基准/图纸唯一恢复、分裂/合并/消失回滚及影响诊断；本批真实 CAD/来源及受影响兼容回归已通过；JSON 导入保留原选择上下文，基准偏置/倾角与草图创建身份受保护。选面及正 Z 拉伸自动顶面抽壳已区分原面/偏置面/开口带，并验证内底面下游随厚度、拉伸高度及 JSON 跟随；自动顶面重组保留已有加料特征及其来源。已修复边签名、预览和图纸的归一化采样；真实旧项目按可证明的来源恢复，否则明确失效，历史文件不改写。放样已接入作者贡献/段角色、端盖自身作者范围、兼容分裂歧义和下游跟随；stock/sheet_blank、shell根体及独立盖板/配孔/环槽/销/卡扣局部作者来源已通过阶段验收，同进程缓存与最终lid基准恢复已有回归；孔柱自身内外体/环形顶面来源、平面基准/图纸/JSON及创建身份失效也已通过阶段验收；筋肋自身及下壳定位配合孔工具来源、真实STEP/基准/图纸/JSON与失败保护已通过阶段验收，唯一来源非平面诊断已修正；拔模BSPLINE侧面不作平面基准，退回平面后须显式重选。前/后壁opening的原截面Prism、四壁来源和下游/JSON/PDF/失效保护也已通过阶段验收，side切换仍保留基准面内坐标；法兰原截面Prism与实际板作者、真实STEP/基准/草图/图纸/JSON/PDF及拒绝未支持操作也已有阶段验收；法向反转沿用原框架政策，板Datum浅孔仍仅低层primitive证据，不能外推公开几何消费者。CNC口袋/沉孔自身来源、真实stock/STEP源缓存和targeted几何消费者/JSON/PDF/原子保护已通过阶段验收；未消费有效草图最终框架及同名string参数误认消费已修正。原生stock仍仅支持pocket/counterbore，曲壁不作平面Datum；板切孔工具自身与实际blank/透切来源、基准/草图/图纸/JSON/PDF和失败保护已通过阶段验收，domain草图字段误消费已同步修正。共享轮廓拉伸/切除/旋转的实际修面外边作者已实现并有低层通过证据，公开API与受影响兼容共59个不同用例已通过阶段验收；无内孔共享扫掠截面的修面作者与真实STEP/消费者及内孔材料保护已有42节点阶段验收；含innerWires仍保留原配方/untracked并经原有效性/STEP保护，不新增内孔扫掠。内部Vertex模板/Prism/Revol及真实修改历史已有21新增/109不同新增受影响节点阶段验收，圆缝别名guard要求至少两条不同实际边；公开Vertex目录/视口点选择、关联point Datum及同版STEP线性位置PDF已实现，新组与浏览器Vertex链已有通过证据；关联native配合/弹簧按同版CAD支点、导入spring按完整父级变换的坐标已验收，配合26、新spring7/旧dynamics9通过；模板邻接缓存与来源43通过，完整browser在原60s/300s门限内1passed/4.7m，失败历史保留。派生边端点/解析圆心的语义来源、point Datum和同版STEP linear标注后端/图纸已有新12API、15语义与25图纸及旧兼容通过证据；前端null省略契约已修；同版旧critical4.8m及独立新派生47.7s通过，完整套件的locator失败历史保留。小viewport定位面板已可收起，所选派生点按显式语义overlay绘制，真实圆心像素/目检与最终同版两browser通过。真单Vertex多后代split及全部投影/构造/测量联验仍未完成。共享放样正式Vertex/ReShape后代、真实solver顺序及内部膜面修复的四模式STEP/目录、API/图纸已有阶段验收；内部作者missing、合并轨迹ambiguous，未知对应保留原配方/untracked，材料授权/分类/端盖检查已隔离原作者和solver输入，按草图声明顺序装配并校验实际Vertex连接；参数/作者map顺序/创建身份/cache与旧STEP字节保护13节点完整通过，mixed拒绝/原有效STEP回退已有正式单节点验证。四LINE单闭合solver-only焊接extrude/cut的正式作者/多输入Vertex歧义、局部trim、API/JSON/图纸/浏览器与下载STEP已通过193低层兼容、7公开来源、9消费者、33图纸、450frontend unit/build、1browser及5独立STEP完整子阶段验收；solver-only loft/sweep焊接和多段修面替换仍未完整覆盖；扫掠端面/侧面/轨迹与中间截面边已通过直线/弧/折线/闭合路径、合并歧义、世界变换和下游回归。不得据首批样件勾选整项。 恰两四LINE solver-only weld smooth/ruled loft的正式来源、原输入/材料保护、2cap/8boundary STEP身份、独立创建身份、API/图纸/JSON/浏览器及下载已于2026-11-05通过完整子阶段验收；多输入轨迹仍歧义，side完整STEP映射和开放path sweep继续单独推进。 受限shared-arc截面/开放两LINE路径的weld sweep现已初实现，已有7低层/9拒绝保护通过，API仍9通过2失败；输出trim候选仅13/14角色对应，start-cap与完整联验按顶部接续推进，不勾选本项。
+- [ ] **P9.4 中立格式互通**：优先 STEP AP242、IGES、STL、OBJ、3MF 和 DXF，逐格式列出读/写、实体/曲面/网格、装配、颜色/图层、PMI 和单位支持矩阵。保留源文件、摘要和转换公差；网格转 B-rep 不得冒充精确原生几何。用独立读取器核对实体有效性、单位、层级/位姿和关键几何量；不支持内容须列明，失败不覆盖有效版本。AP242 的 PMI 关联另与 P11.5 联验；完整 DXF 图纸语义在 P11.4 验收。商业原生格式（含 DWG）先评估许可、目标版本和可验证读写质量。
+- [ ] **P9.5 草图能力深化与关联投影**（新增）：扩展点、椭圆、样条、槽形，以及相切、同心、对称、中点、点在线上、水平/竖直距离、直径和参考尺寸；增加修剪/延伸、偏移、镜像/阵列、草图圆角/倒角及模型边投影/交线。基础二维工具可先行，关联投影仅依赖所用来源范围的 P9.3-A，不等待 P9.3-B。以相切槽形和样条闭合轮廓生成真实实体，验证尺寸改变后的关联、求解诊断和 STEP 回读；缝隙、自交、重边须定位，修剪不能静默转移旧约束。P9.1 的原验收范围保持不变。**进行中**：参考point、line/arc指定端点G1 tangent、中点/点在线上、concentric/diameter及水平/竖直有符号距离已接入真实求解/交互/预览/草稿/CAS/JSON版本链；point为构造Vertex、同心只约束圆心、直径为支撑圆2r、轴距为实际参数点B−A的一个分量（接受0/负值且仅消1DOF）。相切槽形、新圆/上下半圆D10→12与轴距矩形20×10×4→28×14×4均已核真实STEP双向材料及实际参数点，原短线/大坐标rank/冗余保障保持。最新轴距157低层新旧+17API+37图纸正式后端、360前端unit/build、独立browser1passed48.8s及其下载STEP1passed1.74s均通过；SVG零轴距标签裁剪已按实际bounds/截图复验。唯一XY圆/单弧加弦Ø和纯line单wire轴距公差PDF已核实际STEP，±mm幅度保持正值，零轴距仅留索引。历史失败/版本区分保留。三引用两锚点对称现已接通真实中心/无限轴、point/line/arc实际参数点和circle圆心、samecurve不同t、三槽交互/草稿/CAS/JSON/历史与图纸关系来源索引；246低层新旧、20API、40图纸、378frontend unit/build、2browser及3下载STEP的独立2项检查全部通过阶段验收，同版源码/材料与失败保护已核。对称不隐含整曲线镜像/等半径，也不作制造尺寸或GD&T；短轴独立STEP顶点合并仍为P9.4边界。九种非驱动参考尺寸已通过296低层新旧、15API、68图纸、427frontend unit/build、2browser及下载STEP独立2项阶段验收；同版实际量测/零负分量/失败清值与REF标签可读已核，参考不作制造target。完整圆相切、椭圆/样条、编辑与关联投影仍未完成；下一步先继续P9.3焊接正式来源，不据本子集勾选整项。
+- [ ] **P9.6 命名参数、表达式与特征历史**（新增）：基于现有特征 DAG 增加带单位的命名参数/表达式、跨草图/特征引用、依赖与循环诊断，以及历史插入/重排、抑制/恢复和回滚位置编辑；使用 P9.3-A 已验收来源处理重排后的几何引用，新的来源范围须先补相应来源验收。一个参数须可驱动多个草图和特征；单位错误、循环、除零、被抑制依赖及失败重算都须明确拒绝或失效，撤销/重载保留正确几何和来源。此处提供参数基础，P10.1 复用其配置值与抑制状态，不另建表达式系统。
+- [ ] **P9.7 关联基准与坐标系**（新增）：在现有局部 Datum 上增加偏置/中间/三点平面、圆柱/两点轴、交点和局部坐标系，保存构造关系并随上游重算。依赖所用来源范围的 P9.3-A；验收模型尺寸变化和嵌套实例坐标变换下的草图/配合跟随，重合点、平行无交点、退化轴及不唯一来源不得生成任意基准。
+- [ ] **P9.8 常用实体特征补全**（新增）：增加双向/对称、贯穿、到面/到体、薄壁及嵌套轮廓的特征终止条件；补多边选择/变半径圆角、通用加强筋、标准孔/沉孔/沉头孔及螺纹规格。扩展原生/模板/导入 B-rep 混合布尔与拆分，明确工具体保留或消耗、实例位姿、结果零件归属及下游引用；以导入件和原生工具体交切、保存重载及 STEP 回读验收，承接 P2.10 尚未覆盖的对象范围。明确螺纹标记、简化几何与真实螺旋 B-rep 的区别，规格附标准来源/版本；标准件匹配接入 P10.5。以支架、衬套和薄壁件验证终止面随上游移动、孔系尺寸、圆角有效性及 STEP 回读；不能把已有模板孔柱或单尺寸倒圆算作完整覆盖。
+- [ ] **P9.9 精确测量与几何检查**（新增）：提供点/边/面/体间距离和角度、半径/长度/面积/体积、质心/惯性、截面测量及壁厚/拔模检查；区分精确 B-rep 结果、网格显示与采样近似。以有解析解的块体、圆柱、斜面和变换实例核对数值、单位/坐标系；结果绑定修订，采样遗漏和无法计算的范围须明确，CAD 名义值不等同于实物检验。
+- [ ] **P9.10 三维曲线与空间草图**（新增）：支持空间点/直线/圆弧/样条的交互编辑、尺寸及距离/重合/方向等空间约束与自由度诊断，补螺旋线、投影/交线和路径连续性，为扫掠、管路和线束提供共用路径。验收空间拖动/坐标编辑、约束保持/冲突、非共面管线、螺旋扫掠和保存重载；核对曲率、路径姿态/扭转、自交及退化。可先交付路径子集，二维草图摆放到三维或仅存路径集合不算完整空间草图。
+- [ ] **P9.11 网格编辑与修复**（新增）：基于 P9.4 的网格读写补法向、孔洞/非流形诊断、修复、简化和有限网格运算/转换。保留单位、来源和转换参数；样件验收水密性、拓扑及修复/简化前后最大偏差。修补结果和拟合 B-rep 保持近似属性，扫描数据的配准与重建另属 P14.3。
+- [ ] **P9.12 通用编辑与草稿恢复**（新增）：补草稿命令级撤销/重做/取消、复制粘贴/变换、多选过滤、选择反馈及跨工作台一致操作；持久保存可恢复草稿。沿用顶部手动 CAS 保存，自动保存草稿不自动提交项目修订。验收编辑链撤销/重做、刷新/崩溃恢复、权限变化及服务端版本冲突；旧草稿不得覆盖新版本，退出/放弃提示明确。目前版本恢复不能代替命令级撤销，内存草稿不能算崩溃恢复。 **进行中**：已暂存命令的独立撤销/重做、本机刷新恢复、权限/版本/存储失败和跨账号切换保护通过前端/浏览器验收；未暂存弹窗/画布操作及通用复制/多选变换仍未完成。
+
+### P9.3 验收节点与下游解锁
+
+以下为 P9.3 内部验收节点，不另增主任务或提前勾选 P9.3。解锁按声明的来源/特征/变化范围逐项进行，不以整个 P9.3 完成为下游的前置条件。
+
+| 节点 | 通过条件 | 解锁与当前状态 |
+| --- | --- | --- |
+| P9.3-A：受限来源核心可供消费 | 为具体来源子集记录支持的特征、face/edge/vertex/派生点类型及允许的重算变化；真实 CAD/STEP、创建身份、版本/JSON/历史、单位/坐标、唯一恢复及分裂/合并/消失/歧义拒绝有对应证据，原输入和有效工件受保护。未知来源继续明确失效。此节点不要求尚未实现的投影、构造或测量界面先完成。 | P9.5投影、P9.6历史、P9.7基准、P9.9关联测量及后续组件/图纸可在该子集内开始。已验收的四LINE Prism、两截面四LINE loft端盖/截面边等来源可复用，具体范围以其证据为准；当前 sweep 的STEP descriptor/API/浏览器尚未收尾，不能作为已通过子集。基础二维工具、无持久引用的量测与参数表达式可独立推进。 |
+| P9.3-B：声明范围与消费者联验收尾 | 完成 P9.3 任务声明的其余来源范围（含剩余sweep、多段修面、真实单Vertex多直接后代），并在已有 A 子集上联验草图投影、关联基准、测量及受影响的配合/图纸/分析选择；逐项证明来源、失败原因、下游影响和历史保持。 | 依赖相关消费者的实际可用子集；P9.5/P9.7/P9.9不等待B才启动。全部声明范围及对应联验通过后才勾选主P9.3。其它任务新增的曲面/编辑能力按各自范围扩展A，不无限扩大本项收尾条件。 |
+
+下一位接续者先在对应验证记录确认 A 的具体范围和源码基线；已有范围不重新等待，超出范围先补验收。P9.3-B 的缺项继续在主 P9.3 下追踪。
+
+### P10 装配协作与产品数据管理（按组件/引用依赖推进）
+
+- [ ] **P10.1 外部组件与子装配**：增加可复用外部组件、子装配、配置/变型和装配状态；固定来源修订，提供显式更新/替换/断开关联。基于所用来源范围的 P9.3-A 与 P9.6，区分参数配置、特征/组件抑制、替代件和显示状态；统一配合/运动的组件与基准引用。验收同一零件用于两个装配，仅确认更新的装配改变；配置切换、子装配传播、撤回更新与引用失效均可追溯。
+- [ ] **P10.2 PDM/PLM 生命周期**：区分工作版本与发布修订，增加零件号、分支/合并、变更请求、审签、发布状态、被使用处查询和变更影响。沿用权限；从当前平面 BOM 扩展层级工程/制造 BOM、替代件和配置适用性。发布冻结零件/装配/BOM/图纸/分析的完整基线，来源缺失、冲突或 CAD 校验失败阻止发布。验收多人并发、权限撤销、合并后重算、回退和发布追溯；基础流程可先行，装配发布与 P10.1 联验。
+- [ ] **P10.3 装配上下文与柔性子装配**（新增）：在 P10.1 上提供骨架/布局驱动的跨零件设计、上下文引用及刚性/柔性子装配实例。验收布局更新、循环外部引用拒绝，以及同一子装配多个实例独立运动而不污染共享定义；失效引用可定位/修复。柔性子装配指内部自由度可参与装配求解，不代表零件弹性变形分析。
+- [ ] **P10.4 高级配合与装配操作**（新增）：在已有重合/同轴/距离/角度配合上补相切、平行/垂直、对称、宽度/槽、运动限位，以及齿轮/齿条/螺杆运动关系；增加组件阵列/镜像、替换后重绑定和动态净空检查。基础配合沿用 P5.5，嵌套组件使用 P10.1；核对自由度、传动比/方向、行程、极限姿态、干涉及冲突回滚。几何/运动关系不依赖接触求解完成，真实接触/摩擦仍由 P13.1 验收。
+- [ ] **P10.5 标准件与可复用设计库**（新增）：提供有来源的紧固件、轴承、型材、管件及可复用零件/特征模板；保存规格、材料、标准版本和模型来源，库更新不隐式改动项目。验收规格切换、修订固定、BOM 归类及与 P9.8 孔规格匹配；质量/几何来自实际模型，材料目录不等同于标准件库。库的基础数据可先行，外部组件复用接入 P10.1。
+- [ ] **P10.6 管路与线束**（新增）：基于 P9.10/P10.1 提供端口、三维路径、管径/线径、弯曲半径、接头、长度和裁切清单；电气网连接在 P14.1 可用后联接。用弯头管路和分支线束验证连通、净空、长度/余量、接头方向和 BOM；机械布线可先验收，不能仅凭路径相交推断电气连接。
+- [ ] **P10.7 焊接与型材框架**（新增）：基于空间骨架、标准截面和组件模型，增加斜接/修剪、焊接关系、切割清单和焊接标注；依赖 P9.10 与 P10.5 的对应路径/型材能力。验收含斜撑的框架在布局改变后的长度、端角、间隙、质量和切割清单，焊接符号与 P11 联验；几何装配不能代替焊缝强度或工艺评定。
+- [ ] **P10.8 大型装配性能**（新增）：增加按需加载、共享实例渲染、分级细节/简化、局部重算及树/选择搜索。先冻结硬件、样件和响应/内存预算，以 100→1000 个重复及不同零件实例量测首载、交互、内存和局部变更；针对瓶颈逐步扩大规模。必须在 P10.1 引用/配置正确性基础上优化，不能仅提高当前128实例上限；显示简化不得改变精确导出、BOM 或检查对象。
+
+### P11 工程图、渲染与动画（关联工程图依赖引用基础；二维制图可独立）
+
+- [ ] **P11.1 可编辑工程图**：在所用来源范围的 P9.3-A 关联基础上提供多图幅、第一/第三角投影、辅助/断裂视图、阶梯/局部剖视及局部放大；补中心线、坐标尺寸、孔/螺纹/粗糙度/焊接标注、BOM 气泡、孔表/修订表和模板。模型变化须更新或明确失效所有关联视图/尺寸。按指定 ISO/ASME 版本样例核对投影、比例、尺寸、字体和修订，以独立工具检查 PDF 与可编辑文件；装配 BOM 表与 P10.2 联验。
+- [ ] **P11.2 GD&T 语义与验证**：明确 ISO/ASME 版本及支持子集，增加基准体系、基本尺寸、公差带、材料条件和特征控制框规则，并对支持的名义几何进行验证。区分语义合法、CAD 名义几何偏差与实物测量符合性；不以理想模型证明制造合格。验收正确/错误基准顺序、公差带和偏差样例、PDF/可编辑图纸读回；不支持符号继续未验证，实测接入 P12.8。
+- [ ] **P11.3 渲染与动画**：增加材质/外观、灯光、渲染、装配爆炸图、运动动画和视频导出；保存相机、时间轴、装配状态及外观来源修订。静态渲染可先行，组件动画依赖 P10.1。验收层级/变换、时间采样、可见状态和输出完整性，动画与来源机构结果一致；视觉材质不覆盖工程材料参数。
+- [ ] **P11.4 独立二维制图**（新增）：提供独立二维几何、图层/线型、填充、文字、块、外部引用、关联尺寸、布局/比例和打印；覆盖无三维模型的机械详图与示意图。P9.4 提供基础 DXF 读写，此处补模型空间/图纸空间语义；往返检查单位、图层、块/引用、文本、尺寸和出图比例；补随图交付的外部引用/字体/图像依赖打包、显式更新及缺失/循环引用诊断，并在独立目录/环境打开验证，不支持或遗漏对象给出报告。DWG 须单独评估许可与版本覆盖，不以 DXF 导出宣称原生 DWG 支持。
+- [ ] **P11.5 三维 PMI/MBD**（新增）：在所用来源范围的 P9.3-A 与 P11.2 上增加与几何关联的三维尺寸/公差、标注平面和保存视图，区分语义 PMI 与仅显示的标注。与 P9.4 的 STEP AP242 联验，用独立读取器核对几何关联、公差、单位和视图；文件成功导出不等于 PMI 保留，缺失/降级必须报告。
+- [ ] **P11.6 装配公差链与配合分析**（新增）：基于 P10.1 配置和 P11.2 的尺寸/基准关系，支持功能尺寸链、孔轴配合及最坏情况累积；只有具备分布假设/来源时才提供统计累积。以轴—轴承—支架样件对照手算，验收链方向、相关变量、装配间隙与配置/修订变更后的报告失效；没有过程分布不能声称合格概率。
+
+### P12 制造工作台（按工艺所需几何、装夹和数据基础推进）
+
+- [ ] **P12.1 CNC CAM 首阶段**：从 2.5D/三轴刀路开始，支持工序、多次装夹/WCS、刀具/刀柄、夹具、进给、余料传递/清根、刀路仿真、工艺单和后处理。NC 文件绑定机床/控制器及来源修订；依赖相关实体/引用与工装定位能力，不等待全部 P9/P10。验收有来源的机床/刀具与标准样件，检查覆盖、过切/残料、刀具/刀柄/夹具碰撞及 NC 回读轨迹；刀路文件生成不代表可直接上机。
+- [ ] **P12.2 多轴 CAM**：在 P12.1 验收后扩展四/五轴刀路、刀轴控制和机床运动仿真；处理行程、奇异位姿、旋转轴连续性及碰撞。验收指定机床运动学/控制器后处理样例，核对 NC 回读轨迹、材料去除和机床限制；不同机床分别验证。
+- [ ] **P12.3 钣金制造扩展**：增加有来源的折弯表、非90°折弯、卷弯/复杂法兰、开缝/避空、折叠与展开关联、折弯顺序、模具可达性/碰撞及交付。对照材料/板厚/刀模与折弯数据、已知展开尺寸和实体样件，验证折叠/展开编辑往返、孔切口变形边界和工具干涉；缺少来源不得报制造通过，激光切割/排样另在 P12.7。
+- [ ] **P12.4 增材制造**：加入切片、支撑、设备/材料配置、路径预览和 G-code 输出。验收核对已知切片器/打印机配置下的包络、层路径、支撑和输出文件，并记录材料方向、收缩等尚未验证边界。
+- [ ] **P12.5 注塑模具与模流**：先验收模具几何/脱模，再独立验收模流：分型/封胶面、型芯/型腔、镶件、滑块、顶出、排气、浇注/冷却及开合干涉；随后扩展充填、保压、冷却和翘曲。冻结材料流变数据、网格、浇口/冷却条件和工艺参数，以基准模具/试制件校核。几何成模不能代替模流通过，没有实验或权威基准的物理结果保持未验证。
+- [ ] **P12.6 车削与车铣复合**（新增）：先支持二维车削粗/精车、镗孔、切槽、螺纹和切断，再扩展 C/Y 轴、动力刀具和副主轴交接；复用 P12.1 的工序/后处理基础。验收半径/直径编程、刀尖补偿、毛坯/卡盘/尾座和机床限制、碰撞及 NC 回读；按机型分阶段通过，四/五轴铣削不自动覆盖车铣。
+- [ ] **P12.7 二维切割与排样**（新增）：面向激光/等离子/水刀分别配置设备与工艺，支持数量、板材/纹理方向、旋转/镜像限制、切缝补偿、引入/引出、微连接、切割顺序和余料。输入可来自 P11.4 平面轮廓或 P12.3 展开件；验收数量、非重叠/间距、方向、补偿后尺寸及设备输出，不能以排样图代替刀路验证。
+- [ ] **P12.8 检验计划与实测闭环**（新增）：从 P11.1/P11.2 的尺寸与 GD&T 建立版本绑定的检验特性/计划，导入实测值并保留单位、测量坐标、仪器校准/不确定度及原始来源；与 P10.2 发布基线关联。验收已知合格/超差/缺测样例、坐标/单位转换、来源追溯和改版后失效；不支持的评价标为未验证。通用 CMM 设备编程须另行验证工具链，不因测量文件可读就宣称支持。
+
+### P13 工程仿真扩展（P13.5 提供共用基础；各物理场分别验收）
+
+- [ ] **P13.1 接触动力学**：为现有刚体动力学增加接触、摩擦和更完整的机构运动验证。沿用机构模型与任务隔离，补碰撞形状/接触材料及局部坐标校验；验收解析基准、接触/摩擦边界、时间步收敛、能量/约束残差和失败样例。与柔性结构的耦合须另按 P13.2/P13.4 验证。
+- [ ] **P13.2 结构分析扩展**：增加接触/材料非线性、线性特征值与非线性屈曲、模态、瞬态/谐响应/强迫振动和疲劳；明确阻尼、载荷历程、循环计数、S-N 数据及平均应力模型。使用 P13.5 的工况/网格基础，每种分析分别建立输入校验、求解器基准、收敛及结果验收；静力不能替代动力，特征值屈曲不能替代实际失稳承载力。
+- [ ] **P13.3 热分析与耦合**：增加稳态/瞬态热分析及热—结构耦合；验收包含热流/能量平衡、时间/网格收敛和基准解。使用 P13.5 工况与边界，核对温度/热膨胀参考值、单位和场传递，耦合后仍需独立核对结构结果。
+- [ ] **P13.4 CFD、电磁与多物理场**：先冻结各求解器的流动/电磁模型和适用范围，再逐项耦合；每项冻结设计/材料/边界/网格/求解器版本。明确场、单位、坐标和插值映射、耦合迭代收敛与守恒，保留失败/未收敛状态。验收需权威基准、网格/时间收敛和跨场守恒，不能以多个求解器各自成功代替耦合成功。
+- [ ] **P13.5 仿真建模、工况与前后处理基础**（新增，优先于依赖它的物理扩展）：补实体/壳/梁理想化、去小特征、命名选择、局部网格/质量、连接、材料方向，多载荷步/工况/组合，以及探针、曲线和结果对比。先为既有线弹性静力提供可验收子集，再按物理场扩展；核对载荷合力/力矩、坐标变换、选择失效、网格/收敛和冻结工况输出。只为实际支持的单元/求解器开放输入；后续热/电磁边界不阻塞基础子集验收。
+
+### P14 多学科工作台与整合发布（按实际依赖并行；正式发布依赖 P8.1/P8.5）
+
+- [ ] **P14.1 ECAD**：支持原理图、符号/封装/焊盘库、PCB 层叠/布局/布线、网表和 ERC/DRC；板框、孔及器件外形与机械模型双向变更须显式确认。电路基础可独立，机械装配联动使用 P9.4/P10.1。验收电气/机械来源一致、连通/规则/净空，以及同版 Gerber、钻孔、贴装和 BOM；管路线束的电气映射再与 P10.6 联验。
+- [ ] **P14.2 BIM**：增加可编辑建筑/结构对象、GUID、分类/属性集、楼层/地理坐标、工程量/图纸和 IFC 互通/跨专业碰撞；优先定义有限对象集及 IFC 版本。验收编辑后往返、对象身份/属性、单位/坐标和碰撞；只查看 IFC 不算 BIM 创作，MEP 连通网络只有在单独实现并验证后才算支持。可独立于 CAM/CAE 推进。
+- [ ] **P14.3 点云与逆向工程**：基于 P9.11 的网格能力增加扫描格式、标定/噪声处理、分割、配准、偏差分析和特征拟合/B-rep 重建。以有来源的扫描数据及未参与拟合的检验点验收配准误差、最大偏差、不确定度和重建 STEP 回读；缺失/未扫描区域明确标识，不用平均误差掩盖局部缺陷。
+- [ ] **P14.4 生成式设计**：区分参数搜索与拓扑优化，冻结载荷、材料、保留/禁入空间、装配接口和制造约束，依赖实际使用的 P12/P13 工具链。候选展示目标/约束/来源，拓扑结果须重建可编辑 CAD，再重新网格化、求解和检查；不得沿用密度场评分宣称重建实体通过。验收可复现输入、失败约束、候选回读及重新验证，不可行或分析未完成的候选不可评分/发布。
+- [ ] **P14.5 跨工作台整合与发布**：统一项目、版本、权限、BOM、文档、任务和结果追溯；模型/配置变更后图纸、网格、分析、CAM 和导出按依赖失效并重建，发布清单绑定同一完整基线。端到端样例至少串联 ECAD、机械装配、工程图、制造和分析，覆盖旧结果拒绝、权限/中断、备份恢复及使用文档/样例；其余已声明工作台亦须各自验收。完整发布依赖本路线全部已承诺项与 P8.1/P8.5，不能绕过独立持久卷或首版综合验收缺口。
+- [ ] **P14.6 受控自动化与扩展**（新增）：基于现有设计 API/任务系统增加脚本、批处理和无界面建模/导出；仅在实际需求出现时提供自定义特征/工作台扩展，避免预建通用插件框架。复用权限、CAS、幂等、取消和失败保护，验收相同输入的可复现重放、批量失败隔离与工件一致性；AI 能力声明/工具参数同步实际能力，未支持操作不能报告成功。基础脚本入口可先行，各专业操作随所属工作台验收后开放。
+
+### P9–P14 优先级与依赖（2026-11-02 差距复核）
+
+对比基线、当前代码证据及遗漏说明见 [CAD 能力差距分析](cad-gap-analysis.md)。原23项编号/状态保留，补22个待办后共45项（仅 P9.1 已完成）；原有宽泛条目补充的验收细节不算新增完成能力。编号是追踪 ID，执行按下表和具体子能力依赖，不要求整个上一阶段完成。
+
+| 顺序 | 可执行工作 | 依赖与边界 |
+| --- | --- | --- |
+| 第一批：编辑可靠性 | P9.3 稳定引用；P9.6 参数/历史；P9.12 草稿操作/恢复 | P9.3 从现有 P2.9 的修订内引用演进，按 P9.3-A 解锁、P9.3-B 收尾；P9.6 参数表达式和 P9.12 可并行，涉及历史重排/下游重绑定时联验 P9.3。先保护可持续编辑和数据恢复。 |
+| 第二批：日常机械 CAD | P9.5/P9.7/P9.8/P9.9；P10.1/P10.2/P10.4/P10.5；P11.1/P11.2 | 关联投影/基准/工程图只等待所用来源范围的 P9.3-A，不等待 P9.3-B；配置等待 P9.6；标准件数据、测量、基础高级配合可先行。按各项拆出可验收子集，不能提前勾选整项。 |
+| 并行：几何与互通 | P9.2/P9.4/P9.10/P9.11；P11.3/P11.4；P14.6 基础 | P9.2 曲面样件可先行，直接编辑的下游恢复等待对应来源范围的 P9.3-A；网格编辑等待对应格式读写；二维制图不等待完整装配/CAE。P9.2 保留实施范围，调整顺序是为保证后续编辑可靠。 |
+| 第三批：装配与工程交付 | P10.3/P10.6/P10.7/P10.8；P11.5/P11.6 | 上下文/大装配依赖 P10.1；管线/框架依赖空间路径和相应库；PMI/公差链依赖语义标注与配置。BOM、绘图、格式各有基础验收，再做联合往返验收，不相互等待整个阶段。 |
+| 专业工作台按需并行 | P12.1–P12.8；P13.5→P13.1–P13.4；P14.1/P14.2/P14.3 | CNC 不等待所有装配功能；切割可先接独立二维轮廓；P13.5 有限元子集先于相关结构/热扩展，接触动力可沿用现有机构基础；ECAD/BIM 不等待 CAM/CAE。每条路径先冻结设备/标准/求解器和验收样件。 |
+| 最后：优化与完整发布 | P14.4/P14.5 | 优化等待其所用真实制造/分析链，跨工作台发布等待已承诺范围逐项验收及 P8.1/P8.5；不以商业格式许可或外部环境阻塞其它独立功能。 |
+
+### P9–P14 共用接口与验收规则
+
+- 新工作台沿用版本化项目数据、受控设计变更入口和受保护任务/文件接口；单位、坐标、参数、几何、检查、分析和导出必须绑定同一来源/配置基线。外部组件/标准库引用固定来源修订，更新须显式操作。
+- 随实际功能同步演进契约、调用者、测试、fixtures、AI 工具/能力声明和使用文档，不预建空泛抽象；数据库变更按现有备份/迁移规则执行。每项实现须同时具备可用的人机入口和诚实的 AI 调用边界。
+- 每项记录实际依赖、真实样件、测试命令和未验证范围。CAD 子项覆盖创建、编辑、保存/重载、导出回读、非法输入、引用歧义和失败回滚；工作台覆盖版本过期、权限拒绝、任务中断与工件一致性。部分子能力完成时整项仍为 `[ ]`，注明已验收子集。
+- 交互验收包括键盘操作、焦点、取消、单位输入、错误定位和大数据下可用性；性能冻结硬件、样件和预算后实测，不以界面存在或提高数量上限替代验收。
+- CAM、CAE、模流和逆向工程须用真实工具链或样件对照；精确 B-rep、显示网格、近似修复、数值分析与实物证据分开报告。没有数值/制造验证的结果保持 `not_checked` 或失败，不得标记通过。
+- P14.5 完成跨工作台端到端项目、备份恢复和修订追溯验收后，且 P8.1/P8.5 通过，才可将多学科路线作为完整产品发布。
+
+范围默认：P9–P14 包含通用机械 CAD、独立二维制图及已有 PDM/PLM、CAM、CAE、ECAD、BIM 等长期范围；不承诺与某一商业产品逐项等同。中立格式优先，商业原生格式以许可及可验证读写质量为前提；设备/标准/专业物理场须逐项冻结支持范围。此差距复核不等于全部新增能力已实现或已有交付日期。
+
 ## 4. 统一验收门槛
 
-| 方向 | 通过条件 |
-|---|---|
-| AI闭环 | 真实模型做四工艺代表件及一个混合机构；含澄清、修复、人工锁定、续聊/续做与导出 |
-| CAD | 旧工程迁移、批量回滚、增量重算；STEP实体/体积/边界回读、STL闭合、DXF单位/图层/轮廓 |
-| 工艺 | 非法组合、倒扣风险、刀具不可达、展开重叠、打印超包络/薄壁可定位；未知不标通过 |
-| 动力 | F=ma、tau=I*alpha基础响应误差≤1%；小角度摆等≤2%；时间步减半峰值变化≤2% |
-| 静力 | 拉杆应力/伸长误差≤1%，悬臂位移≤3%；三级网格末两级位移变化≤2%、非奇异应力≤5%，反力平衡误差≤1% |
-| 衔接 | 偏心载荷的坐标/单位/力矩守恒，动力快照与直接等效静载结果一致 |
-| 一致性 | 过期候选、人工与AI竞争、重复请求、提交前后崩溃不能覆盖新版本或重复修改 |
-| 团队 | 所有项目资源隔离；五任务按资源排队；取消/超时/重启正确恢复且互不污染 |
+P8.5 负责本表最终汇总。每行必须关联实际证据及适用范围；历史通过子集保留，尚缺部分有明确未完成条目。数值/流程验收可并行，P8.1 仍是部署发布的独立门槛。
+
+| 方向 | 通过条件 | 验收归属与当前范围 |
+|---|---|---|
+| AI闭环 | 真实模型做四工艺代表件及一个混合机构；含澄清、修复、人工锁定、续聊/续做与导出 | P3.1–P3.5已有子集；P3.4真实端点/二次修改与后续单三通不覆盖全链，完整场景在P8.5待验。测试程序编排的综合工程不替代模型闭环。 |
+| CAD | 数据库结构升级、项目备份/新目录恢复、批量回滚、增量重算；STEP实体/体积/边界回读、STL闭合、DXF单位/图层/轮廓 | P0.3/P0.4、P1.3、P2、P7.5已有对应样件；P8.5汇总同版交付。升级不新增旧设计JSON兼容要求。 |
+| 工艺 | 非法组合、倒扣风险、刀具不可达、展开重叠、打印超包络/薄壁可定位；未知不标通过 | P4各工艺与P8.4已有受限样件；P8.5按实际支持边界汇总，不把几何/流程通过当作制造合格。 |
+| 动力 | F=ma、tau=I*alpha基础响应误差≤1%；小角度摆等≤2%；时间步减半峰值变化≤2% | P0.6/P5.4的自由体、闭环末位姿与约束子集保留；小角度摆、冻结响应量的峰值收敛在P8.5待验。 |
+| 静力 | 拉杆应力/伸长误差≤1%，悬臂位移≤3%；三级网格末两级位移变化≤2%、非奇异应力≤5%，反力平衡误差≤1% | P6.4已有拉杆/悬臂样例，P8.5引用其材料、边界、网格及求解器版本，不外推任意复杂零件。 |
+| 衔接 | 偏心载荷的坐标/单位/力矩守恒，动力快照与直接等效静载结果一致 | P6.3/P6.4已有同版快照样件，P8.5核对来源关联与有效范围。 |
+| 一致性 | 过期候选、人工与AI竞争、重复请求、提交前后崩溃不能覆盖新版本或重复修改 | P1.3/P1.4/P1.6、P7.1等已有回归；P8.5补齐真实模型人工接管链并汇总其余证据。 |
+| 团队 | 所有项目资源隔离；五任务按资源排队；取消/超时/重启正确恢复且互不污染 | P1.5/P8.2/P8.4证据按两台服务器实际范围保留；ARM独立卷仍归P8.1，P8.5不得仅凭另一台的容量数值作部署承诺。 |
+
 
 ## 5. 完成证据与工作日志
 
-以下内容按原日期保留阶段实施/验证事实。其中出现的 v1/v2 路径、模型或旧数据转换只说明当时源码及验证对象；它们不再形成当前产品契约、兼容目标或后续功能要求。当前只继续维护一套 Project/API 模型。
-
-### 2026-10-19：P0 收尾与 P1.1 验收
-
-- P0.3/P0.4：修复可借 `writable_schema` 将触发器伪装为 `sqlite_hidden` 的过滤绕过，比较完整已知schema并在每次启动验证；新库/旧库/当前版本/拒绝/回滚回归通过。备份与恢复使用新目录，SQLite结构版本1不改变设计原文。
-- 真实恢复：`sh scripts/test-backend.sh -q .artifacts/test_p0_recovery_acceptance_20261019.py`，1 passed/5.24s；证据 `.artifacts/p0-recovery-acceptance-20261019.json`。1项目/4版本/6操作/1候选记录不丢失，4 STEP实体/体积正确，3候选真实重算。原库DB/WAL/SHM/文件hash前后一致。
-- P0.5/P0.6：`python3 .artifacts/solvers/linux/run-container.py --offline /solver/chrono/bin/python /evidence/verify-linux-20261019-complete.py` 返回0；恒力/恒力矩最大误差0.1%/0.05%、步长减半变化约0.049975%；拉杆998节点/433 C3D10，伸长、应力、反力误差均低于1%。16项证据哈希复核通过，细节及运行范围见 [求解器基线](solver-baseline.md)。
-- P1.1：v2元数据/只读API、v1原文和几何来源、文件索引、旧坐标恒等实例、重复实例及显式基准；坏来源/旧版本/不支持的装配/损坏文件拒绝。前端同步严格验证，401重试保留v2历史路径；新schema按需加载，不增加当前v1编辑器启动负担。
-- 真实前后契约联验：`sh scripts/test-backend.sh -q .artifacts/test_p1_v2_acceptance_20261019.py`，1 passed/3.61s；再由 Vite SSR 加载实际 `schema_v2.ts` 解析2个真实HTTP响应，字段无丢失、100码点名称/1000码点原因通过。结果 `.artifacts/p1-v2-contract-acceptance-20261019.json`，数据来自新建默认模板，无用户项目/凭据入fixtures。
-- 最终 `make test`：177后端/6脚本/83前端通过；`make build`通过。日志 `.artifacts/test-suite-20261019.log`；详细验收、已知提醒和未覆盖范围追加至 validation.md。
-
-### 2026-10-19：P1.2 材料目录、制造快照与BOM验收
-
-- 补齐并核验18条材料记录，覆盖注塑6、CNC 5、钣金4、FDM 3；每条均保存来源 URL、获取日期和SHA256。18个摘要均与 `.artifacts/material-sources/` 中对应的本地资料快照逐项匹配。常见价格和厂家设计允许值无来源时不填。
-- 新增 INEOS Terluran GP-35 ABS、Borealis HG385MO PP、45钢研究来源、JFE SGCC目录和 5052-H32 参考数据。PP数值为厂家典型值且不用于规格工作；45钢记录注明数据是研究模型输入；SGCC无指定镀层/基材状态，密度和弹性数据保留为空；5052-H32来源明确标注典型数据不可用于设计。
-- 材料/工艺目录和BOM读取都要求会话。制造材料与工艺一致；材料数据作为版本快照保存。BOM从同版零件体积和实例数计算质量，只汇总已知质量，保留采购件/缺失物性未知；FDM全CAD体积估算带有填充警告；成本逐行保留币种并标记为原料估算。
-- CadQuery真实STEP样件覆盖重复实例、多个工艺的质量、体积合计和跨币种成本；HTTP集成覆盖材料快照来源、目录鉴权、指定历史版本BOM和旧v1原文保留。备份/恢复后旧材料版本与新版本各自保持不变。
-- 验证：`make test` → **213 passed**、求解脚本 **6 tests OK**、前端 **184 passed**；`make build` → TypeScript/Vite通过（1.29s）。保留 1 条 Starlette/httpx 弃用提醒及主包 852.36kB 提示。
-- 边界：材料目录不是工艺CAD支持。仅现有注塑外壳模板被标为可用；CNC、钣金、FDM仍未实现。v2仍无HTTP写入器，native CAD体积只能来自可信CAD流程；本阶段没有用户界面材料选择或新的物性来源管理入口。
-
-### 2026-10-19：P1.3 原子设计变更验收
-
-- 在 `/api/v1/projects/{id}/tools` 接入 `apply_design_changes`，允许最多50项已支持的规格/特征写入。复用现有单项变更校验函数；整批参数与最终特征图通过校验后只执行一次CAD/规则计算，再用一次expected_version CAS保存。无新增表或迁移。
-- 历史事件保存幂等键SHA256、请求SHA256、来源版本及修改特征ID，不保存原始幂等键。完全相同的请求重试返回当前项目和原版本回执；复用key但修改请求返回409；不同key使用旧expected_version也返回409。并发重复请求即使重复计算，CAS仍只允许一个版本提交。
-- AI工具目录与系统提示已加入批量调用；底层仍复用AI不能确认删除的服务端检查。前端参数面板仍是逐项操作，本任务未增加批量编辑控件。
-- Fast deterministic regression: `sh scripts/test-backend.sh -q backend/tests/test_domain_service.py backend/tests/test_api.py` → **36 passed**。覆盖一次构建/版本提交、CAD失败回滚与临时目录清理、版本冲突、同键重放/冲突、并发重复请求及批量删除权限。
-- 真实验收：HTTP批量修改真实外壳尺寸约束、壳壁和PCB位置；产生单个新版本；CadQuery回读STEP，实体有效、实体数和体积与该版本协议一致。相同请求重放未创建第三版。
-- 最终检查：`make test` → **217后端、6求解脚本、184前端通过**；`make build` → TypeScript/Vite通过（1.27s）。保留现有 Starlette/httpx 弃用提醒和主包体积提示。
-
-### 2026-10-19：单一开发版本决策与 P1.4 参数锁/人工接管
-
-- 文档现明确：项目只维护一个正在演进的开发版本，不做旧 API/设计 JSON 向后兼容；`current_version` 仅为设计修订号。该日源码曾有 `/api/v1` 与早期只读 `/api/v2` 路由及旧快照适配；这些原型已在 2026-10-20 删除，当前只有 `/api/v1`。
-- `Project` 保存 `locked_parameters` 和 `ai_paused`。`set_parameter_locks` 仅允许用户锁/解锁现有特征参数；锁路径经 Project 模型校验，删除特征会清理对应锁。AI 更新被锁参数返回 `parameter_locked`，未知参数路径在服务端拒绝；AI 仅能删除用户明确排除且能力 schema 指定的 component。
-- 人工参数修改、批量修改、恢复和锁调整会暂停 AI。暂停时 `/agent` 拒绝新调用；显式 `resume: true` 先保存协作状态新版本，再从该最新版本运行。恢复及锁调整不重建几何，只把已验证几何/检查绑定到新修订号；真实参数修改仍正常 CAD 重算。前端参数面板支持按特征批量锁定/解锁，并显示人工接管状态。
-- 运行中的模型 HTTP 请求不支持主动取消；服务端版本检查和最终快照检查拒绝接管期间的后续写入及陈旧响应。该取消能力留待 P1.6 持久任务。
-- 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_domain_service.py backend/tests/test_api.py` → **40 passed**；`cd frontend && npm test` → **185 passed / 6 files**。
-- 最终验证：`make test` → **221 backend passed / 1 warning，6 solver tests OK，185 frontend passed**；最终 `make build` → TypeScript/Vite通过（2.44s），JS 853.41kB / gzip 228.76kB。构建保留 bundle >500kB 提醒，后端保留 Starlette/httpx 弃用提醒。
-- 没有启动 Web 服务、Podman VM 或后台任务，没有修改 `.local-data/`。本地源码无 Git 元数据和 CodeGraph 索引。
-
-### 2026-10-19：P1.5 账号与项目权限
-
-- 首次管理员初始化只在账号表为空时成功；用户名唯一且不区分大小写，密码至少12字符。密码使用 scrypt 摘要保存，不记录明文；随机会话 token 只以 SHA-256 摘要保存，12小时过期，注销会删除会话。未提供默认管理员或默认密码。
-- 管理员可创建普通账户；新建项目的用户同一 SQLite 事务获得 owner。owner 可分配 editor/viewer，owner/editor 可写，viewer 可读。管理员可访问全项目并管理成员，owner 不能从成员管理接口移除或降级。
-- 项目快照、历史版本、操作、内存任务、BOM、v2原始快照和工程文件均按成员/管理员授权；viewer 写入被拒绝，Agent 配置仅管理员访问。Agent 请求携带发起人 ID，工具调用与 CAD 提交前重查项目权限；成员被移除后在途模型请求的后续写入被拒绝。
-- 前端增加首次管理员/登录页、sessionStorage 会话、管理员账户管理、owner 项目成员管理和退出入口；viewer 可读项目但前端禁止编辑操作。
-- SQLite 结构升至2，新增 users/sessions/project_members。迁移只加权限结构，不转换设计 JSON；首次管理员初始化为已有项目赋予 owner。备份工具可先验证并备份结构1数据库，再执行迁移；恢复仍使用新目录。
-- 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_auth.py backend/tests/test_store_migrations.py backend/tests/test_api.py backend/tests/test_api_v2.py backend/tests/test_materials.py backend/tests/test_workflow.py` → **87 passed，1 warning**；迁移前备份回归 `sh scripts/test-backend.sh -q backend/tests/test_backup.py::test_version_one_database_can_be_backed_up_before_account_migration` → **1 passed**。
-- 最终验证：`make test` → **229 backend passed，1 warning，31.70s；6 solver tests OK，0.029s；186 frontend passed / 6 files，360ms**。`make build` → TypeScript/Vite 通过，1.34s，JS 862.03kB / gzip 230.81kB。
-- 未迁移实际 `.local-data/`；所有数据库迁移回归使用隔离测试目录。未启动 Web 服务、Podman VM 或后台任务。
-
-### 2026-10-19：P1.6 持久任务与事件
-
-- SQLite 结构升至3，新增 `design_tasks`、递增 `task_events`、`task_steps` 和每项目单个 queued/running 任务约束。结构1/2迁移只添加任务表，不改已有账号或设计快照；备份程序可识别结构1/2/3。仅测试隔离目录执行迁移，未触碰 `.local-data/`。
-- `POST /projects/{id}/agent` 返回202和任务ID；项目成员可轮询任务与递增事件，并暂停、取消、继续。服务启动后会领取排队任务；运行中每5秒续租，租约30秒，正常关闭会释放回队列，异常退出后租约到期会重新领取。权限在任务发起、模型响应检查及每次工具写入前重查。
-- 每个工具调用及参数先持久化。版本快照、`operations` 审计行、任务步骤完成和对应事件由同一 SQLite 事务提交。模拟CAD变更已提交而工具响应尚未写回时中断进程，重启后从保存的模型工具调用继续，复用已完成步骤，验证只生成一个新版本和一条写入审计。
-- queued/running 任务持有项目写权；同项目第二个任务被拒，人工直接写入在保存时返回 `project_busy`。暂停/取消请求在模型或CAD返回后的安全点生效；若CAD已运行，等待其返回后丢弃未提交结果。人工修改后继续会从最新修订重新规划。此阶段不强杀CAD子进程，真实超时终止留在P8。
-- 前端改为提交后轮询任务/事件，支持暂停、取消、继续；刷新页面可重新挂接活动任务并恢复最近一次已完成对话。
-- 定向回归：`sh scripts/test-backend.sh -q backend/tests/test_tasks.py` → **6 passed**；另由完整 suite 覆盖 HTTP/真实 CAD workflow、账号越权、备份及迁移。`make test` → **237 backend passed，1 warning，32.19s；6 solver tests OK，0.030s；186 frontend passed / 6 files，354ms**。`make build` → TypeScript/Vite通过，1.21s；JS 868.40kB / gzip 232.30kB。
-- 未启动 Web 服务、Podman VM 或后台任务；未迁移 `.local-data/`。下一项 P2.1 草图/基准/约束。
-
-### 2026-10-20：P2.1 草图、基准与约束
-
-- 当前 Project 新增严格校验的 `sketches`。每个草图有标准平面 `XY/XZ/YZ`、全局 mm datum origin、线段/三点圆弧/完整圆及 construction 标记。约束含 fixed/fixed_point/coincident/angle/length/distance/radius/orientation/arc_angle，所有引用校验到同草图的唯一 entity id；当前每草图64实体/128约束、每项目512实体/1024约束上限用于保护数值求解器。
-- 新增隔离 CAD worker 求解器复用 CadQuery 2.8.0 的约束优化；有限差分约束 Jacobian 秩给出剩余自由度，OCCT Wire.combine 验证轮廓闭合。闭合矩形+独立圆弧、欠约束圆、开放圆弧和“固定后再改长度”冲突均有真实 CadQuery 验收；冲突/无效草图导致 geometry_failure，保留原项目版本和原 STEP。
-- `GeometryResult.sketch_reports` 绑定同一 CAD 设计版本；项目快照加载会校验报告 ID 集合与草图定义相同。`create_sketch/update_sketch/list_sketches` 进入受控项目工具与 AI 工具目录，前端严格解析草图和求解报告。草图已用于 P2.2 实体特征；P2.5 能从 STEP 特征对话框生成局部矩形/圆轮廓，但没有独立通用草图编辑器。
-- 定向验证：`sh scripts/test-backend.sh -q backend/tests/test_sketch.py` → **3 passed**（后更新又增加预算回归，全量 suite 一并通过）；前端 `npm test -- --run src/schema.test.ts src/schema_v2.test.ts` → **81 passed**，`npm run build` → TypeScript/Vite通过，1.29s，JS 870.92kB / gzip 233.06kB。
-- 最终验证：`make test` → **241 backend passed / 1 warning / 33.51s；6 solver tests OK / 0.029s；187 frontend passed / 6 files / 371ms**。`make build` → TypeScript/Vite通过，1.24s，JS 870.92kB / gzip 233.06kB。保留 Starlette/httpx弃用提醒和 >500kB bundle 提示。
-- 未启动 Web 服务、Podman VM 或后台模型任务；未修改 `.local-data/`。下一项 P2.2 通用实体特征。
-
-### 2026-10-20：P2.2 通用实体特征
-
-- 接入受控 `create_feature` 类型：extrude、revolve、cut、hole、hollow、fillet、chamfer、pattern、mirror、sweep、loft。草图依赖通过 ID 引用；CAD worker 把求解后的封闭轮廓映射到标准基准平面，执行真实 CadQuery/OCP 实体构建、融合/切除、实体合法性校验、STEP/STL 导出及 STEP 回读。几何不能融合、切除没有材料、孔截面非完整圆、抽壳太厚、倒圆角/倒角失败、阵列分离、扫掠截面开放、放样截面退化时均拒绝提交并保留前一版及其 STEP。
-- 拉伸、旋转、切除、圆孔、抽壳、全边圆角、全边倒角、线性阵列、镜像、扫掠、放样均覆盖真实 CadQuery 结果和 STEP 回读。成功写入通过现有 expected_version、单项目写租约、项目几何保存事务与 Agent 工具入口，未增兼容接口或版本分支。
-- 初始验收边界：抽壳只接受正 Z 拉伸实体并移除顶面；圆角/倒角只处理目标零件全部边；阵列/镜像显式引用来源实体，复制必须增加实体材料；扫掠只接受单闭合截面和单路径 wire；放样接受2–8个闭合截面。任意模型内拓扑选择和通用约束草图编辑随后分别由 P2.9/P2.8 补齐。
-- 验证：`sh scripts/test-backend.sh -q backend/tests/test_sketch_features.py` → **11 passed**，包含新增/失败回滚及各类真实实体；最后的阵列分离失败路径另跑 `sh scripts/test-backend.sh -q 'backend/tests/test_sketch_features.py::test_pattern_and_mirror_copy_real_features_into_the_body[pattern-parameters0]'` → **1 passed**。`make test` → **252 backend passed / 1 warning / 56.76s；6 solver tests OK / 0.029s；187 frontend passed / 6 files / 363ms**；`make build` → TypeScript/Vite通过，1.28s，JS 870.92kB / gzip 233.06kB。
-- 未启动 Web 服务、Podman VM、后台模型任务；未修改 `.local-data/`。下一项 P2.3 多零件装配。
-
-### 2026-10-20：P2.3 多零件装配
-
-- 当前可编辑 `Project` 保存 CAD 来源零件定义与重复实例；`list_assembly` 读取装配，创建/位姿修改/删除实例和批量 `apply_design_changes` 均使用同一写入模型、版本 CAS 和真实 CAD 重算。新实例只接受已有参数化 CAD 来源；无来源采购件/导入件等 STEP 导入后再接入。
-- 实例位姿是来源几何局部变换：局部原点取当前来源 B-rep 包围盒最小点，identity 保持原 authored position；局部平移限制在 ±1,000,000 mm，四元数必须为单位长度。每个 Project 最多128个实例，以限制精确几何配对成本；显式可命名 datum 原点留待来源建模扩展。
-- 每个实例复制独立 B-rep 拓扑，避免 OCCT 在重复的同位制造件中把相同 TShape 去重；每次重算后验证 STEP 回读实体数/体积/包围盒。制造件对通过包围盒粗筛后做精确布尔相交，涉及器件包络的配对报告精确距离和实体相交。几何成功但存在装配干涉时允许保存，`geometry.exact_interference` 会明确失败，不冒充检查通过。
-- 前端当前模型契约严格解析 `PartDefinition`、`PartInstance`、`Datum` 和 `Pose`，检查引用、位姿范围、同版 geometry part/instance 对应。视口收到已放置的 world-space mesh；帧渲染不调用 CAD。P2.5 已接通实例操作界面和拖动平移预览。
-- 实际验收：`sh scripts/test-backend.sh -q backend/tests/test_assembly.py` → **5 passed / 7.75s**。覆盖非重叠复制与精确间距、旋转局部位姿、重叠器件包络和制造盖板的真实相交、STEP 三实体回读、单版本批量创建定位、失败输入/删除唯一壳体、128实例上限。
-- 全量验证：`make test` → **257 backend passed / 1 warning / 63.25s；6 solver tests OK / 0.030s；189 frontend passed / 6 files / 376ms**。`make build` → TypeScript/Vite通过，1.35s，JS 873.95kB / gzip 233.97kB。过程中发现旧快速服务测试桩无 geometry parts；使其返回当前实例 ID 的协议占位零件后全量回归通过。保留 Starlette/httpx弃用提醒和主包>500kB提示。
-- 未启动 Web 服务、Podman VM 或后台任务；未触碰 `.local-data/`。下一项 P2.4 STEP 装配导入。
-
-### 2026-10-16：计划开始实施
-
-- 用户已确认完整计划并授权写入、按项更新和开始实施。
-- 规划阶段基线：后端52通过（18.97s）、前端18通过、生产构建通过。存在测试客户端弃用提醒和构建包体积提示，未屏蔽。
-- P0.1：根AGENTS.md、完整可勾选计划、README入口、architecture.md与contract.md的当前/目标区分已写入，相关本地链接检查通过。
-- 迁移前保护副本：`.artifacts/pre-p0-20261016T103054`，1项目/4版本/6操作/1候选记录，SQLite integrity_check=ok。此副本本身不替代P0.3备份恢复工具验收。
-- 增加 `scripts/test-backend.sh` 并接入 `make test`，确保后端测试的默认Store位于临时目录，退出后清理，避免测试导入时迁移真实项目库。
+- [当前阶段验收与新增记录](validation.md)：保留紧邻下一步的 loft 验收、sweep 基线和本次整理结果，后续详细验证继续追加于此。
+- [历次接续与早期完成日志](archive/development-history.md)：原第5节与历次接续原文；原日期、命令、失败和当时未完成状态保留。
+- [历史验证索引](archive/README.md)：基础平台、工程图、交付部署及 P9 子阶段的完整验证记录。历史日志不作为当前任务状态，当前状态以本计划任务清单和实际证据为准。
 
 ## 6. 后续边界与风险
 
-PWA、SSO、多服务器、复杂自由曲面、CAM、复杂模具/模流、非线性/疲劳/热分析后置。任意STEP不恢复历史、不自动展开；工程能力受已验证几何、规则、物性和工况约束。
+复杂自由曲面、CAM、复杂模具/模流、非线性/疲劳/热分析及多学科工作台已纳入 P9–P14 长期路线，当前仍未实现。PWA、SSO 和多服务器仍不在本路线范围内。任意 STEP 不恢复原软件历史；工程能力受已验证几何、规则、物性和工况约束。
 
 主要风险是几何引用稳定性、载荷/坐标/单位映射、材料资料与采样覆盖。数值程序退出成功不是工程通过。求解器、真实模型、目标服务器和实体试制各自有独立验收，不能互相替代。
 

@@ -1,0 +1,42 @@
+.sketch-canvas-panel { min-width: 0; margin: 14px 0; border: 1px solid var(--line); border-radius: 5px; background: #f9fbfc; overflow: hidden; }
+.sketch-canvas-toolbar, .sketch-canvas-options { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding: 8px; border-bottom: 1px solid var(--line); }
+.sketch-canvas-toolbar button, .sketch-canvas-zoom button { min-height: 30px; padding: 5px 8px; border-radius: 3px; font-size: 11px; }
+.sketch-canvas-toolbar button[aria-pressed="true"] { color: #fff; background: var(--blue-dark); }
+.sketch-canvas-options { gap: 14px; color: #627b8d; font-size: 11px; }
+.sketch-canvas-options label { display: inline-flex; align-items: center; gap: 5px; }
+.sketch-canvas-options input[type="number"] { width: 65px; padding: 4px 5px; }
+.sketch-canvas-options input[type="checkbox"] { margin: 0; }
+.sketch-canvas-zoom { display: flex; margin-left: auto; }
+.sketch-canvas { display: block; width: 100%; height: 360px; min-height: 250px; background: #f9fbfc; touch-action: none; user-select: none; overscroll-behavior: contain; }
+.sketch-canvas.tool-line, .sketch-canvas.tool-circle, .sketch-canvas.tool-arc, .sketch-canvas.tool-rectangle, .sketch-canvas.tool-polyline { cursor: crosshair; }
+.sketch-canvas.tool-pan { cursor: grab; }
+.sketch-canvas.tool-pan:active { cursor: grabbing; }
+.sketch-entity-path, .sketch-ghost-path, .sketch-solved-path { fill: none; pointer-events: none; stroke: #3b5f79; }
+.sketch-entity-path.construction { stroke: #93a4b0; }
+.sketch-entity-path.selected { stroke: #c47838; }
+.sketch-entity-hit { fill: none; stroke: transparent; }
+.tool-select .sketch-entity-hit { cursor: move; }
+.sketch-entity-hit:focus-visible { stroke: #c4783840; outline: none; }
+.sketch-handle { fill: #fff; stroke: #b16b32; cursor: crosshair; }
+.sketch-solved-path { stroke: #308375; opacity: .8; }
+.sketch-ghost-path { stroke: #bb7b46; }
+.sketch-annotation { color: #497e91; }
+.sketch-annotation > path { stroke: currentColor; fill: none; opacity: .65; pointer-events: none; }
+.sketch-annotation.selected { color: #a65c29; }
+.sketch-symmetry-anchor, .sketch-symmetry-center { stroke: currentColor; fill: #fff; pointer-events: none; }
+.sketch-symmetry-center { fill: none; }
+.sketch-dimension { cursor: pointer; }
+.sketch-dimension rect { fill: #f9fbfc; stroke: #cbdde5; }
+.sketch-dimension text { fill: currentColor; }
+.sketch-dimension.selected { color: #a65c29; }
+.sketch-dimension.selected rect { fill: #fff6e9; stroke: #be804e; }
+.sketch-dimension:focus-visible { outline: none; }
+.sketch-dimension:focus-visible rect { stroke: #2e678f; }
+.sketch-canvas-status { display: flex; justify-content: space-between; gap: 8px; padding: 7px 10px; border-top: 1px solid var(--line); color: #627b8d; font: 10px "IBM Plex Mono", monospace; }
+.sketch-canvas-help { margin: 6px 10px; font-size: 10px; color: #718899; line-height: 1.6; }
+.sketch-canvas-error { margin: 6px 10px; color: #a76035; font-size: 11px; }
+@media (max-width: 680px) { .sketch-canvas { height: 300px; } .sketch-canvas-options { gap: 8px; } .sketch-canvas-status { flex-wrap: wrap; } }
+.sketch-reference-point { fill: #6a8799; stroke: #355e77; }
+.sketch-reference-point.selected { fill: #d38442; stroke: #945c30; }
+.sketch-point-hit { fill: transparent; pointer-events: all; cursor: move; }
+.sketch-point-hit:focus-visible { stroke: #bc713c; stroke-width: 1px; outline: none; }

@@ -47,15 +47,15 @@ def _tool_error_message(error: DesignError) -> str:
 
 
 REQUIRED_READS = {"get_capabilities", "get_design_brief", "get_design_spec", "list_features", "inspect_geometry", "run_manufacturing_checks"}
-READ_TOOLS = REQUIRED_READS | {"list_sketches", "list_assembly", "compare_candidates"}
-WRITE_TOOLS = {"update_design_spec", "update_design_brief", "create_sketch", "update_sketch", "create_feature",
+READ_TOOLS = REQUIRED_READS | {"list_sketches", "list_assembly", "compare_candidates", "preview_sketch"}
+WRITE_TOOLS = {"update_design_spec", "update_design_brief", "create_sketch", "update_sketch", "delete_sketch", "create_feature",
                "update_feature_parameters", "delete_feature", "recompute_model", "apply_design_changes",
                "create_part_instance", "update_part_instance_pose", "delete_part_instance",
                "create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint",
                "apply_candidate"}
 ASSEMBLY_WRITES = {"create_part_instance", "update_part_instance_pose", "delete_part_instance",
                    "create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint"}
-SKETCH_WRITES = {"create_sketch", "update_sketch"}
+SKETCH_WRITES = {"create_sketch", "update_sketch", "delete_sketch"}
 
 # shortcut: only explicit, locally named component intents authorize deletion; add reviewed aliases if imported parts need synonym matching.
 _COMPONENT_INTENT = re.compile(
@@ -255,7 +255,7 @@ async def run_agent(service, project_id, expected_version, message, resume=False
                                 "step_key": f"{attempt}:{step_key}"} if name in {
                                     "update_design_spec", "create_feature", "update_feature_parameters",
                                     "delete_feature", "recompute_model", "apply_design_changes",
-                                    "create_sketch", "update_sketch", "create_part_instance",
+                                    "create_sketch", "update_sketch", "delete_sketch", "create_part_instance",
                                     "update_part_instance_pose", "delete_part_instance",
                                     "create_datum", "update_datum", "delete_datum", "create_joint",
                                     "update_joint", "delete_joint",

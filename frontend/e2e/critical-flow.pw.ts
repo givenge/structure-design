@@ -1,16 +1,21 @@
 import { expect, test } from "@playwright/test";
 import { readFile, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { runSketchFlow } from "./p9-sketch-flow";
+import { runDraftFlow } from "./p9-draft-flow";
+import { runDraftLoginFlow } from "./p9-draft-login-flow";
+import { runVertexFlow } from "./p9-vertex-flow";
 
 test("first-run admin creates a CAD project and downloads STEP and PDF", async ({ page }) => {
-  const username = `e2e${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-  const password = `P8-${randomUUID()}-Aa9!`;
+  const username = process.env.STRUCTURE_E2E_USERNAME!;
+  const password = process.env.STRUCTURE_E2E_PASSWORD!;
   await page.goto("/");
   await expect(page.getByText("创建项目管理员", { exact: true })).toBeVisible();
   await page.getByLabel("用户名").fill(username);
   await page.getByLabel("密码").fill(password);
   await page.getByRole("button", { name: "创建管理员并登录" }).click();
   await expect(page.getByText(username, { exact: true })).toBeVisible();
+  await runVertexFlow(page);
 
   await page.getByRole("button", { name: "新建项目" }).click();
   await page.getByLabel("项目名称").fill("P8 浏览器验收外壳");
@@ -94,7 +99,7 @@ test("first-run admin creates a CAD project and downloads STEP and PDF", async (
   }
 
   await page.getByRole("button", { name: "顶", exact: true }).click();
-  await page.getByRole("button", { name: "切换 B-rep 面边定位" }).click();
+  await page.getByRole("button", { name: "切换 B-rep 面边顶点定位" }).click();
   const viewport = page.locator(".viewport-panel canvas").first();
   const viewportBounds = await viewport.boundingBox();
   expect(viewportBounds).not.toBeNull();
@@ -106,6 +111,7 @@ test("first-run admin creates a CAD project and downloads STEP and PDF", async (
   await expect(page.getByLabel("草图局部基准面").locator("option", { hasText: "平面面基准" })).toHaveCount(1);
   await page.getByRole("button", { name: "新建草图" }).click();
   await page.getByLabel("草图名称").fill("P2.9 局部面草图");
+  await page.getByRole("button", { name: "添加直线", exact: true }).click();
   const faceDatum = page.getByLabel("草图局部基准面").locator("option", { hasText: "平面面基准" });
   await page.getByLabel("草图局部基准面").selectOption((await faceDatum.getAttribute("value"))!);
   await page.getByRole("button", { name: "暂存草图修改" }).click();
@@ -129,6 +135,7 @@ test("first-run admin creates a CAD project and downloads STEP and PDF", async (
   await page.getByRole("button", { name: /草图/ }).click();
   await page.getByRole("button", { name: "新建草图" }).click();
   await page.getByLabel("草图名称").fill("P2.8 可编辑草图");
+  await page.getByRole("button", { name: "添加直线", exact: true }).click();
   await page.getByLabel("草图平面").selectOption("XZ");
   await page.getByRole("button", { name: "添加圆弧" }).click();
   await page.getByRole("button", { name: "添加圆", exact: true }).click();
@@ -173,4 +180,7 @@ test("first-run admin creates a CAD project and downloads STEP and PDF", async (
   await page.getByRole("button", { name: /保存\d+项修改为新版本/ }).click();
   await expect(page.locator(".tree-root .mono")).toHaveText("5");
   await expect(page.getByText(/OCCT · 4 个制造实体 · 几何 v\d+/)).toBeVisible();
+  await runSketchFlow(page);
+  await runDraftFlow(page);
+  await runDraftLoginFlow(page, username, password);
 });

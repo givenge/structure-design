@@ -10,6 +10,7 @@ import struct
 import cadquery as cq
 import pytest
 
+from app import topology
 from app.cad import _SHAPES, _bbox, _check_trajectory, _part, build_geometry
 from app.domain import GeometryPart, Project
 from app.service import DesignService
@@ -258,6 +259,11 @@ def test_seal_groove_and_matched_lid_locators_round_trip(enclosure, tmp_path):
     shell, lid = sorted(step.Solids(), key=lambda solid: solid.Volume(), reverse=True)
     assert step.isValid() and len(step.Solids()) == 2
     assert {"locator-front", "locator-back"} <= set(next(p for p in result["parts"] if p["part_id"] == "lid")["feature_ids"])
+    top_key = topology.source_key("template", [["shell", "shell", None], "outer"], "face", "Top")
+    shell_keys = {key for ref in next(p for p in result["parts"] if p["part_id"] == "shell")["topology_refs"]
+                  for key in ref["source_keys"]}
+    for locator in locators:
+        assert topology.source_key("generated", locator["feature_id"], "Edge", [top_key]) in shell_keys
     center_y = 40 * math.tan(math.radians(2)) + 1
     shell_hole = cq.Solid.makeCylinder(0.6, 3.3, cq.Vector(50, center_y, 36.7))
     assert shell.intersect(shell_hole).Volume() <= 1e-5
@@ -292,6 +298,10 @@ def test_simple_snap_fit_has_a_real_clear_window_and_lid_hook(enclosure, tmp_pat
     assert step.isValid() and len(step.Solids()) == 2
     lid_part = next(part for part in result["parts"] if part["part_id"] == "lid")
     assert snap_id in lid_part["feature_ids"]
+    bottom_key = topology.source_key("template", [["shell", "shell", None], "outer"], "face", "Bottom")
+    bottom = next(ref for ref in next(p for p in result["parts"] if p["part_id"] == "shell")["topology_refs"]
+                  if bottom_key in ref["source_keys"])
+    assert bottom["source_status"] == "unique"
     z0 = 40.2 - 8
     shell_probe = cq.Solid.makeBox(1, 4, 1, cq.Vector(74.5, -0.1 if side == "front" else 96.1, z0 + 0.2))
     assert shell.intersect(shell_probe).Volume() <= 1e-5
@@ -371,6 +381,9 @@ def test_failed_change_keeps_input_and_previous_export(enclosure, tmp_path):
     {"feature_id": "blocking-boss", "type": "boss", "parameters": {"x": 10, "y": 10, "height": 9, "outer_diameter": 7, "hole_diameter": 2, "screw_shank_diameter": 2.5, "screw_head_diameter": 5, "screw_length": 10, "min_engagement_length": 6}},
 ])
 def test_filled_boss_bore_fails_without_overwriting_valid_step(enclosure, tmp_path, blocker):
+    # The open shell isolates blocked boss bores from lid clearance-hole validation.
+    enclosure = deepcopy(enclosure)
+    enclosure["features"] = [feature for feature in enclosure["features"] if feature["type"] not in ("lid", "locator")]
     valid = build_geometry(enclosure, tmp_path)
     assert valid["status"] == "success", valid["diagnostics"]
     exported = (tmp_path / "model.step").read_bytes()

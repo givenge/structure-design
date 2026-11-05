@@ -68,7 +68,9 @@ def test_real_cad_reports_closed_profiles_degrees_of_freedom_and_conflicts(tmp_p
     assert result["status"] == "success", result["diagnostics"]
     assert result["exact"]["valid"] and result["exact"]["solid_count"] == 1
     reports = {item["sketch_id"]: item for item in result["sketch_reports"]}
-    assert reports["outline"]["status"] == "fully_constrained"
+    assert reports["outline"]["status"] == "overconstrained"
+    assert reports["outline"]["degrees_of_freedom"] == 0
+    assert reports["outline"]["redundant_constraints"] == 2
     assert reports["outline"]["closed_wire_count"] == 1
     assert reports["outline"]["wire_count"] == 2
     assert reports["circle"]["status"] == "underconstrained"
@@ -117,7 +119,9 @@ def test_sketch_tools_commit_same_versioned_project_and_reject_conflicting_const
 
 
 @pytest.mark.parametrize("operation", ["cut", "hole"])
-def test_local_face_datum_drives_real_sketch_cut_and_requires_reselection_when_face_changes(tmp_path, operation):
+def test_local_face_datum_drives_real_sketch_cut_with_unique_source_and_rejects_ambiguous_face(tmp_path, operation):
+    from test_template_references import template_root
+
     with TestClient(create_app(tmp_path / operation, build=build_geometry)) as client:
         login(client)
         project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
@@ -128,24 +132,50 @@ def test_local_face_datum_drives_real_sketch_cut_and_requires_reselection_when_f
                          and item["point_mm"][2] == 2 and item["selectable"]), key=lambda item: item["area_mm2"])
         definition = next(item for item in project["part_definitions"] if item["source_part_id"] == "shell")
         datum_id = "selected-floor-plane"
-        created = client.post(url + "/tools", json={
+        assert reference["source_status"] == "ambiguous"
+        store = client.app.state.service.store
+        snapshot, versions = store.load_raw(project["id"]), store.versions(project["id"])
+        step = store.artifact_dir(project["id"], 1) / "model.step"
+        original_step = step.read_bytes()
+        rejected = client.post(url + "/tools", json={
             "tool": "create_datum", "expected_version": 1, "arguments": {"definition_id": definition["definition_id"],
-                "datum": {"datum_id": datum_id, "name": "底面平面", "kind": "plane",
+                "datum": {"datum_id": datum_id, "name": "歧义底面", "kind": "plane",
                     "pose": {"translation_mm": reference["point_mm"], "rotation_xyzw": [0, 0, 0, 1]},
                     "topology_source": {"part_id": part["part_id"], "reference_id": reference["reference_id"],
                         "fingerprint": reference["fingerprint"], "design_version": 1}}},
         })
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"]["code"] == "ambiguous_brep_source"
+        assert store.load_raw(project["id"]) == snapshot and store.versions(project["id"]) == versions
+        assert step.read_bytes() == original_step
+
+        project, url = template_root(client, "shell")
+        part = project["geometry"]["parts"][0]
+        reference = next(item for item in part["topology_refs"] if item["kind"] == "face"
+                         and item["normal"] == [0, 0, 1] and item["point_mm"][2] == 2)
+        assert reference["source_status"] == "unique"
+        source_key = reference["source_keys"][0]
+        definition = project["part_definitions"][0]
+        base_version = project["current_version"]
+        created = client.post(url + "/tools", json={
+            "tool": "create_datum", "expected_version": base_version, "arguments": {"definition_id": definition["definition_id"],
+                "datum": {"datum_id": datum_id, "name": "底面平面", "kind": "plane",
+                    "pose": {"translation_mm": reference["point_mm"], "rotation_xyzw": [0, 0, 0, 1]},
+                    "topology_source": {"part_id": part["part_id"], "reference_id": reference["reference_id"],
+                        "fingerprint": reference["fingerprint"], "design_version": base_version}}},
+        })
         assert created.status_code == 200, created.text
         project = created.json()["project"]
-        assert project["current_version"] == 2
+        assert project["current_version"] == base_version + 1
         source = project["part_definitions"][0]["datums"][0]["topology_source"]
-        assert source["design_version"] == 2 and source["reference_id"] != reference["reference_id"]
+        assert source["design_version"] == base_version + 1 and source["reference_id"] != reference["reference_id"]
+        assert source["source_key"] == source_key
 
         sketch = {"sketch_id": "floor-hole", "name": "底面孔", "plane": "XY", "origin": [0, 0, 0],
             "datum_definition_id": definition["definition_id"], "datum_id": datum_id,
             "entities": [{"entity_id": "hole", "type": "circle", "center": [0, 0], "radius": 2}],
             "constraints": [{"constraint_id": "fixed", "kind": "fixed", "entity_ids": ["hole"]}]}
-        saved = client.post(url + "/tools", json={"tool": "create_sketch", "expected_version": 2,
+        saved = client.post(url + "/tools", json={"tool": "create_sketch", "expected_version": project["current_version"],
             "arguments": {"sketch": sketch}})
         assert saved.status_code == 200, saved.text
         project = saved.json()["project"]
@@ -155,39 +185,58 @@ def test_local_face_datum_drives_real_sketch_cut_and_requires_reselection_when_f
         assert report["datum_id"] == datum_id
 
         original_volume = project["geometry"]["exact"]["volume_mm3"]
-        cut = client.post(url + "/tools", json={"tool": "create_feature", "expected_version": 3,
+        cut = client.post(url + "/tools", json={"tool": "create_feature", "expected_version": project["current_version"],
             "arguments": {"feature": {"feature_id": f"face-{operation}", "name": "局部基准切孔", "type": operation,
                 "parameters": {"sketch_id": "floor-hole", "length": 3, "reverse": True},
                 "depends_on": ["shell"]}}})
         assert cut.status_code == 200, cut.text
         project = cut.json()["project"]
-        assert project["current_version"] == project["geometry"]["design_version"] == 4
+        assert project["current_version"] == project["geometry"]["design_version"] == base_version + 3
         assert project["geometry"]["exact"]["volume_mm3"] < original_volume - 10
         assert project["geometry"]["exact"]["valid"]
-        shape = cq.importers.importStep(str(client.app.state.service.store.artifact_dir(project["id"], 4) / "model.step")).val()
+        path = store.artifact_dir(project["id"], project["current_version"]) / "model.step"
+        shape = cq.importers.importStep(str(path)).val()
         assert shape.isValid() and len(shape.Solids()) == project["geometry"]["exact"]["solid_count"]
+        assert any(face.geomType() == "CYLINDER" and face.Center().x == pytest.approx(reference["point_mm"][0])
+                   and face.Center().y == pytest.approx(reference["point_mm"][1]) for face in shape.Faces())
         datum = next(item for item in project["part_definitions"][0]["datums"] if item["datum_id"] == datum_id)
-        assert datum["status"] == "invalid"
-        assert "无法唯一恢复" in datum["invalid_reason"]
+        assert datum["status"] == "valid" and datum["topology_source"]["source_key"] == source_key
+        assert datum["topology_source"]["design_version"] == project["current_version"]
         updated_report = next(item for item in project["geometry"]["sketch_reports"] if item["sketch_id"] == "floor-hole")
-        assert any("无法唯一恢复" in item for item in updated_report["diagnostics"])
+        assert updated_report["plane_frame"]["origin_mm"] == pytest.approx(reference["point_mm"])
+        assert not updated_report["diagnostics"]
 
-        rejected = client.post(url + "/tools", json={"tool": "create_sketch", "expected_version": 4,
-            "arguments": {"sketch": {**sketch, "sketch_id": "stale-plane-use"}}})
-        assert rejected.status_code == 409
-        assert rejected.json()["detail"]["code"] == "invalid_sketch_datum"
-        assert client.get(url).json()["current_version"] == 4
+        snapshot, versions = store.load_raw(project["id"]), store.versions(project["id"])
+        original_step = path.read_bytes()
+        rejected = client.post(url + "/tools", json={
+            "tool": "create_datum", "expected_version": project["current_version"],
+            "arguments": {"definition_id": definition["definition_id"], "datum": {
+                "datum_id": "stale-face-selection", "name": "过期面选择", "kind": "plane",
+                "pose": datum["pose"], "topology_source": {
+                    "part_id": part["part_id"], "reference_id": reference["reference_id"],
+                    "fingerprint": reference["fingerprint"], "design_version": base_version}}},
+        })
+        assert rejected.status_code == 422
+        assert rejected.json()["detail"]["code"] == "invalid_datum_reference"
+        assert store.load_raw(project["id"]) == snapshot and store.versions(project["id"]) == versions
+        assert path.read_bytes() == original_step
 
 
 @pytest.mark.parametrize("operation", ["fillet", "chamfer"])
 def test_selected_brep_edge_drives_real_edge_treatment_and_rejects_stale_reference(tmp_path, operation):
+    from app import topology
+    from app.cad import _make_feature
+    from test_template_references import template_root
+    from test_topology_references import change, saved_shape
+
     with TestClient(create_app(tmp_path / operation, build=build_geometry)) as client:
         login(client)
-        project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
-        url = f"/api/v1/projects/{project['id']}"
+        project, url = template_root(client, "shell")
         part = next(item for item in project["geometry"]["parts"] if item["part_id"] == "shell")
-        edge = max((item for item in part["topology_refs"] if item["kind"] == "edge" and item["selectable"]),
-                   key=lambda item: (item["length_mm"], -item["point_mm"][2]))
+        edge = max((item for item in part["topology_refs"] if item["kind"] == "edge" and item["selectable"]
+                    and item["source_status"] == "unique" and item["geometry_type"] == "CIRCLE"
+                    and item["point_mm"][2] == 0), key=lambda item: item["length_mm"])
+        key = edge["source_keys"][0]
         original_version = project["current_version"]
         parameters = {"target_feature_id": "shell", "size": 0.5, "edge_set": "selected",
             "edge_reference_id": edge["reference_id"], "edge_fingerprint": edge["fingerprint"],
@@ -200,6 +249,7 @@ def test_selected_brep_edge_drives_real_edge_treatment_and_rejects_stale_referen
         assert project["current_version"] == original_version + 1
         assert project["geometry"]["exact"]["valid"]
         feature = project["features"][-1]
+        assert feature["parameters"]["edge_source_key"] == key
         updated = client.post(url + "/tools", json={"tool": "update_feature_parameters",
             "expected_version": project["current_version"], "arguments": {"feature_id": feature["feature_id"],
                 "parameters": {"size": 0.6}}})
@@ -217,10 +267,34 @@ def test_selected_brep_edge_drives_real_edge_treatment_and_rejects_stale_referen
                 "parameters": {**parameters, "target_feature_id": "shell"}, "depends_on": ["shell"]}}})
         assert stale.status_code == 409
         assert stale.json()["detail"]["code"] == "stale_edge_reference"
-        geometry_change = client.post(url + "/tools", json={"tool": "update_feature_parameters",
+        project = change(client, url, project, "update_feature_parameters", {
+            "feature_id": "shell", "parameters": {"corner_radius": 5},
+        })
+        assert project["current_version"] == original_version + 3
+        assert project["features"][-1]["parameters"]["edge_source_key"] == key
+        shell = next(item for item in project["features"] if item["feature_id"] == "shell")
+        base = _make_feature(shell, shell["parameters"], shell["parameters"], {}, [], [], [])
+        status, followed_edge = topology.resolve(base, "edge", key)
+        assert status == "unique"
+        assert followed_edge.Length() > edge["length_mm"]
+        current_path, followed_shape = saved_shape(client, project)
+        assert followed_shape.Volume() < base.Volume()
+        assert followed_shape.Volume() != pytest.approx(imported.Volume(), rel=1e-7)
+        assert path.read_bytes() == original_step
+
+        square = _make_feature(shell, {**shell["parameters"], "corner_radius": 0}, shell["parameters"], {}, [], [], [])
+        assert square.isValid() and topology.resolve(square, "edge", key) == ("missing", None)
+        store = client.app.state.service.store
+        snapshot, versions = store.load_raw(project["id"]), store.versions(project["id"])
+        current_step = current_path.read_bytes()
+        missing = client.post(url + "/tools", json={"tool": "update_feature_parameters",
             "expected_version": project["current_version"], "arguments": {"feature_id": "shell",
-                "parameters": {"corner_radius": 5}}})
-        assert geometry_change.status_code == 422
-        assert "stale_edge_reference" in geometry_change.json()["detail"]["diagnostics"][0]
-        assert client.get(url).json()["current_version"] == original_version + 2
+                "parameters": {"corner_radius": 0}}})
+        assert missing.status_code == 422, missing.text
+        assert missing.json()["detail"]["code"] == "geometry_failure"
+        assert "missing_edge_reference" in missing.text
+        assert store.load_raw(project["id"]) == snapshot
+        assert store.versions(project["id"]) == versions
+        assert current_path.read_bytes() == current_step
+
         assert path.read_bytes() == original_step

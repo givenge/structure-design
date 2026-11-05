@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { z } from "zod";
+import { pendingChangeSchema, stagedTools, readDraft, writeDraft, removeDraft, type PendingChange } from "./draftHistory";
 import { request, download, loadStaticField as fetchStaticField, importStep as uploadStep, importJson as uploadJson, ServiceUnavailableError, AuthenticationError, VersionConflictError, authStatus, authenticate, currentUser, logout as apiLogout } from "./api";
 import {
   operationSchema,
@@ -31,15 +32,6 @@ import {
 } from "./schema";
 type Log = { id: number; time: string; text: string; level: "info" | "error" };
 type Chat = { role: "user" | "assistant"; text: string };
-type PendingChange = { tool: string; arguments: Record<string, unknown>; label: string };
-const stagedTools = new Set([
-  "update_design_spec", "update_design_brief", "create_sketch", "update_sketch", "create_feature",
-  "update_feature_parameters", "delete_feature", "recompute_model", "create_part_instance",
-  "update_part_instance_pose", "delete_part_instance", "update_part_manufacturing", "set_parameter_locks",
-  "create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint",
-  "create_mate", "update_mate", "delete_mate",
-  "add_drawing_annotation", "delete_drawing_annotation",
-]);
 type Store = {
   operations: Operation[];
   project: Project | null;
@@ -71,6 +63,14 @@ type Store = {
   pendingProjectId: string | null;
   pendingBaseVersion: number | null;
   pendingIdempotencyKey: string | null;
+  draftUserId: string | null;
+  draftStorageRevision: string | null;
+  draftUndoStack: PendingChange[][];
+  draftRedoStack: PendingChange[][];
+  draftNotice: string | null;
+  draftPersistenceError: string | null;
+  undoDraft: () => void;
+  redoDraft: () => void;
   undoStack: number[];
   redoStack: number[];
   undo: () => Promise<void>;
@@ -134,6 +134,11 @@ export const useDesign = create<Store>((set, get) => {
         : e instanceof Error
           ? e.message
           : "操作失败";
+    if (e instanceof AuthenticationError) {
+      set({ project: null, projects: [], versions: [], operations: [], selected: null, hidden: [],
+        chat: [], optimization: null, analysisRun: null, staticAnalysisRun: null, staticField: null,
+        undoStack: [], redoStack: [] });
+    }
     set({
       error,
       ...(e instanceof AuthenticationError ? { user: null, authReady: true } : {}),
@@ -143,7 +148,7 @@ export const useDesign = create<Store>((set, get) => {
   };
   const canEdit = (projectId: string) => {
     const user = get().user;
-    if (!user) return true;
+    if (!user) return !get().authReady;
     if (user.is_admin) return true;
     return ["owner", "editor"].includes(get().projects.find((item) => item.id === projectId)?.role ?? "");
   };
@@ -157,6 +162,7 @@ export const useDesign = create<Store>((set, get) => {
       operations = z.array(operationSchema).parse(operationData),
       projects = z.array(summarySchema).parse(projectData);
     set({ versions, operations, projects });
+    checkDraftAccess(p);
   };
   const accept = (p: Project) =>
     set((s) => ({
@@ -181,28 +187,90 @@ export const useDesign = create<Store>((set, get) => {
       })(),
       hidden: s.hidden.filter((id) => p.features.some((feature) => feature.feature_id === id) || p.instances.some((instance) => instance.instance_id === id)),
     }));
-  const clearPending = () => set({ pendingChanges: [], pendingProjectId: null,
-    pendingBaseVersion: null, pendingIdempotencyKey: null });
-  const confirmDiscardPending = () => {
+  const clearPending = (deleteLocal = true) => {
+    const state = get();
+    let error: string | null = null;
+    if (deleteLocal && state.draftUserId && state.pendingProjectId) {
+      try { removeDraft(state.draftUserId, state.pendingProjectId, state.draftStorageRevision); }
+      catch (e) { error = e instanceof Error ? e.message : "本机草稿未能删除"; }
+    }
+    set({ pendingChanges: [], pendingProjectId: null, pendingBaseVersion: null, pendingIdempotencyKey: null,
+      draftUserId: null, draftStorageRevision: null, draftUndoStack: [], draftRedoStack: [],
+      draftNotice: null, draftPersistenceError: error });
+  };
+  const checkDraftAccess = (project: Project) => {
+    const state = get();
+    if (state.pendingProjectId !== project.id) return;
+    if (state.draftUserId && state.draftUserId !== state.user?.id) {
+      set({ draftNotice: "草稿属于原账户，已暂停编辑；请使用原账户重新登录以继续" });
+    } else if (!canEdit(project.id)) {
+      set({ draftNotice: "编辑权限已变化，草稿已保留；恢复编辑权限后可继续，也可放弃草稿" });
+    } else if (state.pendingBaseVersion !== project.current_version) {
+      set({ draftNotice: `草稿基于 v${state.pendingBaseVersion}，当前项目为 v${project.current_version}；请放弃草稿后重新编辑` });
+    } else set({ draftNotice: null });
+  };
+  const recoverDraft = (project: Project) => {
+    const user = get().user;
+    if (!user || !canEdit(project.id) || get().pendingProjectId) return;
+    try {
+      const draft = readDraft(user.id, project.id);
+      if (!draft) return;
+      set({ pendingChanges: draft.changes, pendingProjectId: project.id, pendingBaseVersion: draft.baseVersion,
+        pendingIdempotencyKey: draft.retryKey, draftUserId: user.id, draftStorageRevision: draft.revision,
+        draftUndoStack: draft.undo, draftRedoStack: draft.redo, draftPersistenceError: null,
+        draftNotice: draft.baseVersion === project.current_version
+          ? `已恢复本机草稿（基于 v${draft.baseVersion}，${draft.changes.length} 项待保存修改）`
+          : `已找回基于 v${draft.baseVersion} 的本机草稿；当前为 v${project.current_version}，请放弃草稿后重新编辑` });
+    } catch (e) {
+      set({ draftPersistenceError: e instanceof Error ? e.message : "本机草稿读取失败" });
+    }
+  };
+  const persistDraft = () => {
+    const state = get();
+    if (!state.user || !state.pendingProjectId || state.pendingBaseVersion === null || !state.pendingIdempotencyKey) return;
+    try {
+      const revision = writeDraft({ userId: state.user.id, projectId: state.pendingProjectId,
+        baseVersion: state.pendingBaseVersion, retryKey: state.pendingIdempotencyKey,
+        changes: state.pendingChanges, undo: state.draftUndoStack, redo: state.draftRedoStack }, state.draftStorageRevision);
+      set({ draftStorageRevision: revision, draftPersistenceError: null });
+    } catch (e) {
+      set({ draftPersistenceError: e instanceof Error ? e.message : "本机草稿写入失败；修改仅保留在内存" });
+    }
+  };
+  const confirmDiscardPending = (message = "有尚未保存的设计草稿或撤销历史。继续将放弃修改并删除本机草稿。是否继续？") => {
     const draft = get();
-    if (!draft.pendingChanges.length) return true;
-    if (typeof window === "undefined" || !window.confirm("有尚未保存的设计修改。继续将放弃这些修改。是否继续？")) return false;
+    if (!draft.pendingProjectId) return true;
+    if (typeof window === "undefined" || !window.confirm(message)) return false;
     clearPending();
     log("已放弃未保存的设计修改");
     return true;
   };
-  const stageChanges = (project: Project, changes: PendingChange[], label: string) => {
+  const prepareAccount = async (user: AuthUser) => {
+    const state = get();
+    if (state.draftUserId === user.id) return true;
+    if (state.pendingProjectId && state.draftUserId) {
+      if (!confirmDiscardPending("原账户仍有未保存的设计草稿或撤销历史。切换账户将放弃修改并删除本机草稿。是否继续？")) {
+        fail(new AuthenticationError("切换账户已取消；请使用原账户重新登录以继续未保存草稿"));
+        await apiLogout();
+        return false;
+      }
+    } else clearPending(false);
+    return true;
+  };
+  const stageChanges = (project: Project, input: unknown[], label: string) => {
     const current = get();
     if (current.activeTaskId && ["queued", "running"].includes(current.taskStatus ?? "")) {
       fail(new Error("设计任务运行期间不能暂存修改，请先暂停或等待任务结束"));
       return undefined;
     }
-    if (!changes.length || changes.some((change) => !change.tool || !change.arguments || typeof change.arguments !== "object")) {
+    const parsed = z.array(pendingChangeSchema).min(1).max(50).safeParse(input);
+    if (!parsed.success) {
       fail(new Error("待保存修改格式无效"));
       return undefined;
     }
-    if (current.pendingChanges.length && (current.pendingProjectId !== project.id
-      || current.pendingBaseVersion !== project.current_version)) {
+    const changes = parsed.data;
+    if (current.pendingProjectId && (current.pendingProjectId !== project.id
+      || current.pendingBaseVersion !== project.current_version || current.draftUserId !== (current.user?.id ?? null))) {
       fail(new Error("保存基准版本已变化；请先放弃草稿并加载最新版本"));
       return undefined;
     }
@@ -213,6 +281,7 @@ export const useDesign = create<Store>((set, get) => {
     const deleteKeys: Record<string, string> = {
       delete_feature: "feature_id", delete_part_instance: "instance_id", delete_datum: "datum_id",
       delete_joint: "joint_id", delete_drawing_annotation: "annotation_id",
+      delete_sketch: "sketch_id", delete_mate: "mate_id",
     };
     const newChanges = changes.filter((change) => {
       const key = deleteKeys[change.tool], value = key ? change.arguments[key] : undefined;
@@ -225,10 +294,31 @@ export const useDesign = create<Store>((set, get) => {
       pendingChanges: [...current.pendingChanges, ...newChanges],
       pendingProjectId: project.id,
       pendingBaseVersion: current.pendingBaseVersion ?? project.current_version,
-      pendingIdempotencyKey: current.pendingIdempotencyKey ?? crypto.randomUUID(),
+      pendingIdempotencyKey: crypto.randomUUID(),
+      draftUserId: current.user?.id ?? null,
+      draftUndoStack: [...current.draftUndoStack, current.pendingChanges].slice(-50), draftRedoStack: [],
+      draftNotice: null, error: null,
     });
+    persistDraft();
     log(`已暂存${label}；保存版本后统一提交`);
     return { pending: true, count: current.pendingChanges.length + newChanges.length };
+  };
+  const moveDraftHistory = (direction: "undo" | "redo") => {
+    const state = get(), project = state.project;
+    const history = direction === "undo" ? state.draftUndoStack : state.draftRedoStack;
+    if (!project || state.busy || !history.length) return;
+    if (!canEdit(project.id) || state.draftUserId !== (state.user?.id ?? null))
+      return fail(new Error("当前账户没有草稿编辑权限"));
+    if (state.pendingProjectId !== project.id || state.pendingBaseVersion !== project.current_version)
+      return fail(new Error("草稿基准版本已变化，请放弃草稿后重新编辑"));
+    if (state.activeTaskId && ["queued", "running"].includes(state.taskStatus ?? ""))
+      return fail(new Error("设计任务运行期间不能撤销或重做草稿"));
+    set({ pendingChanges: history[history.length - 1], pendingIdempotencyKey: crypto.randomUUID(),
+      draftUndoStack: direction === "undo" ? state.draftUndoStack.slice(0, -1) : [...state.draftUndoStack, state.pendingChanges].slice(-50),
+      draftRedoStack: direction === "redo" ? state.draftRedoStack.slice(0, -1) : [...state.draftRedoStack, state.pendingChanges].slice(-50),
+      draftNotice: null, error: null });
+    persistDraft();
+    log(direction === "undo" ? "已撤销一次草稿命令" : "已重做一次草稿命令");
   };
   const watchTask = async (projectId: string, taskId: string) => {
     if (watchingTaskId === taskId) return;
@@ -402,6 +492,14 @@ export const useDesign = create<Store>((set, get) => {
     pendingProjectId: null,
     pendingBaseVersion: null,
     pendingIdempotencyKey: null,
+    draftUserId: null,
+    draftStorageRevision: null,
+    draftUndoStack: [],
+    draftRedoStack: [],
+    draftNotice: null,
+    draftPersistenceError: null,
+    undoDraft: () => moveDraftHistory("undo"),
+    redoDraft: () => moveDraftHistory("redo"),
     undoStack: [],
     redoStack: [],
     init: async () => {
@@ -410,14 +508,22 @@ export const useDesign = create<Store>((set, get) => {
       try {
         const status = await authStatus();
         const user = await currentUser();
+        if (user && !await prepareAccount(authUserSchema.parse(user))) return;
         set({ setupRequired: status.setup_required, authReady: true, user: user ? authUserSchema.parse(user) : null, connected: true });
-        if (!user) return;
+        if (!user) {
+          set({ project: null, projects: [], versions: [], operations: [], selected: null,
+            chat: [], hidden: [], undoStack: [], redoStack: [], optimization: null,
+            analysisRun: null, staticAnalysisRun: null, staticField: null });
+          return;
+        }
         const list = z.array(summarySchema).parse(await request("/projects"));
         set({ projects: list });
-        if (list[0]) {
-          const p = parseProject(await request(`/projects/${list[0].id}`));
+        const selectedProject = list.find((item) => item.id === get().pendingProjectId) ?? list[0];
+        if (selectedProject) {
+          const p = parseProject(await request(`/projects/${selectedProject.id}`));
           accept(p);
           await refresh(p);
+          recoverDraft(p);
           await attachTask(p.id);
           log(`已加载 ${p.name} · v${p.current_version}`);
         }
@@ -430,10 +536,13 @@ export const useDesign = create<Store>((set, get) => {
     },
     refreshProjects: async () => {
       set({ projects: z.array(summarySchema).parse(await request("/projects")) });
+      const project = get().project;
+      if (project) checkDraftAccess(project);
     },
     unloadProject: () => {
       const current = get();
-      if (current.busy || current.pendingChanges.length || ["queued", "running"].includes(current.taskStatus ?? "")) return false;
+      if (current.busy || current.pendingProjectId || ["queued", "running"].includes(current.taskStatus ?? "")) return false;
+      clearPending(false);
       set({ project: null, versions: [], operations: [], selected: null, hidden: [], optimization: null,
         analysisRun: null, staticAnalysisRun: null, staticField: null, chat: [], activeTaskId: null,
         activeTaskProjectId: null, taskStatus: null, taskStage: null, taskCancelRequested: false,
@@ -446,13 +555,16 @@ export const useDesign = create<Store>((set, get) => {
       set({ busy: get().setupRequired ? "创建管理员" : "登录", error: null });
       try {
         const user = authUserSchema.parse(await authenticate(username, password, get().setupRequired));
+        if (!await prepareAccount(user)) return;
         set({ user, setupRequired: false, authReady: true, connected: true });
         const list = z.array(summarySchema).parse(await request("/projects"));
         set({ projects: list });
-        if (list[0]) {
-          const p = parseProject(await request(`/projects/${list[0].id}`));
+        const selectedProject = list.find((item) => item.id === get().pendingProjectId) ?? list[0];
+        if (selectedProject) {
+          const p = parseProject(await request(`/projects/${selectedProject.id}`));
           accept(p);
           await refresh(p);
+          recoverDraft(p);
           await attachTask(p.id);
           log(`已加载 ${p.name} · v${p.current_version}`);
         }
@@ -463,12 +575,14 @@ export const useDesign = create<Store>((set, get) => {
       }
     },
     logout: async () => {
+      if (get().busy) return;
       if (!confirmDiscardPending()) return;
       try {
         await apiLogout();
       } catch (e) {
         fail(e);
       }
+      clearPending(false);
       set({ user: null, project: null, projects: [], versions: [], operations: [], selected: null, chat: [], optimization: null, analysisRun: null, staticAnalysisRun: null, staticField: null, pendingChanges: [], pendingProjectId: null, pendingBaseVersion: null, pendingIdempotencyKey: null, undoStack: [], redoStack: [], activeTaskId: null, activeTaskProjectId: null, taskStatus: null, taskStage: null, taskCancelRequested: false, taskPauseRequested: false });
     },
     newProject: async (name, templateId = "blank", requestText = "") => {
@@ -540,6 +654,7 @@ export const useDesign = create<Store>((set, get) => {
     },
     load: async (id) => {
       if (get().busy || !confirmDiscardPending()) return;
+      clearPending(false);
       set({ busy: "加载设计", error: null });
       try {
         const p = parseProject(await request(`/projects/${id}`));
@@ -552,6 +667,7 @@ export const useDesign = create<Store>((set, get) => {
           redoStack: [],
         });
         await refresh(p);
+        recoverDraft(p);
         await attachTask(p.id);
         log(`加载 ${p.name} · v${p.current_version}`);
       } catch (e) {
@@ -569,6 +685,10 @@ export const useDesign = create<Store>((set, get) => {
       })),
     dismiss: () => set({ error: null }),
     addDrawingAnnotation: async (annotation) => {
+      if (annotation.topology_origin) {
+        fail(new Error("新标注必须使用当前项目的目标，请重新选择。"));
+        return false;
+      }
       return (await get().tool("add_drawing_annotation", { annotation }, "添加图纸标注")) !== undefined;
     },
     deleteDrawingAnnotation: async (annotationId) => {
@@ -578,14 +698,15 @@ export const useDesign = create<Store>((set, get) => {
       const p = get().project;
       if (!p || get().busy) return;
       if (!canEdit(p.id)) return fail(new Error("当前项目角色只有查看权限"));
-      if (get().pendingChanges.length && ["generate_candidate", "compare_candidates", "apply_candidate", "run_manufacturing_checks"].includes(tool))
+      if (get().pendingProjectId && ["generate_candidate", "compare_candidates", "apply_candidate", "run_manufacturing_checks"].includes(tool))
         return fail(new Error("请先保存或放弃待保存修改，再运行方案搜索或检查"));
       if (tool === "apply_design_changes") {
         const changes = args.changes;
         if (!Array.isArray(changes)) return fail(new Error("批量修改格式无效"));
         return stageChanges(p, changes.map((change) => {
+          if (!change || typeof change !== "object") return change;
           const item = change as { tool?: unknown; arguments?: unknown };
-          return { tool: String(item.tool ?? ""), arguments: item.arguments as Record<string, unknown>, label };
+          return { tool: item.tool, arguments: item.arguments, label };
         }), label);
       }
       if (stagedTools.has(tool))
@@ -621,7 +742,7 @@ export const useDesign = create<Store>((set, get) => {
     savePendingChanges: async () => {
       const state = get(), p = state.project;
       if (!p || !state.pendingChanges.length || get().busy) return false;
-      if (!canEdit(p.id)) {
+      if (!canEdit(p.id) || state.draftUserId !== (state.user?.id ?? null)) {
         fail(new Error("当前项目角色只有查看权限"));
         return false;
       }
@@ -672,8 +793,8 @@ export const useDesign = create<Store>((set, get) => {
       }
     },
     discardPendingChanges: async () => {
-      const { project, pendingChanges, pendingProjectId } = get();
-      if (!pendingChanges.length) return;
+      const { project, pendingProjectId, busy } = get();
+      if (busy || !pendingProjectId) return;
       clearPending();
       set({ busy: "放弃未保存修改", error: null });
       if (project && project.id === pendingProjectId) {

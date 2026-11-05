@@ -10,6 +10,7 @@ import os
 import re
 import random
 import shutil
+import sys
 import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -20,8 +21,9 @@ from uuid import uuid4
 from pydantic import Field, ValidationError, model_validator
 
 from .artifact_files import file_record
-from .dynamics import AnalysisRun, DynamicsRequest, TrajectoryCheck, prepare_dynamics, run_chrono
-from .domain import MAX_STEP_IMPORT_BYTES, PARAMETERS, SOLID_ROOT_TYPES, AssemblyMate, Datum, DesignBrief, DrawingAnnotation, ExtractedRequirement, Feature, GeometryResult, Joint, MateSolveReport, ManufacturingRuleSet, ManufacturingSettings, Material, PartDefinition, PartInstance, Pose, Project, SheetMetalBendData, Sketch, Specification, StepImport, StrictModel, analyze_design_brief, brep_reference_id, default_project, invalidated_features, joint_topology, now
+from .domain import derived_edge_point
+from .dynamics import AnalysisRun, DynamicsRequest, TrajectoryCheck, _rotate, prepare_dynamics, run_chrono
+from .domain import MAX_STEP_IMPORT_BYTES, PARAMETERS, SOLID_ROOT_TYPES, AssemblyMate, Datum, DatumRecovery, DatumSourcePlane, DesignBrief, DrawingAnnotation, ExtractedRequirement, Feature, GeometryResult, Joint, MateSolveReport, ManufacturingRuleSet, ManufacturingSettings, Material, PartDefinition, PartInstance, Pose, Project, SheetMetalBendData, Sketch, SketchSolveReport, Specification, StepImport, StrictModel, TopologyOrigin, analyze_design_brief, brep_reference_id, default_project, invalidated_features, joint_topology, now
 from .materials import material_catalog
 from .project_document import MAX_PROJECT_DOCUMENT_BYTES, ProjectDocument
 from .rules import hard_failures, run_checks
@@ -29,6 +31,9 @@ from .static_analysis import (StaticAnalysisRequest, StaticAnalysisRun, prepare_
                               run_static as run_calculix, validate_static_request)
 from .static_loads import prepare_dynamic_static_loads
 from .store import DesignError, Store
+
+
+SKETCH_PREVIEW_TIMEOUT_SECONDS = 20
 
 
 def _json_sha256(value: Any) -> str:
@@ -103,7 +108,7 @@ class ExportArguments(StrictModel):
 
 
 class DesignChange(StrictModel):
-    tool: Literal["update_design_spec", "update_design_brief", "create_sketch", "update_sketch", "create_feature", "update_feature_parameters", "delete_feature", "recompute_model",
+    tool: Literal["update_design_spec", "update_design_brief", "create_sketch", "update_sketch", "delete_sketch", "create_feature", "update_feature_parameters", "delete_feature", "recompute_model",
                   "create_part_instance", "update_part_instance_pose", "delete_part_instance",
                   "update_part_manufacturing", "set_parameter_locks",
                   "create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint",
@@ -129,6 +134,10 @@ class CreateSketchArguments(StrictModel):
 
 class UpdateSketchArguments(StrictModel):
     sketch: Sketch
+
+
+class DeleteSketchArguments(StrictModel):
+    sketch_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
 
 
 class CreatePartInstanceArguments(StrictModel):
@@ -217,7 +226,7 @@ TOOL_ARGUMENTS = {
     "recompute_model": EmptyArguments, "apply_design_changes": ApplyDesignChangesArguments,
     "set_parameter_locks": SetParameterLocksArguments,
     "list_sketches": EmptyArguments, "create_sketch": CreateSketchArguments,
-    "update_sketch": UpdateSketchArguments,
+    "update_sketch": UpdateSketchArguments, "preview_sketch": CreateSketchArguments, "delete_sketch": DeleteSketchArguments,
     "list_assembly": EmptyArguments, "create_part_instance": CreatePartInstanceArguments,
     "update_part_instance_pose": UpdatePartInstancePoseArguments,
     "update_part_manufacturing": UpdatePartManufacturingArguments,
@@ -293,6 +302,7 @@ class DesignService:
         self.work_available = asyncio.Event()
         self.analysis_tasks: dict[str, asyncio.Task] = {}
         self.analysis_slot = asyncio.Semaphore(2)
+        self.sketch_preview_slot = asyncio.Semaphore(2)
 
     async def close(self):
         runs = list(self.analysis_tasks.items())
@@ -592,13 +602,21 @@ class DesignService:
             if not self.store.renew_task_lease(task_id, self.worker_id):
                 return
 
-    async def compute(self, project: Project, dirty: list[str], input_files: dict[str, Path] | None = None) -> tuple[Project, Path]:
+    async def compute(self, project: Project, dirty: list[str], input_files: dict[str, Path] | None = None,
+                      *, initialize_datum_sources: bool = False) -> tuple[Project, Path]:
         directory = self.store.artifacts / str(uuid4())
         directory.mkdir()
         payload = project.model_dump()
         payload["invalidated_feature_ids"] = dirty
+        if initialize_datum_sources:
+            payload["_initialize_datum_sources"] = True
         try:
             if not project.features and not project.step_imports:
+                for sketch in project.sketches:
+                    preview = await self._solve_sketch_preview(project, sketch)
+                    if preview["report"]["status"] in ("contradictory", "invalid_geometry"):
+                        raise DesignError("geometry_failure", "草图求解失败；已保留最近有效版本",
+                                          diagnostics=preview["report"]["diagnostics"])
                 project.geometry, project.checks, project.assembly = None, [], []
                 return Project.model_validate(project.model_dump()), directory
             for imported_file in project.step_imports:
@@ -632,15 +650,27 @@ class DesignService:
                 raise DesignError("stale_geometry", "CAD 协议或设计版本不一致", 500)
             try:
                 geometry = GeometryResult.model_validate(geometry).model_dump(exclude_none=True)
-            except ValidationError as exc:
+                reports = geometry["sketch_reports"]
+                for sketch in project.sketches:
+                    matching = [report for report in reports if report["sketch_id"] == sketch.sketch_id]
+                    if any(not item.driving for item in sketch.constraints) and len(matching) != 1:
+                        raise ValueError("Reference dimensions require exactly one current sketch report")
+                    for report in matching:
+                        self._validate_reference_dimensions(sketch, report)
+                if any(report["reference_dimensions"] and report["sketch_id"] not in {
+                        sketch.sketch_id for sketch in project.sketches} for report in reports):
+                    raise ValueError("Reference dimensions must belong to a current sketch")
+            except (ValidationError, ValueError) as exc:
                 raise DesignError("invalid_geometry_protocol", "CAD 结果未通过协议校验；已拒绝保存", 500) from exc
             if not geometry["exact"]["valid"] or geometry["exact"]["solid_count"] < 1:
                 raise DesignError("geometry_failure", "CAD 未产生合法精确实体")
             imported_nodes = geometry.pop("imported_nodes", [])
             imported_files = geometry.pop("imported_files", [])
+            datum_recoveries = geometry.pop("datum_recoveries", [])
             project.geometry = geometry
             self._sync_part_instances(project, geometry, imported_nodes)
-            self._rebind_topology_datums(project)
+            self._rebind_topology_datums(project, datum_recoveries)
+            self._rebind_topology_annotations(project)
             for record in imported_files:
                 imported = next((item for item in project.step_imports if item.import_id == record["import_id"]), None)
                 if imported is None:
@@ -798,6 +828,14 @@ class DesignService:
         project = document.project.model_copy(deep=True)
         definition_ids = {item.definition_id for item in project.part_definitions}
         instance_ids = {item.instance_id for item in project.instances}
+        for feature in project.features:
+            if (feature.topology_origin is None and (feature.parameters.get("edge_reference_id")
+                                                     or feature.parameters.get("face_reference_id"))):
+                # A selected edge can be consumed before the exported final B-rep exists.
+                feature.topology_origin = TopologyOrigin(project_id=project.id, design_version=project.current_version)
+        for annotation in project.drawing_annotations:
+            if annotation.brep_reference_id is not None and annotation.topology_origin is None:
+                annotation.topology_origin = TopologyOrigin(project_id=project.id, design_version=project.current_version)
         project.id, project.current_version, project.created_at = str(uuid4()), 1, now()
         project.ai_paused = True
         for record in project.step_imports:
@@ -814,7 +852,7 @@ class DesignService:
                 path.write_bytes(source)
                 input_files[record.file_name] = path
             project, directory = await self.compute(project, [feature.feature_id for feature in project.features],
-                                                    input_files=input_files)
+                                                    input_files=input_files, initialize_datum_sources=True)
             try:
                 if (definition_ids != {item.definition_id for item in project.part_definitions}
                         or instance_ids != {item.instance_id for item in project.instances}):
@@ -896,6 +934,7 @@ class DesignService:
         if history_extra:
             event.update(history_extra)
         project.history.append(event)
+        owns_directory = recompute or project.geometry is None
         if recompute:
             project, directory = await self.compute(project, dirty, input_files=input_files)
         else:
@@ -916,7 +955,8 @@ class DesignService:
                         references[(part["part_id"], old_reference_id)] = reference["reference_id"]
                 for annotation in project.drawing_annotations:
                     key = (annotation.brep_part_id, annotation.brep_reference_id)
-                    if annotation.brep_design_version == expected_version and key in references:
+                    if (annotation.topology_origin is None
+                            and annotation.brep_design_version == expected_version and key in references):
                         annotation.brep_design_version = project.current_version
                         annotation.brep_reference_id = references[key]
                 for definition in project.part_definitions:
@@ -929,7 +969,7 @@ class DesignService:
                             source.design_version = project.current_version
                             source.reference_id = rebound
                         else:
-                            reason = "来源 B-rep 面在新修订中无法唯一恢复，请重新选择基准面"
+                            reason = "来源 B-rep 在新修订中无法唯一恢复，请重新选择基准来源"
                             datum.status, datum.invalid_reason = "invalid", reason
                             self._invalidate_datum_joints(project, definition.definition_id, datum.datum_id, reason)
                 if isinstance(project.geometry.get("flat_pattern"), dict):
@@ -947,7 +987,7 @@ class DesignService:
                     check["design_version"] = project.current_version
                 directory = self.store.artifact_dir(project.id, expected_version)
         if actor_user_id and not self.store.can_write_project(project.id, actor_user_id):
-            if recompute:
+            if owns_directory:
                 shutil.rmtree(directory, ignore_errors=True)
             raise DesignError("permission_revoked", "项目写入权限已撤销；本次结果未提交", 403)
         try:
@@ -956,11 +996,13 @@ class DesignService:
                 task_context["task_id"], task_context["worker_id"], task_context["step_key"], task_context["result"])
             self.store.save(project, expected_version, directory, message, audit=audit, task_context=store_task_context)
         except Exception:
-            shutil.rmtree(directory, ignore_errors=True)
+            if owns_directory:
+                shutil.rmtree(directory, ignore_errors=True)
             raise
         return project
 
-    def _apply_change(self, project, tool, args, actor, ai_authorized_component_deletions=None):
+    def _apply_change(self, project, tool, args, actor, ai_authorized_component_deletions=None,
+                      reference_instances=None):
         changed = set()
         if tool == "update_design_spec":
             project.spec = Specification.model_validate(merge_patch(project.spec.model_dump(), args.patch))
@@ -1008,7 +1050,20 @@ class DesignService:
             if index is None:
                 raise DesignError("sketch_not_found", "指定草图不存在", 404)
             self._validate_sketch_datum(project, args.sketch)
-            project.sketches[index] = args.sketch.model_copy(update={"modified_at": now()})
+            project.sketches[index] = args.sketch.model_copy(update={
+                "created_at": project.sketches[index].created_at, "modified_at": now()})
+        elif tool == "delete_sketch":
+            if not any(sketch.sketch_id == args.sketch_id for sketch in project.sketches):
+                raise DesignError("sketch_not_found", "指定草图不存在", 404)
+            for feature in project.features:
+                parameters = feature.parameters
+                references = [parameters.get(name) for name in ("sketch_id", "profile_sketch_id", "path_sketch_id")]
+                references.extend(parameters.get("section_sketch_ids", []))
+                if args.sketch_id in references:
+                    raise DesignError("sketch_in_use", "草图仍被特征引用，请先删除引用特征", 409)
+            if any(item.sketch_id == args.sketch_id for item in project.drawing_annotations):
+                raise DesignError("sketch_in_use", "草图仍被图纸标注引用，请先删除引用标注", 409)
+            project.sketches = [sketch for sketch in project.sketches if sketch.sketch_id != args.sketch_id]
         elif tool == "set_parameter_locks":
             if actor != "user":
                 raise DesignError("confirmation_required", "只有用户可以锁定或解锁参数", 403)
@@ -1027,6 +1082,8 @@ class DesignService:
         elif tool == "add_drawing_annotation":
             if actor != "user":
                 raise DesignError("confirmation_required", "图纸标注只能由用户明确提供", 403)
+            if args.annotation.topology_origin is not None:
+                raise DesignError("invalid_brep_reference", "新标注必须选择当前项目来源，不能声明外部项目上下文", 422)
             if (args.annotation.brep_reference_id is not None
                     and args.annotation.brep_design_version != project.current_version):
                 raise DesignError("stale_brep_reference", "添加图纸定位标注必须使用当前设计修订中的 B-rep 引用", 409)
@@ -1037,7 +1094,18 @@ class DesignService:
                                   if item.get("reference_id") == args.annotation.brep_reference_id), None) if part else None
                 if (reference is None or reference.get("design_version") != project.current_version
                         or not reference.get("selectable")):
-                    raise DesignError("invalid_brep_reference", "图纸位置标注必须引用唯一可选的当前 B-rep 面/边", 422)
+                    raise DesignError("invalid_brep_reference", "图纸位置标注必须引用唯一可选的当前 B-rep 面/边/顶点", 422)
+                if reference.get("kind") == "vertex" and args.annotation.kind != "linear":
+                    raise DesignError("invalid_brep_reference", "顶点仅支持线性位置公差标注", 422)
+                if args.annotation.brep_point_role is not None and derived_edge_point(
+                        reference, args.annotation.brep_point_role, args.annotation.brep_endpoint_source_key) is None:
+                    raise DesignError("invalid_brep_reference", "派生点必须引用唯一父边及明确的端点或圆心身份", 422)
+                if reference.get("source_status") == "ambiguous":
+                    raise DesignError("ambiguous_brep_source", "该拓扑的生成来源已分裂或合并，不能建立新的关联标注", 422)
+                key = self._proven_source_key(reference)
+                if args.annotation.brep_source_key and args.annotation.brep_source_key != key:
+                    raise DesignError("invalid_brep_reference", "图纸来源身份与选定拓扑不一致", 422)
+                args.annotation.brep_source_key = key
             if any(item.annotation_id == args.annotation.annotation_id for item in project.drawing_annotations):
                 raise DesignError("annotation_exists", "该图纸标注 ID 已存在", 409)
             project.drawing_annotations.append(args.annotation)
@@ -1085,7 +1153,7 @@ class DesignService:
         elif tool in ("create_part_instance", "update_part_instance_pose", "delete_part_instance"):
             self._apply_part_instance_change(project, tool, args, actor)
         elif tool in MECHANISM_WRITES:
-            self._apply_mechanism_change(project, tool, args, actor)
+            self._apply_mechanism_change(project, tool, args, actor, reference_instances=reference_instances)
         return changed
 
     @staticmethod
@@ -1099,6 +1167,53 @@ class DesignService:
             raise DesignError("invalid_sketch_datum", "局部草图平面不存在或已失效，请重新选择基准面", 409)
         if datum.topology_source is not None and datum.topology_source.design_version != project.current_version:
             raise DesignError("stale_sketch_datum", "局部草图平面的 B-rep 来源属于旧修订，请重新选择基准面", 409)
+
+    @staticmethod
+    def _validate_reference_dimensions(sketch, report):
+        expected = {item.constraint_id: item.kind for item in sketch.constraints if not item.driving}
+        if expected and report["constraint_count"] != len(sketch.constraints):
+            raise ValueError("Reference dimension report count must match the current sketch")
+        if report["status"] in ("contradictory", "invalid_geometry"):
+            expected = {}
+        measured = report["reference_dimensions"]
+        actual = {item["constraint_id"]: item["kind"] for item in measured}
+        if len(actual) != len(measured) or actual != expected:
+            raise ValueError("Reference dimension results must match the current source IDs and kinds")
+
+    async def _solve_sketch_preview(self, project, sketch):
+        if self.sketch_preview_slot.locked():
+            raise DesignError("sketch_preview_busy", "草图求解正在运行，请稍后重试", 429)
+        datum = next((datum for definition in project.part_definitions
+                      if definition.definition_id == sketch.datum_definition_id
+                      for datum in definition.datums if datum.datum_id == sketch.datum_id), None)
+        payload = {"sketch": sketch.model_dump(), "source_version": project.current_version,
+                   "datum": datum.model_dump() if datum else None}
+        async with self.sketch_preview_slot:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "app.sketch_solver", cwd=Path(__file__).resolve().parents[1],
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            try:
+                output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload, allow_nan=False).encode()),
+                                                    timeout=SKETCH_PREVIEW_TIMEOUT_SECONDS)
+                if process.returncode:
+                    raise DesignError("sketch_preview_failed", "草图预览进程失败；项目未修改", 422)
+                result = json.loads(output)
+                report = SketchSolveReport.model_validate(result["report"]).model_dump()
+                if (type(result.get("source_version")) is not int or result["source_version"] != project.current_version
+                        or report["sketch_id"] != sketch.sketch_id or report["entity_count"] != len(sketch.entities)
+                        or report["constraint_count"] != len(sketch.constraints)):
+                    raise ValueError("Sketch preview does not match its current source")
+                self._validate_reference_dimensions(sketch, report)
+                result["report"] = report
+                return result
+            except asyncio.TimeoutError:
+                raise DesignError("sketch_preview_timeout", "草图预览超时；项目未修改", 422) from None
+            except (ValueError, TypeError, KeyError, UnicodeDecodeError):
+                raise DesignError("sketch_preview_failed", "草图预览进程输出无效；项目未修改", 422) from None
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
 
     @classmethod
     def _validate_feature_sketch_datums(cls, project, feature):
@@ -1120,6 +1235,57 @@ class DesignService:
                 raise DesignError("sketch_datum_target_mismatch", "使用局部基准面的特征必须归属同一零件定义", 422)
 
     @staticmethod
+    def _proven_source_key(reference):
+        keys = reference.get("source_keys", [])
+        return keys[0] if reference.get("source_status") == "unique" and len(keys) == 1 else None
+
+    @staticmethod
+    def _datum_source_frame(project, definition, part, reference, reference_instances=None):
+        instances = {item.instance_id: item for item in (
+            project.instances if reference_instances is None else reference_instances)}
+        instance = instances.get(part["part_id"])
+        normal = reference.get("normal")
+        if (instance is None or instance.definition_id != definition.definition_id
+                or reference.get("kind") not in ("vertex", "edge") and not normal):
+            raise DesignError("invalid_datum_reference", "基准来源的零件局部坐标无法确定", 422)
+        chain, seen = [], set()
+        current = instance
+        while current is not None:
+            if current.instance_id in seen:
+                raise DesignError("invalid_datum_reference", "基准来源实例层级存在循环", 422)
+            seen.add(current.instance_id)
+            chain.append(current)
+            if definition.source_part_id is not None or current.parent_instance_id is None:
+                break
+            current = instances.get(current.parent_instance_id)
+            if current is None:
+                raise DesignError("invalid_datum_reference", "基准来源实例缺少父级", 422)
+        point, normal = list(reference["point_mm"]), list(normal) if normal else None
+        pivot = [0, 0, 0]
+        if definition.source_part_id is not None:
+            if part.get("local_bbox") is None:
+                raise DesignError("invalid_datum_reference", "基准来源零件缺少局部包围盒", 422)
+            pivot = part["local_bbox"]["min"]
+            point = [value - pivot[axis] for axis, value in enumerate(point)]
+        for item in reversed(chain):
+            x, y, z, w = item.pose.rotation_xyzw
+            inverse = [-x, -y, -z, w]
+            point = _rotate(inverse, [value - item.pose.translation_mm[axis] for axis, value in enumerate(point)])
+            if normal is not None:
+                normal = _rotate(inverse, normal)
+        point = [value + pivot[axis] for axis, value in enumerate(point)]
+        return point, normal
+
+    @classmethod
+    def _datum_source_plane(cls, project, definition, part, reference, reference_instances=None):
+        point, normal = cls._datum_source_frame(project, definition, part, reference, reference_instances)
+        length = math.hypot(*normal)
+        if length <= 1e-12:
+            raise DesignError("invalid_datum_reference", "基准来源平面法向无效", 422)
+        normal = [value / length for value in normal]
+        return DatumSourcePlane(normal=normal, offset_mm=sum(a * b for a, b in zip(normal, point)))
+
+    @staticmethod
     def _validate_feature_topology(project, feature, existing=None):
         parameters = feature.parameters
         binding = None
@@ -1132,12 +1298,14 @@ class DesignService:
             binding = ("face", parameters["face_reference_id"], parameters["face_fingerprint"],
                        parameters["face_part_id"], parameters["face_topology_design_version"])
         if binding is None:
+            feature.topology_origin = None
             return
         kind, reference_id, fingerprint, part_id, version = binding
         fields = ("edge_reference_id", "edge_fingerprint", "edge_part_id", "topology_design_version") if kind == "edge" else (
             "face_reference_id", "face_fingerprint", "face_part_id", "face_topology_design_version")
+        fields += (f"{kind}_source_key",)
         if (existing is not None and existing.type == feature.type and all(
-                existing.parameters[key] == parameters[key] for key in fields)):
+                existing.parameters.get(key) == parameters.get(key) for key in fields)):
             return
         geometry = project.geometry or {}
         stale_code, invalid_code = f"stale_{kind}_reference", f"invalid_{kind}_reference"
@@ -1155,6 +1323,13 @@ class DesignService:
                 or definition is None or definition.source_part_id != parameters["target_feature_id"]
                 or parameters["target_feature_id"] not in feature.depends_on):
             raise DesignError(invalid_code, f"选定{kind}必须是目标零件当前版本中唯一可选的 B-rep 拓扑", 422)
+        if reference.get("source_status") == "ambiguous":
+            raise DesignError("ambiguous_brep_source", "该面/边的生成来源已分裂或合并，不能建立新的关联特征", 422)
+        key = DesignService._proven_source_key(reference) or ""
+        if parameters.get(f"{kind}_source_key") and parameters[f"{kind}_source_key"] != key:
+            raise DesignError(invalid_code, "来源身份与选定拓扑不一致", 422)
+        parameters[f"{kind}_source_key"] = key
+        feature.topology_origin = None
 
     @staticmethod
     def _invalidate_datum_joints(project, definition_id, datum_id, reason):
@@ -1176,9 +1351,12 @@ class DesignService:
                 mate.status, mate.invalid_reason = "invalid", reason
 
     @classmethod
-    def _rebind_topology_datums(cls, project):
+    def _rebind_topology_datums(cls, project, recoveries):
         parts = {item.get("part_id"): item for item in (project.geometry or {}).get("parts", [])}
         instances = {item.instance_id: item for item in project.instances}
+        recovered = {(item["definition_id"], item["datum_id"]): item for item in recoveries}
+        if len(recovered) != len(recoveries):
+            raise DesignError("invalid_geometry_protocol", "CAD 返回了重复的基准恢复结果", 500)
         for definition in project.part_definitions:
             for datum in definition.datums:
                 source = datum.topology_source
@@ -1186,27 +1364,119 @@ class DesignService:
                     continue
                 part = parts.get(source.part_id)
                 instance = instances.get(source.part_id)
-                matches = [reference for reference in (part or {}).get("topology_refs", [])
-                           if reference.get("kind") == "face" and reference.get("fingerprint") == source.fingerprint
-                           and reference.get("selectable")]
-                if (instance is None or instance.definition_id != definition.definition_id
-                        or (project.geometry or {}).get("design_version") != project.current_version
-                        or len(matches) != 1):
-                    reason = "来源 B-rep 面在新修订中无法唯一恢复，请重新选择基准面"
-                    datum.status, datum.invalid_reason = "invalid", reason
-                    cls._invalidate_datum_joints(project, definition.definition_id, datum.datum_id, reason)
-                    for sketch in project.sketches:
-                        if sketch.datum_definition_id == definition.definition_id and sketch.datum_id == datum.datum_id:
-                            report = next((item for item in project.geometry.get("sketch_reports", [])
-                                           if item.get("sketch_id") == sketch.sketch_id), None)
-                            if report is not None and reason not in report["diagnostics"]:
-                                report["diagnostics"].append(reason)
+                references = [item for item in (part or {}).get("topology_refs", []) if item.get("kind") == source.kind]
+                recovery = recovered.get((definition.definition_id, datum.datum_id))
+                recovery_reason = ""
+                if source.source_key:
+                    matches = [item for item in references if source.source_key in item.get("source_keys", [])]
+                    status = "missing" if not matches else "ambiguous"
+                    valid = (len(matches) == 1 and cls._proven_source_key(matches[0]) == source.source_key
+                             and recovery is not None and recovery.get("source_key") == source.source_key
+                             and recovery.get("status") == "unique" and recovery.get("pose") is not None
+                             and recovery.get("source_plane" if source.kind == "face" else "source_point_mm") is not None)
+                    if matches and not recovery:
+                        status = "untracked"
+                    elif (len(matches) == 1 and cls._proven_source_key(matches[0]) == source.source_key
+                          and recovery is not None and recovery.get("source_key") == source.source_key
+                          and recovery.get("status") in ("missing", "ambiguous")):
+                        status = recovery["status"]
+                        if recovery.get("reason"):
+                            recovery_reason = f"（{recovery['reason']}）"
+                elif source.kind == "face":
+                    matches = [item for item in references if item.get("fingerprint") == source.fingerprint]
+                    status = "missing" if not matches else "ambiguous"
+                    valid = len(matches) == 1
+                else:
+                    matches, status, valid = [], "untracked", False
+                edge_point = (derived_edge_point(matches[0], source.point_role, source.endpoint_source_key)
+                              if valid and source.kind == "edge" else None)
+                valid = (valid and matches[0].get("selectable")
+                         and (edge_point is not None if source.kind == "edge" else
+                              matches[0].get("geometry_type") == ("PLANE" if source.kind == "face" else "VERTEX"))
+                         and instance is not None and instance.definition_id == definition.definition_id
+                         and project.geometry.get("design_version") == project.current_version)
+                if not valid:
+                    sketches = [item.sketch_id for item in project.sketches
+                                if item.datum_definition_id == definition.definition_id and item.datum_id == datum.datum_id]
+                    features = [item.feature_id for item in project.features if any(
+                        item.parameters.get(key) in sketches for key in ("sketch_id", "profile_sketch_id", "path_sketch_id"))
+                        or any(key in sketches for key in item.parameters.get("section_sketch_ids", []))
+                        or (definition.source_part_id in item.depends_on and any(
+                            item.parameters.get(key) == datum.datum_id
+                            for key in ("datum_id", "axis_datum_id", "neutral_plane_datum_id")))]
+                    instance_ids = {item.instance_id for item in project.instances if item.definition_id == definition.definition_id}
+                    affected = [f"sketch:{key}" for key in sketches] + [f"feature:{key}" for key in features]
+                    for kind, items, id_field in (("joint", project.joints, "joint_id"), ("mate", project.mates, "mate_id")):
+                        affected.extend(f"{kind}:{getattr(item, id_field)}" for item in items if
+                            (item.parent_instance_id in instance_ids and item.parent_datum_id == datum.datum_id)
+                            or (item.child_instance_id in instance_ids and item.child_datum_id == datum.datum_id))
+                    label = "面" if source.kind == "face" else "顶点" if source.kind == "vertex" else "边派生点"
+                    reason = f"datum:{datum.datum_id} {status}：来源{label}无法唯一恢复{recovery_reason}，请重新选择；影响：{', '.join(affected) or '无几何消费者'}"
+                    # shortcut: untracked roots retain frozen-pose geometry with an invalid datum until provenance is available.
+                    if features and source.source_key:
+                        raise DesignError("geometry_failure", "基准来源失效，已保留上一有效版本", diagnostics=[reason])
+                    datum.status, datum.invalid_reason = "invalid", reason[:1000]
+                    cls._invalidate_datum_joints(project, definition.definition_id, datum.datum_id, datum.invalid_reason)
+                    project.geometry["diagnostics"].append(reason)
+                    for report in project.geometry.get("sketch_reports", []):
+                        if report.get("sketch_id") in sketches:
+                            report["diagnostics"].append(reason)
                     continue
                 source.reference_id = matches[0]["reference_id"]
+                source.fingerprint = matches[0]["fingerprint"]
                 source.design_version = project.current_version
+                if source.source_key:
+                    if source.kind == "face":
+                        plane = DatumSourcePlane.model_validate(recovery["source_plane"])
+                        actual = cls._datum_source_plane(project, definition, part, matches[0])
+                        # Preview coordinates have six decimals; their plane error grows with distance from the origin.
+                        extent = max(math.hypot(*corner) for corner in (part.get("local_bbox") or part["bbox"]).values())
+                        tolerance = 1e-5 + 2e-6 * (math.hypot(*matches[0]["point_mm"]) + extent)
+                        if (math.dist(plane.normal, actual.normal) > 2e-6
+                                or abs(plane.offset_mm - actual.offset_mm) > tolerance):
+                            raise DesignError("invalid_geometry_protocol", "CAD 基准恢复平面与最终来源面不一致", 500)
+                        source.source_plane = plane
+                    else:
+                        point = DatumRecovery.model_validate(recovery).source_point_mm
+                        point_reference = ({**matches[0], "point_mm": edge_point["point_mm"], "normal": None}
+                                           if edge_point is not None else matches[0])
+                        actual, _ = cls._datum_source_frame(project, definition, part, point_reference)
+                        if math.dist(point, actual) > 1e-5:
+                            raise DesignError("invalid_geometry_protocol", "CAD 基准恢复点与最终来源点不一致", 500)
+                        source.source_point_mm = point
+                    datum.pose = Pose.model_validate(recovery["pose"])
+                    if recovery.get("reason"):
+                        project.geometry["diagnostics"].append(f"datum:{datum.datum_id}：{recovery['reason']}")
+                else:
+                    if source.kind == "face":
+                        source.source_plane = cls._datum_source_plane(project, definition, part, matches[0])
+                    else:
+                        source.source_point_mm = cls._datum_source_frame(project, definition, part, matches[0])[0]
 
     @classmethod
-    def _apply_mechanism_change(cls, project, tool, args, actor):
+    def _rebind_topology_annotations(cls, project):
+        parts = {item["part_id"]: item for item in project.geometry.get("parts", [])}
+        for annotation in project.drawing_annotations:
+            if not annotation.brep_source_key:
+                continue
+            matches = [item for item in parts.get(annotation.brep_part_id, {}).get("topology_refs", [])
+                       if annotation.brep_source_key in item.get("source_keys", [])]
+            point_valid = (annotation.brep_point_role is None or len(matches) == 1 and derived_edge_point(
+                matches[0], annotation.brep_point_role, annotation.brep_endpoint_source_key) is not None)
+            if (len(matches) == 1 and matches[0].get("selectable") and point_valid
+                    and cls._proven_source_key(matches[0]) == annotation.brep_source_key):
+                annotation.brep_reference_id = matches[0]["reference_id"]
+                annotation.brep_design_version = project.current_version
+                annotation.topology_origin = None
+            else:
+                status = "ambiguous" if matches else "missing"
+                origin = annotation.topology_origin
+                source = f"；来源项目 {origin.project_id} v{annotation.brep_design_version}" if origin else ""
+                project.geometry["diagnostics"].append(
+                    f"annotation:{annotation.annotation_id} {status}：图纸来源无法唯一恢复，保留旧修订索引，请重新选择{source}")
+
+    @classmethod
+    def _apply_mechanism_change(cls, project, tool, args, actor, reference_instances=None):
         if tool in ("create_datum", "update_datum", "delete_datum"):
             definition = next((item for item in project.part_definitions if item.definition_id == args.definition_id), None)
             if definition is None:
@@ -1215,6 +1485,50 @@ class DesignService:
                 raise DesignError("part_geometry_missing", "基准只能属于有实体的零件", 409)
             datum_id = args.datum.datum_id if hasattr(args, "datum") else args.datum_id
             existing = next((item for item in definition.datums if item.datum_id == datum_id), None)
+            if tool in ("create_datum", "update_datum") and args.datum.topology_source is not None:
+                source = args.datum.topology_source
+                part = next((item for item in (project.geometry or {}).get("parts", [])
+                             if item.get("part_id") == source.part_id), None)
+                reference = next((item for item in (part or {}).get("topology_refs", [])
+                                  if item.get("reference_id") == source.reference_id), None)
+                if (source.design_version != project.current_version or reference is None
+                        or (project.geometry or {}).get("design_version") != project.current_version
+                        or reference.get("design_version") != project.current_version
+                        or reference.get("fingerprint") != source.fingerprint or not reference.get("selectable")
+                        or reference.get("kind") != source.kind
+                        or source.kind != "edge" and reference.get("geometry_type") != (
+                            "PLANE" if source.kind == "face" else "VERTEX")):
+                    raise DesignError("invalid_datum_reference", "基准必须引用当前版本唯一可选的对应平面或顶点", 422)
+                if reference.get("source_status") == "ambiguous":
+                    raise DesignError("ambiguous_brep_source", "选定拓扑已有分裂或合并的歧义来源，请重新选择", 422)
+                key = cls._proven_source_key(reference)
+                if source.kind in ("vertex", "edge") and key is None:
+                    previous = existing.topology_source if existing is not None else None
+                    same_binding = (source.kind == "vertex" and tool == "update_datum"
+                                    and previous is not None and existing.status == "valid"
+                                    and previous.kind == source.kind and previous.part_id == source.part_id
+                                    and previous.reference_id == source.reference_id
+                                    and previous.fingerprint == source.fingerprint
+                                    and previous.design_version == source.design_version
+                                    and previous.source_key == source.source_key)
+                    if not same_binding:
+                        raise DesignError("untracked_brep_source", "关联点基准必须引用有唯一来源身份的真实顶点", 422)
+                if source.source_key and source.source_key != key:
+                    raise DesignError("invalid_datum_reference", "基准来源身份与选定拓扑不一致", 422)
+                if source.kind == "edge" and existing is not None and existing.status != "valid" and not source.source_key:
+                    raise DesignError("invalid_datum_reference", "恢复失效派生点必须明确重选当前来源身份", 422)
+                source.source_key = key
+                if source.kind == "edge":
+                    point = derived_edge_point(reference, source.point_role, source.endpoint_source_key)
+                    if point is None:
+                        raise DesignError("invalid_datum_reference", "派生点必须有唯一父边及明确的端点或圆心身份", 422)
+                    reference = {**reference, "point_mm": point["point_mm"], "normal": None}
+                if source.kind == "face":
+                    source.source_plane = cls._datum_source_plane(
+                        project, definition, part, reference, reference_instances=reference_instances)
+                else:
+                    source.source_point_mm = cls._datum_source_frame(
+                        project, definition, part, reference, reference_instances=reference_instances)[0]
             if tool == "create_datum":
                 if args.datum.status != "valid":
                     raise DesignError("invalid_datum", "新建基准必须有效", 422)
@@ -1405,9 +1719,12 @@ class DesignService:
                 raise DesignError("version_conflict", "设计已被其他操作修改，请加载最新版本", 409,
                                   current_version=project.current_version)
             changed = set()
+            # Selections belong to the saved geometry, even if an earlier command moves its instance.
+            reference_instances = [item.model_copy(deep=True) for item in project.instances]
             for tool, change_args in parsed:
                 changed.update(self._apply_change(project, tool, change_args, actor,
-                                                  ai_authorized_component_deletions))
+                                                  ai_authorized_component_deletions,
+                                                  reference_instances=reference_instances))
             if actor == "user":
                 project.ai_paused = True
             recompute = not all(tool in NO_RECOMPUTE_WRITES for tool, _ in parsed)
@@ -1468,11 +1785,7 @@ class DesignService:
 
     async def add_drawing_annotation(self, project_id, expected_version, annotation, actor_user_id=None):
         project = self.store.assert_version(project_id, expected_version)
-        if annotation.brep_reference_id is not None and annotation.brep_design_version != expected_version:
-            raise DesignError("stale_brep_reference", "添加图纸定位标注必须使用当前设计修订中的 B-rep 引用", 409)
-        if any(item.annotation_id == annotation.annotation_id for item in project.drawing_annotations):
-            raise DesignError("annotation_exists", "该图纸标注 ID 已存在", 409)
-        project.drawing_annotations.append(annotation)
+        self._apply_change(project, "add_drawing_annotation", AddDrawingAnnotationArguments(annotation=annotation), "user")
         project.ai_paused = True
         try:
             project = Project.model_validate(project.model_dump())
@@ -1702,6 +2015,16 @@ class DesignService:
                 return read_result([f.model_dump() for f in project.features])
             if tool == "list_sketches":
                 return read_result([sketch.model_dump() for sketch in project.sketches])
+            if tool == "preview_sketch":
+                self._validate_sketch_datum(project, args.sketch)
+                sketches = [item for item in project.sketches if item.sketch_id != args.sketch.sketch_id] + [args.sketch]
+                if len(sketches) > 100 or sum(len(item.entities) for item in sketches) > 512 or sum(len(item.constraints) for item in sketches) > 1024:
+                    raise DesignError("sketch_budget", "草图超出项目求解预算", 422)
+                result = await self._solve_sketch_preview(project, args.sketch)
+                project = self.store.assert_version(project_id, expected_version)
+                if actor_user_id and not self.store.can_write_project(project_id, actor_user_id):
+                    raise DesignError("permission_revoked", "项目写入权限已撤销", 403)
+                return project, result
             if tool == "list_assembly":
                 return read_result({"part_definitions": [part.model_dump() for part in project.part_definitions],
                                     "instances": [instance.model_dump() for instance in project.instances],
@@ -1751,20 +2074,8 @@ class DesignService:
                     "求解装配配合" if solved else f"记录配合求解状态：{report.status}",
                     recompute=solved, actor_user_id=actor_user_id, task_context=commit_context)
                 return project, report.model_dump(mode="json")
-            if tool == "create_sketch":
-                sketch = args.sketch
-                if any(item.sketch_id == sketch.sketch_id for item in project.sketches):
-                    raise DesignError("sketch_exists", "草图标识已存在", 409)
-                self._validate_sketch_datum(project, sketch)
-                project.sketches.append(sketch)
-            elif tool == "update_sketch":
-                sketch = args.sketch
-                index = next((i for i, item in enumerate(project.sketches) if item.sketch_id == sketch.sketch_id), None)
-                if index is None:
-                    raise DesignError("sketch_not_found", "指定草图不存在", 404)
-                self._validate_sketch_datum(project, sketch)
-                project.sketches[index] = sketch.model_copy(update={"modified_at": now()})
             if tool in ("create_sketch", "update_sketch"):
+                self._apply_change(project, tool, args, actor)
                 project = Project.model_validate(project.model_dump())
                 if actor == "user":
                     project.ai_paused = True
@@ -1827,7 +2138,8 @@ class DesignService:
             return project, result
         except Exception as exc:
             message = exc.message if isinstance(exc, DesignError) else "参数校验或内部计算失败，当前版本保持不变"
-            self.store.log(project_id, actor, tool, expected_version, "failed", message)
+            if tool != "preview_sketch":
+                self.store.log(project_id, actor, tool, expected_version, "failed", message)
             raise
 
     async def restore(self, project_id, expected_version, version, actor_user_id=None):

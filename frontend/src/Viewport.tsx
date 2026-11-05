@@ -3,9 +3,10 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { Box, Layers3, MousePointer2, Plus, RotateCcw } from "lucide-react";
 import { useDesign } from "./store";
-import type { BrepReference, Feature, Geometry, Pose, StaticField } from "./schema";
+import type { BrepReference, DerivedEdgePoint, Feature, Geometry, Pose, StaticField } from "./schema";
 import { createSectionCap } from "./section-cap";
 import { featureTriangleIndices, isSelectedPartInstance } from "./featureHighlight";
+import { pickTopologyVertex } from "./topologyPicking";
 const emptyIds: string[] = [];
 export type ViewOptions = {
   projection: "orthographic" | "perspective";
@@ -24,6 +25,7 @@ export type TopologySelection = {
   partId: string;
   partName: string;
   reference: BrepReference;
+  edgePoint?: DerivedEdgePoint;
 };
 export default function Viewport({
   view,
@@ -71,10 +73,19 @@ export default function Viewport({
   } | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [selectedTopology, setSelectedTopology] = useState<TopologySelection | null>(null);
+  const [topologyDetailsOpen, setTopologyDetailsOpen] = useState(true);
+  useEffect(() => { setTopologyDetailsOpen(true); }, [selectedTopology?.reference.reference_id, topologySelectionMode]);
   useEffect(() => {
     setSelectedTopology(null);
     onTopologySelect?.(null);
   }, [project?.id, geometry?.design_version]);
+  useEffect(() => {
+    const part = geometry?.parts.find((item) => item.part_id === selectedTopology?.partId);
+    if (selectedTopology && (!part || hiddenParts.has(part.part_id) || part.feature_ids.some((id) => hiddenParts.has(id)))) {
+      setSelectedTopology(null);
+      onTopologySelect?.(null);
+    }
+  }, [hidden, geometry, selectedTopology]);
   useEffect(() => {
     if (!container.current || !geometry) return;
     const host = container.current;
@@ -178,6 +189,8 @@ export default function Viewport({
     }
     const meshes: THREE.Mesh[] = [];
     const topologyEdges: THREE.LineSegments[] = [];
+    const topologyPoints: THREE.Points[] = [];
+    const sectionCaps: THREE.Mesh[] = [];
     const selectedPartId = selected;
     const visibleStaticField: StaticField | null = !preview && staticField && staticRun?.status === "completed"
       && staticRun.design_version === geometry.design_version && staticField.design_version === geometry.design_version
@@ -194,12 +207,13 @@ export default function Viewport({
       }));
       cap.position.copy(position);
       scene.add(cap);
+      sectionCaps.push(cap);
       cap.add(new THREE.LineSegments(new THREE.EdgesGeometry(capGeometry, 1), new THREE.LineBasicMaterial({
         color: 0x526b7c, transparent: true, opacity: 0.85,
       })));
     };
     for (const part of geometry.parts) {
-      if (part.feature_ids.some((id) => hiddenParts.has(id))) continue;
+      if (hiddenParts.has(part.part_id) || part.feature_ids.some((id) => hiddenParts.has(id))) continue;
       if (visibleStaticField?.instance_id === part.part_id) continue;
       const selectedPart = isSelectedPartInstance(selectedId, part.part_id)
         || (part.part_id === selectedPartId
@@ -290,6 +304,41 @@ export default function Viewport({
         edgeOverlay.userData.referenceIndices = part.mesh.edge_reference_indices;
         scene.add(edgeOverlay);
         topologyEdges.push(edgeOverlay);
+      }
+      if (topologySelectionMode) {
+        const references = part.topology_refs.map((reference, index) => ({ reference, index }))
+          .filter(({ reference }) => reference.kind === "vertex");
+        if (references.length) {
+          const pointGeometry = new THREE.BufferGeometry();
+          pointGeometry.setAttribute("position", new THREE.Float32BufferAttribute(
+            references.flatMap(({ reference }) => reference.point_mm), 3));
+          pointGeometry.setAttribute("color", new THREE.Float32BufferAttribute(references.flatMap(({ reference }) => {
+            const selected = selectedTopology?.partId === part.part_id
+              && selectedTopology.reference.reference_id === reference.reference_id;
+            return new THREE.Color(selected ? 0xff8124 : 0x426d89).toArray();
+          }), 3));
+          const pointOverlay = new THREE.Points(pointGeometry, new THREE.PointsMaterial({
+            size: 7, sizeAttenuation: false, vertexColors: true, depthWrite: false,
+            clippingPlanes: view.clip ? [plane] : [],
+          }));
+          pointOverlay.position.copy(mesh.position);
+          pointOverlay.userData.partId = part.part_id;
+          pointOverlay.userData.referenceIndices = references.map(({ index }) => index);
+          scene.add(pointOverlay);
+          topologyPoints.push(pointOverlay);
+        }
+      }
+      if (topologySelectionMode && selectedTopology?.partId === part.part_id && selectedTopology.edgePoint) {
+        const markerGeometry = new THREE.BufferGeometry();
+        markerGeometry.setAttribute("position", new THREE.Float32BufferAttribute(selectedTopology.edgePoint.point_mm, 3));
+        const marker = new THREE.Points(markerGeometry, new THREE.PointsMaterial({
+          color: 0xff8124, size: 11, sizeAttenuation: false, depthWrite: false, depthTest: false, transparent: true,
+          clippingPlanes: view.clip ? [plane] : [],
+        }));
+        marker.position.copy(mesh.position);
+        // Keep the selected mathematical point above coplanar feature highlights.
+        marker.renderOrder = 4;
+        scene.add(marker);
       }
       if (view.bbox || (selectedPart || selectedFeature) && !selectedFeatureBound) {
         const box = new THREE.Box3(
@@ -416,6 +465,19 @@ export default function Viewport({
       rayFor(event);
       if (topologySelectionMode) {
         const visible = (hit: THREE.Intersection) => !view.clip || plane.distanceToPoint(hit.point) >= 0;
+        const rect = renderer.domElement.getBoundingClientRect();
+        const pointHit = pickTopologyVertex(topologyPoints, [...meshes, ...sectionCaps], camera, pointer, rect.width, rect.height,
+          view.clip ? plane : undefined);
+        if (pointHit) {
+          const part = geometry.parts.find((item) => item.part_id === pointHit.object.userData.partId);
+          const reference = part?.topology_refs[pointHit.referenceIndex];
+          const selection = reference && part ? {
+            designVersion: geometry.design_version, partId: part.part_id, partName: part.name, reference,
+          } : null;
+          setSelectedTopology(selection);
+          onTopologySelect?.(selection);
+          return;
+        }
         const edgeHit = raycaster.intersectObjects(topologyEdges, false).find(visible);
         if (edgeHit) {
           const edgeObject = edgeHit.object as THREE.LineSegments;
@@ -476,7 +538,7 @@ export default function Viewport({
       scene.traverse((object) => {
         if (
           object instanceof THREE.Mesh ||
-          object instanceof THREE.LineSegments
+          object instanceof THREE.LineSegments || object instanceof THREE.Points
         ) {
           object.geometry.dispose();
           const mats = Array.isArray(object.material)
@@ -495,7 +557,7 @@ export default function Viewport({
     };
   // The raw ID distinguishes a feature from its instance when both share the same normalized ID.
   }, [geometry, selected, selectedId, hidden, select, view, features, preview, transformMode, project, topologySelectionMode,
-    staticField, staticRun?.status, staticRun?.design_version]);
+    staticField, staticRun?.status, staticRun?.design_version, selectedTopology]);
   const dims = geometry?.bounding_box.max.map(
     (n, i) => n - geometry.bounding_box.min[i],
   );
@@ -526,16 +588,43 @@ export default function Viewport({
       </div>
       {topologySelectionMode && !preview && (
         <div className="topology-selection-panel" role="status" aria-live="polite">
-          <strong>面 / 边定位 · v{geometry?.design_version ?? "—"}</strong>
+          <div className="topology-selection-heading"><strong>面 / 边 / 顶点定位 · v{geometry?.design_version ?? "—"}</strong>
+            <button type="button" className="text-button" aria-expanded={topologyDetailsOpen}
+              onClick={() => setTopologyDetailsOpen((open) => !open)}>{topologyDetailsOpen ? "收起定位详情" : "展开定位详情"}</button>
+          </div>
+          {!topologyDetailsOpen && selectedTopology && <span>
+            {selectedTopology.edgePoint ? selectedTopology.edgePoint.point_role === "center" ? "派生圆心" : "派生端点" : "参考点"}：{(selectedTopology.edgePoint?.point_mm ?? selectedTopology.reference.point_mm).map((value) => value.toFixed(3)).join(", ")} mm
+          </span>}
+          {topologyDetailsOpen && <>
           {selectedTopology ? <>
-            <span>{selectedTopology.partName} · {selectedTopology.reference.kind === "face" ? "面" : "边"} · {selectedTopology.reference.geometry_type}</span>
-            <span>参考点：{selectedTopology.reference.point_mm.map((value) => value.toFixed(3)).join(", ")} mm</span>
+            <span>{selectedTopology.partName} · {selectedTopology.reference.kind === "face" ? "面" : selectedTopology.reference.kind === "edge" ? "边" : "顶点"} · {selectedTopology.reference.geometry_type}</span>
+            <span>{selectedTopology.edgePoint ? selectedTopology.edgePoint.point_role === "center" ? "派生圆心" : "派生端点" : "参考点"}：{(selectedTopology.edgePoint?.point_mm ?? selectedTopology.reference.point_mm).map((value) => value.toFixed(3)).join(", ")} mm</span>
             {selectedTopology.reference.area_mm2 != null && <span>面积：{selectedTopology.reference.area_mm2.toFixed(3)} mm²</span>}
             {selectedTopology.reference.length_mm != null && <span>长度：{selectedTopology.reference.length_mm.toFixed(3)} mm</span>}
+            {selectedTopology.reference.kind === "edge" && selectedTopology.reference.derived_points.length > 0 && <>
+              {selectedTopology.reference.derived_points.map((derived, index) => <button key={`${derived.point_role}-${index}`}
+                type="button" aria-pressed={selectedTopology.edgePoint === derived}
+                disabled={!selectedTopology.reference.selectable || selectedTopology.reference.source_status !== "unique"
+                  || selectedTopology.reference.source_keys?.length !== 1 || derived.source_status !== "unique"}
+                onClick={() => {
+                  const selection = { ...selectedTopology, edgePoint: derived };
+                  setSelectedTopology(selection); onTopologySelect?.(selection);
+                }}>{derived.point_role === "center" ? "派生圆心" : `派生端点 ${index + 1}`}</button>)}
+              {selectedTopology.edgePoint && <button type="button" onClick={() => {
+                const selection = { ...selectedTopology, edgePoint: undefined };
+                setSelectedTopology(selection); onTopologySelect?.(selection);
+              }}>选择整条边</button>}
+              {selectedTopology.reference.derived_points.some((derived) => derived.source_status !== "unique")
+                && <small>部分派生点来源不唯一，不能创建关联点基准或位置标注。</small>}
+            </>}
             <code>{selectedTopology.reference.reference_id}</code>
             {!selectedTopology.reference.selectable && <small>该签名对应多个 B-rep 子形状，不能安全地唯一引用。</small>}
-          </> : <span>点击实体面或边以查看当前修订的 B-rep 引用。</span>}
+            {selectedTopology.reference.kind === "vertex" && (selectedTopology.reference.source_status !== "unique"
+              || selectedTopology.reference.source_keys?.length !== 1)
+              && <small>该顶点没有唯一可证明的来源，不能创建关联点基准。</small>}
+          </> : <span>点击实体面、边或顶点以查看当前修订的 B-rep 引用。</span>}
           <small>引用绑定 v{geometry?.design_version ?? "—"}；设计修订变化后必须重新选取。</small>
+          </>}
         </div>
       )}
       {!geometry && !busy && (
@@ -590,7 +679,7 @@ export default function Viewport({
         </div>
       </div>
       <div className="viewport-hint">
-        <MousePointer2 size={12} /> {topologySelectionMode ? "左键选取精确 B-rep 面 / 边" : "左键旋转 / 选择"} <span>·</span> 右键平移{" "}
+        <MousePointer2 size={12} /> {topologySelectionMode ? "左键选取精确 B-rep 面 / 边 / 顶点" : "左键旋转 / 选择"} <span>·</span> 右键平移{" "}
         <span>·</span> 滚轮缩放
       </div>
       {busy && !preview && (

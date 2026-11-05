@@ -280,12 +280,29 @@ def _multiply_quaternions(left: list[float], right: list[float]) -> list[float]:
             w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2]
 
 
-def _world_datum_frame(instance, datum) -> dict:
-    origin_mm = instance.pose.translation_mm
-    rotated_mm = _rotate(instance.pose.rotation_xyzw, datum.pose.translation_mm)
+def _world_datum_frame(instance, datum, instances, pivot) -> dict:
+    point_mm = list(datum.pose.translation_mm)
+    rotation = list(datum.pose.rotation_xyzw)
+    if pivot is not None:
+        point_mm = [point_mm[i] - pivot[i] for i in range(3)]
+    seen = set()
+    while instance is not None:
+        if instance.instance_id in seen:
+            raise ValueError("Dynamics instance hierarchy is cyclic")
+        seen.add(instance.instance_id)
+        rotated_mm = _rotate(instance.pose.rotation_xyzw, point_mm)
+        point_mm = [instance.pose.translation_mm[i] + rotated_mm[i] for i in range(3)]
+        rotation = _multiply_quaternions(instance.pose.rotation_xyzw, rotation)
+        if pivot is not None or instance.parent_instance_id is None:
+            break
+        instance = instances.get(instance.parent_instance_id)
+        if instance is None:
+            raise ValueError("Dynamics instance hierarchy is missing a parent")
+    if pivot is not None:
+        point_mm = [point_mm[i] + pivot[i] for i in range(3)]
     return {
-        "position_m": [(origin_mm[i] + rotated_mm[i]) / 1_000 for i in range(3)],
-        "rotation_xyzw": _multiply_quaternions(instance.pose.rotation_xyzw, datum.pose.rotation_xyzw),
+        "position_m": [value / 1_000 for value in point_mm],
+        "rotation_xyzw": rotation,
     }
 
 
@@ -330,7 +347,14 @@ def build_worker_input(project: Project, request: DynamicsRequest, run_id: str) 
         if (instance is None or instance_id not in body_ids or datum is None or datum.status != "valid"
                 or datum.kind not in allowed):
             raise ValueError("Dynamics datum must reference a valid named frame on a physical instance")
-        return _world_datum_frame(instance, datum)
+        pivot = None
+        if datum.topology_source is not None and definition.source_part_id is not None:
+            part = parts[instance_id]
+            if part.local_bbox is None:
+                raise ValueError("Linked native dynamics datum requires the part's local bounding box")
+            # Associated native datums use authored coordinates around the CAD placement pivot.
+            pivot = part.local_bbox.min
+        return _world_datum_frame(instance, datum, instances, pivot)
 
     joints = []
     for joint in project.joints:

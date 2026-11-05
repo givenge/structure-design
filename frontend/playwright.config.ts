@@ -3,11 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
 
 const frontendRoot = fileURLToPath(new URL(".", import.meta.url));
 const repositoryRoot = resolve(frontendRoot, "..");
 const backendRoot = resolve(repositoryRoot, "backend");
 const dataDir = mkdtempSync(join(tmpdir(), "structure-design-e2e-"));
+process.env.STRUCTURE_E2E_USERNAME ??= `e2e${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+process.env.STRUCTURE_E2E_PASSWORD ??= `P9-${randomUUID()}-Aa9!`;
 process.on("exit", () => rmSync(dataDir, { recursive: true, force: true }));
 
 export default defineConfig({

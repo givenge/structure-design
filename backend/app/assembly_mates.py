@@ -41,6 +41,8 @@ def solve_assembly_mates(project, locked_instance_ids: list[str]) -> dict:
     free_ids = sorted(physical_ids - set(locked_instance_ids))
     if len(free_ids) > 16 or len(mates) > 256:
         raise ValueError("Mate solver is limited to 16 moving instances and 256 mates per solve")
+    geometry = project.geometry or {}
+    parts = {part["part_id"]: part for part in geometry.get("parts", [])}
 
     initial = {}
     for instance_id, instance in instances.items():
@@ -94,7 +96,20 @@ def solve_assembly_mates(project, locked_instance_ids: list[str]) -> dict:
         translation, rotation = poses[instance_id]
         local_rotation = Rotation.from_quat(datum.pose.rotation_xyzw)
         frame_rotation = rotation * local_rotation
-        point = translation + rotation.apply(datum.pose.translation_mm)
+        local_point = np.asarray(datum.pose.translation_mm, dtype=float)
+        if datum.topology_source is not None and definition.source_part_id is not None:
+            if (geometry.get("design_version") != project.current_version
+                    or geometry.get("status") not in ("success", "rule_failure")
+                    or not geometry.get("exact", {}).get("valid")):
+                raise ValueError("Linked native mate datum requires current CAD geometry")
+            part = parts.get(instance_id)
+            if part is None or part.get("local_bbox") is None:
+                raise ValueError("Linked native mate datum requires the part's local bounding box")
+            # Associated native datums use authored coordinates around the CAD placement pivot.
+            pivot = np.asarray(part["local_bbox"]["min"], dtype=float)
+            point = pivot + translation + rotation.apply(local_point - pivot)
+        else:
+            point = translation + rotation.apply(local_point)
         z_axis = frame_rotation.apply([0.0, 0.0, 1.0])
         return point, frame_rotation, _unit(z_axis)
 

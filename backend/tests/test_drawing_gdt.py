@@ -61,7 +61,7 @@ def _add_gdt_annotations(client, url, project):
         assert project["current_version"] == project["geometry"]["design_version"] == version + 1
         assert project["drawing_annotations"][-1] == {
             **annotation, "source_reference": source_reference, "sketch_id": None, "constraint_id": None,
-            "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None,
+            "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None, "brep_source_key": None,
         }
     return project
 
@@ -112,7 +112,7 @@ def test_manual_save_batches_geometry_and_drawing_changes_into_one_revision(tmp_
         assert project["geometry"]["exact"]["volume_mm3"] == pytest.approx(shape.Volume())
 
 
-def test_brep_position_annotation_projects_same_revision_and_goes_stale_after_recompute(tmp_path):
+def test_brep_position_annotation_projects_same_revision_and_follows_source_after_recompute(tmp_path):
     with TestClient(create_app(tmp_path)) as client:
         login(client)
         project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
@@ -147,6 +147,8 @@ def test_brep_position_annotation_projects_same_revision_and_goes_stale_after_re
         assert response.status_code == 200, response.text
         project = response.json()["project"]
         saved_annotation = project["drawing_annotations"][0]
+        assert reference["source_status"] == "unique"
+        assert saved_annotation["brep_source_key"] == reference["source_keys"][0]
         saved_part = next(item for item in project["geometry"]["parts"] if item["part_id"] == part["part_id"])
         saved_reference = next(item for item in saved_part["topology_refs"]
                                if item["reference_id"] == saved_annotation["brep_reference_id"])
@@ -178,13 +180,18 @@ def test_brep_position_annotation_projects_same_revision_and_goes_stale_after_re
         assert response.status_code == 200, response.text
         changed = response.json()["project"]
         assert changed["current_version"] == 3
-        assert changed["drawing_annotations"][0]["brep_design_version"] == 2
+        changed_annotation = changed["drawing_annotations"][0]
+        assert changed_annotation["brep_design_version"] == 3
+        assert changed_annotation["brep_source_key"] == saved_annotation["brep_source_key"]
+        assert changed_annotation["brep_reference_id"] != saved_annotation["brep_reference_id"]
         changed_step_path = client.app.state.service.store.artifact_dir(project["id"], 3) / "model.step"
         changed_step = cq.importers.importStep(str(changed_step_path)).val()
-        stale_pages, stale_statuses = _step_dimension_annotations(changed, changed_step)
-        assert stale_pages == []
-        assert "旧修订 v2" in stale_statuses["brep-position"]
+        changed_pages, changed_statuses = _step_dimension_annotations(changed, changed_step)
+        assert len(changed_pages) == 1
+        assert changed_pages[0]["reference"]["reference_id"] == changed_annotation["brep_reference_id"]
+        assert changed_statuses["brep-position"] == "同版 STEP 唯一映射，已生成位置引线"
         historical = client.app.state.service.store.load(project["id"], 2).model_dump(mode="json")
+        assert historical["drawing_annotations"] == project["drawing_annotations"]
         historical_step_path = client.app.state.service.store.artifact_dir(project["id"], 2) / "model.step"
         historical_step = cq.importers.importStep(str(historical_step_path)).val()
         historical_pages, _ = _step_dimension_annotations(historical, historical_step)

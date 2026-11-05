@@ -2682,9 +2682,9 @@ def test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf(tmp_pa
                    for part_id, references in version_three_refs.items())
         assert project["drawing_annotations"] == [
             {**annotation, "sketch_id": None, "constraint_id": None,
-             "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None},
+             "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None, "brep_source_key": None},
             {**floor_annotation, "sketch_id": None, "constraint_id": None,
-             "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None},
+             "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None, "brep_source_key": None},
         ]
         store = client.app.state.service.store
         step_path = store.artifact_dir(project["id"], 3) / "model.step"
@@ -2749,7 +2749,8 @@ def test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf(tmp_pa
                                                              "constraint_id": None,
                                                              "brep_part_id": None,
                                                              "brep_reference_id": None,
-                                                             "brep_design_version": None}]
+                                                             "brep_design_version": None,
+                                                             "brep_source_key": None}]
         assert response.json()["current_version"] == 4
 
 
@@ -3182,6 +3183,16 @@ def test_zero_draft_boss_diameters_map_step_cylinders_and_draft_stays_source_onl
             assert f"{''.join(boss['name'].split())}.y" in compact
             assert compact.count("已唯一映射1个同版") == 5
 
+        # Coincident bosses require an open shell: the lid correctly rejects overlapping clearance holes.
+        removed_lid = client.post(f"/api/v1/projects/{project['id']}/tools", json={
+            "tool": "apply_design_changes", "expected_version": project["current_version"],
+            "arguments": {"idempotency_key": "boss-drawing-open-shell", "changes": [
+                {"tool": "delete_feature", "arguments": {"feature_id": feature_id, "confirm": True}}
+                for feature_id in ("locator-front", "locator-back", "lid")
+            ]},
+        })
+        assert removed_lid.status_code == 200, removed_lid.text
+        project = removed_lid.json()["project"]
         duplicate = client.post(f"/api/v1/projects/{project['id']}/tools", json={
             "tool": "update_feature_parameters", "expected_version": project["current_version"],
             "arguments": {"feature_id": "boss-2", "parameters": {"x": boss["parameters"]["x"],

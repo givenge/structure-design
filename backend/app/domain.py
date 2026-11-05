@@ -14,6 +14,7 @@ from .base import StrictModel
 from .materials import ManufacturingSettings, SheetMetalBendData
 
 MAX_STEP_IMPORT_BYTES = 50 * 1024 * 1024
+TopologySourceKey = Annotated[str, Field(pattern=r"^topo_[a-f0-9]{64}$")]
 
 
 def brep_reference_id(design_version: int, part_id: str, kind: str, fingerprint: str) -> str:
@@ -188,17 +189,72 @@ class MassProperties(StrictModel):
         return self
 
 
+class DerivedEdgePoint(StrictModel):
+    point_role: Literal["endpoint", "center"]
+    point_mm: list[float] = Field(min_length=3, max_length=3)
+    endpoint_source_key: TopologySourceKey | None = None
+    source_status: Literal["unique", "ambiguous", "untracked"]
+
+    @model_validator(mode="after")
+    def point_identity(self):
+        if (self.point_role == "center" and self.endpoint_source_key is not None
+                or self.point_role == "endpoint" and self.source_status == "unique" and self.endpoint_source_key is None):
+            raise ValueError("A derived endpoint requires its vertex identity; a circle center has no endpoint identity")
+        return self
+
+
+def derived_edge_point(reference, point_role, endpoint_source_key=None):
+    if (reference.get("kind") != "edge" or not reference.get("selectable")
+            or reference.get("source_status") != "unique" or len(reference.get("source_keys", [])) != 1
+            or point_role not in ("endpoint", "center")
+            or (point_role == "center" and (reference.get("geometry_type") != "CIRCLE" or endpoint_source_key is not None))
+            or (point_role == "endpoint" and endpoint_source_key is None)):
+        return None
+    matches = [point for point in reference.get("derived_points", [])
+               if point.get("point_role") == point_role and point.get("endpoint_source_key") == endpoint_source_key
+               and point.get("source_status") == "unique"]
+    return matches[0] if len(matches) == 1 else None
+
+
 class BrepReference(StrictModel):
     reference_id: str = Field(min_length=69, max_length=69, pattern=r"^brep_[a-f0-9]{64}$")
     fingerprint: str = Field(min_length=64, max_length=64, pattern=r"^[a-f0-9]{64}$")
     design_version: int = Field(ge=1)
-    kind: Literal["face", "edge"]
+    kind: Literal["face", "edge", "vertex"]
     geometry_type: str = Field(min_length=1, max_length=32)
     point_mm: list[float] = Field(min_length=3, max_length=3)
     normal: list[float] | None = Field(default=None, min_length=3, max_length=3)
     area_mm2: float | None = Field(default=None, ge=0)
     length_mm: float | None = Field(default=None, ge=0)
     selectable: bool
+    source_keys: list[TopologySourceKey] = Field(default_factory=list, max_length=1024)
+    source_status: Literal["unique", "ambiguous", "untracked"] = "untracked"
+    derived_points: list[DerivedEdgePoint] = Field(default_factory=list, max_length=3)
+
+    @model_validator(mode="after")
+    def source_identity(self):
+        if self.derived_points and self.kind != "edge":
+            raise ValueError("Only an edge can contain derived endpoints or a circle center")
+        if sum(point.point_role == "endpoint" for point in self.derived_points) > 2:
+            raise ValueError("An edge has at most two derived endpoints")
+        identities = [(point.point_role, point.endpoint_source_key) for point in self.derived_points
+                      if point.source_status == "unique" or point.point_role == "center"]
+        if len(set(identities)) != len(identities):
+            raise ValueError("Derived edge point identities must not repeat")
+        if any(point.point_role == "center" and self.geometry_type != "CIRCLE" for point in self.derived_points):
+            raise ValueError("Only a CIRCLE edge has a derived circle center")
+        if any(point.source_status == "unique" for point in self.derived_points) and (
+                not self.selectable or self.source_status != "unique"):
+            raise ValueError("A unique derived point requires a unique selectable parent edge")
+        if self.kind == "vertex" and (self.geometry_type != "VERTEX" or self.normal is not None
+                                     or self.area_mm2 is not None or self.length_mm is not None):
+            raise ValueError("B-rep vertex references contain a point without face or edge measurements")
+        if len(set(self.source_keys)) != len(self.source_keys):
+            raise ValueError("Topology source keys must not repeat")
+        if ((self.source_status == "untracked") != (not self.source_keys)
+                or self.source_status == "unique" and len(self.source_keys) != 1):
+            raise ValueError("Topology source status must match its proven source keys")
+        return self
 
 
 class GeometryPart(StrictModel):
@@ -222,6 +278,13 @@ class GeometryPart(StrictModel):
         if any(item.reference_id != brep_reference_id(item.design_version, self.part_id, item.kind, item.fingerprint)
                for item in references):
             raise ValueError("B-rep reference ID does not match its version-bound fingerprint")
+        source_counts = {}
+        for item in references:
+            for key in item.source_keys:
+                source_counts[(item.kind, key)] = source_counts.get((item.kind, key), 0) + 1
+        if any(item.source_status == "unique" and source_counts[(item.kind, item.source_keys[0])] != 1
+               for item in references):
+            raise ValueError("A split topology source cannot be marked unique")
         if references:
             if any(index >= len(references) or references[index].kind != "face"
                    for index in self.mesh.triangle_reference_indices):
@@ -327,6 +390,13 @@ class SketchPlaneFrame(StrictModel):
         return self
 
 
+class SketchReferenceDimension(StrictModel):
+    constraint_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    kind: Literal["length", "radius", "diameter", "distance", "horizontal_distance", "vertical_distance",
+                  "angle", "orientation", "arc_angle"]
+    value: float
+
+
 class SketchSolveReport(StrictModel):
     sketch_id: str
     plane: Literal["XY", "XZ", "YZ"]
@@ -334,13 +404,24 @@ class SketchSolveReport(StrictModel):
     plane_frame: SketchPlaneFrame | None = None
     datum_definition_id: str | None = None
     datum_id: str | None = None
-    status: Literal["fully_constrained", "underconstrained", "contradictory", "invalid_geometry"]
+    status: Literal["fully_constrained", "underconstrained", "overconstrained", "contradictory", "invalid_geometry"]
     degrees_of_freedom: int = Field(ge=0)
+    redundant_constraints: int = Field(default=0, ge=0)
     entity_count: int = Field(ge=0)
     constraint_count: int = Field(ge=0)
     wire_count: int = Field(ge=0)
     closed_wire_count: int = Field(ge=0)
     diagnostics: list[str] = Field(default_factory=list)
+    reference_dimensions: list[SketchReferenceDimension] = Field(default_factory=list, max_length=128)
+
+    @model_validator(mode="after")
+    def valid_reference_dimensions(self):
+        ids = [item.constraint_id for item in self.reference_dimensions]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Reference dimension IDs must be unique")
+        if self.status in ("contradictory", "invalid_geometry") and ids:
+            raise ValueError("Failed sketch reports cannot contain reference measurements")
+        return self
 
 
 class CadImportPose(StrictModel):
@@ -493,6 +574,29 @@ class PartCncExportResult(StrictModel):
         return self
 
 
+class DatumSourcePlane(StrictModel):
+    normal: list[float] = Field(min_length=3, max_length=3)
+    offset_mm: float
+
+    @model_validator(mode="after")
+    def unit_normal(self):
+        if not math.isclose(math.hypot(*self.normal), 1.0, rel_tol=0, abs_tol=1e-8):
+            raise ValueError("Datum source plane normal must be unit length")
+        return self
+
+
+class DatumRecovery(StrictModel):
+    definition_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    datum_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    source_key: TopologySourceKey | None = None
+    status: Literal["unique", "ambiguous", "missing", "untracked"]
+    reason: str | None = Field(default=None, max_length=1000)
+    pose: "Pose | None" = None
+    source_plane: DatumSourcePlane | None = None
+    source_point_mm: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
 class GeometryResult(StrictModel):
     protocol_version: Literal["1"]
     design_version: int = Field(ge=1)
@@ -517,6 +621,7 @@ class GeometryResult(StrictModel):
     part_sheet_exports: list[PartSheetMetalExportResult] = Field(default_factory=list, max_length=128)
     feature_bounds: list[FeatureBounds] = Field(default_factory=list, max_length=12_800)
     channel_checks: list[ChannelConnectivityCheck] = Field(default_factory=list, max_length=100)
+    datum_recoveries: list[DatumRecovery] = Field(default_factory=list, max_length=128_000)
 
 
 class Pose(StrictModel):
@@ -537,6 +642,23 @@ class BrepDatumSource(StrictModel):
     reference_id: str = Field(min_length=69, max_length=69, pattern=r"^brep_[a-f0-9]{64}$")
     fingerprint: str = Field(min_length=64, max_length=64, pattern=r"^[a-f0-9]{64}$")
     design_version: int = Field(ge=1)
+    kind: Literal["face", "vertex", "edge"] = "face"
+    source_key: TopologySourceKey | None = None
+    source_plane: DatumSourcePlane | None = None
+    source_point_mm: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    point_role: Literal["endpoint", "center"] | None = None
+    endpoint_source_key: TopologySourceKey | None = None
+
+    @model_validator(mode="after")
+    def attachment_kind(self):
+        if (self.kind == "face" and self.source_point_mm is not None
+                or self.kind != "face" and self.source_plane is not None):
+            raise ValueError("A datum attachment contains only the geometry of its source kind")
+        if (self.kind == "edge" and (self.point_role is None
+                                     or (self.point_role == "endpoint") != (self.endpoint_source_key is not None))
+                or self.kind != "edge" and (self.point_role is not None or self.endpoint_source_key is not None)):
+            raise ValueError("An edge point source requires an explicit circle center or named endpoint")
+        return self
 
 
 class Datum(StrictModel):
@@ -552,8 +674,9 @@ class Datum(StrictModel):
     def status_reason(self):
         if (self.status == "invalid") != bool(self.invalid_reason and self.invalid_reason.strip()):
             raise ValueError("Datum validity must match its invalid_reason")
-        if self.topology_source is not None and self.kind != "plane":
-            raise ValueError("B-rep face datum source is valid only for planes")
+        if self.topology_source is not None and self.kind != (
+                "plane" if self.topology_source.kind == "face" else "point"):
+            raise ValueError("B-rep datum sources bind faces to planes and vertices or derived edge points to points")
         return self
 
 
@@ -944,10 +1067,12 @@ class EdgeTreatmentParameters(StrictModel):
     edge_fingerprint: str = Field(default="", pattern=r"^(?:|[a-f0-9]{64})$")
     edge_part_id: str = Field(default="", max_length=100, pattern=r"^(?:|[A-Za-z0-9_-]+)$")
     topology_design_version: int = Field(default=0, ge=0)
+    edge_source_key: str = Field(default="", pattern=r"^(?:|topo_[a-f0-9]{64})$")
     face_reference_id: str = Field(default="", pattern=r"^(?:|brep_[a-f0-9]{64})$")
     face_fingerprint: str = Field(default="", pattern=r"^(?:|[a-f0-9]{64})$")
     face_part_id: str = Field(default="", max_length=100, pattern=r"^(?:|[A-Za-z0-9_-]+)$")
     face_topology_design_version: int = Field(default=0, ge=0)
+    face_source_key: str = Field(default="", pattern=r"^(?:|topo_[a-f0-9]{64})$")
 
     @model_validator(mode="after")
     def selected_topology(self):
@@ -955,19 +1080,20 @@ class EdgeTreatmentParameters(StrictModel):
         face_values = (self.face_reference_id, self.face_fingerprint, self.face_part_id)
         if self.edge_set == "selected":
             if (not all(edge_values) or self.topology_design_version < 1 or any(face_values)
-                    or self.face_topology_design_version):
+                    or self.face_topology_design_version or self.face_source_key):
                 raise ValueError("A selected edge requires a version-bound B-rep reference")
             if self.edge_reference_id != brep_reference_id(self.topology_design_version, self.edge_part_id,
                                                             "edge", self.edge_fingerprint):
                 raise ValueError("Selected edge ID must match its part, version and fingerprint")
         elif self.edge_set == "face":
             if (not all(face_values) or self.face_topology_design_version < 1 or any(edge_values)
-                    or self.topology_design_version):
+                    or self.topology_design_version or self.edge_source_key):
                 raise ValueError("A selected face requires a version-bound B-rep reference")
             if self.face_reference_id != brep_reference_id(self.face_topology_design_version, self.face_part_id,
                                                             "face", self.face_fingerprint):
                 raise ValueError("Selected face ID must match its part, version and fingerprint")
-        elif any(edge_values) or self.topology_design_version or any(face_values) or self.face_topology_design_version:
+        elif (any(edge_values) or self.topology_design_version or any(face_values) or self.face_topology_design_version
+              or self.edge_source_key or self.face_source_key):
             raise ValueError("All-edge treatment cannot also specify a selected B-rep target")
         return self
 
@@ -980,11 +1106,12 @@ class HollowParameters(StrictModel):
     face_fingerprint: str = Field(default="", pattern=r"^(?:|[a-f0-9]{64})$")
     face_part_id: str = Field(default="", max_length=100, pattern=r"^(?:|[A-Za-z0-9_-]+)$")
     face_topology_design_version: int = Field(default=0, ge=0)
+    face_source_key: str = Field(default="", pattern=r"^(?:|topo_[a-f0-9]{64})$")
 
     @model_validator(mode="after")
     def selected_opening_face(self):
         values = (self.face_reference_id, self.face_fingerprint, self.face_part_id)
-        if any(values) or self.face_topology_design_version:
+        if any(values) or self.face_topology_design_version or self.face_source_key:
             if not all(values) or self.face_topology_design_version < 1:
                 raise ValueError("A selected opening face requires a version-bound B-rep reference")
             if self.face_reference_id != brep_reference_id(self.face_topology_design_version, self.face_part_id,
@@ -1000,6 +1127,7 @@ class DraftParameters(StrictModel):
     face_fingerprint: str = Field(min_length=64, max_length=64, pattern=r"^[a-f0-9]{64}$")
     face_part_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
     face_topology_design_version: int = Field(ge=1)
+    face_source_key: str = Field(default="", pattern=r"^(?:|topo_[a-f0-9]{64})$")
     axis_datum_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
     neutral_plane_datum_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
 
@@ -1108,6 +1236,19 @@ SOLID_ROOT_TYPES = frozenset(("extrude", "revolve", "sweep", "loft"))
 SketchPoint2 = Annotated[list[float], Field(min_length=2, max_length=2)]
 
 
+class SketchPoint(StrictModel):
+    entity_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    type: Literal["point"]
+    position: SketchPoint2
+    construction: Literal[True] = True
+
+    @model_validator(mode="after")
+    def valid_position(self):
+        if any(abs(v) > 10000 for v in self.position):
+            raise ValueError("Sketch reference point must be within ±10000 mm")
+        return self
+
+
 class SketchLine(StrictModel):
     entity_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     type: Literal["line"]
@@ -1153,32 +1294,46 @@ class SketchCircle(StrictModel):
         return self
 
 
-SketchEntity = Annotated[Union[SketchLine, SketchArc, SketchCircle], Field(discriminator="type")]
+SketchEntity = Annotated[Union[SketchPoint, SketchLine, SketchArc, SketchCircle], Field(discriminator="type")]
 
 
 class SketchConstraint(StrictModel):
     constraint_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
-    kind: Literal["fixed", "fixed_point", "coincident", "angle", "length", "distance", "radius", "orientation", "arc_angle"]
-    entity_ids: list[str] = Field(min_length=1, max_length=2)
+    kind: Literal["fixed", "fixed_point", "coincident", "angle", "length", "distance", "radius", "orientation", "arc_angle",
+                  "horizontal", "vertical", "parallel", "perpendicular", "equal", "tangent", "midpoint", "point_on_line", "concentric", "diameter",
+                  "horizontal_distance", "vertical_distance", "symmetry"]
+    entity_ids: list[str] = Field(min_length=1, max_length=3)
     value: float | None = None
     positions: SketchPoint2 | None = None
+    driving: bool = True
 
     @model_validator(mode="after")
     def valid_arguments(self):
-        two_entities = self.kind in ("coincident", "angle", "distance")
-        if len(self.entity_ids) != (2 if two_entities else 1) or len(set(self.entity_ids)) != len(self.entity_ids):
+        two_entities = self.kind in ("coincident", "angle", "distance", "parallel", "perpendicular", "equal", "tangent", "midpoint", "point_on_line", "concentric",
+                                     "horizontal_distance", "vertical_distance")
+        if len(self.entity_ids) != (3 if self.kind == "symmetry" else 2 if two_entities else 1):
             raise ValueError("Sketch constraint has the wrong number of entity references")
-        needs_value = self.kind in ("fixed_point", "angle", "length", "distance", "radius", "orientation", "arc_angle")
+        if self.kind == "symmetry":
+            if self.entity_ids[2] in self.entity_ids[:2]:
+                raise ValueError("Symmetry requires a distinct center or axis reference")
+        elif len(set(self.entity_ids)) != len(self.entity_ids):
+            raise ValueError("Sketch constraint has the wrong number of entity references")
+        needs_value = self.kind in ("fixed_point", "angle", "length", "distance", "radius", "diameter", "orientation", "arc_angle",
+                                   "horizontal_distance", "vertical_distance")
+        if not self.driving:
+            if not needs_value or self.kind == "fixed_point" or self.value is not None:
+                raise ValueError("Reference dimensions require a dimensional kind and a null value")
+            needs_value = False
         if needs_value != (self.value is not None):
             raise ValueError("Sketch constraint requires a value only for dimensional constraints")
-        if self.kind in ("length", "distance", "radius") and self.value is not None and self.value <= 0:
-            raise ValueError("Sketch length, distance and radius must be positive")
+        if self.kind in ("length", "distance", "radius", "diameter") and self.value is not None and self.value <= 0:
+            raise ValueError("Sketch length, distance, radius and diameter must be positive")
         if self.kind == "fixed_point" and self.value is not None and not 0 <= self.value <= 1:
             raise ValueError("Fixed point position must be between 0 and 1")
-        if self.kind == "distance" and self.positions is not None and any(not 0 <= p <= 1 for p in self.positions):
+        if self.kind in ("distance", "horizontal_distance", "vertical_distance", "symmetry") and self.positions is not None and any(not 0 <= p <= 1 for p in self.positions):
             raise ValueError("Distance positions must be between 0 and 1")
-        if self.kind != "distance" and self.positions is not None:
-            raise ValueError("Only a distance constraint accepts positions")
+        if self.kind not in ("distance", "horizontal_distance", "vertical_distance", "symmetry") and self.positions is not None:
+            raise ValueError("Only a distance or symmetry constraint accepts positions")
         if self.kind in ("angle", "orientation", "arc_angle") and self.value is not None and abs(self.value) > 360:
             raise ValueError("Sketch angles must be within ±360 degrees")
         return self
@@ -1213,22 +1368,43 @@ class Sketch(StrictModel):
             if any(entity_id not in kinds for entity_id in constraint.entity_ids):
                 raise ValueError("Sketch constraint references a missing entity")
             types = [kinds[item] for item in constraint.entity_ids]
-            if constraint.kind == "orientation" and types != ["line"]:
-                raise ValueError("Orientation applies only to a line")
+            if "point" in types and constraint.kind not in ("fixed", "coincident", "distance", "horizontal_distance", "vertical_distance", "midpoint", "point_on_line", "symmetry"):
+                raise ValueError("A reference point supports only fixed, coincident, distance, horizontal_distance, vertical_distance, midpoint, point_on_line and symmetry constraints")
+            if constraint.kind == "symmetry":
+                if types[2] not in ("point", "line"):
+                    raise ValueError("Symmetry requires a reference point center or an infinite line axis")
+                if constraint.entity_ids[0] == constraint.entity_ids[1] and (
+                    types[0] not in ("line", "arc") or len(set(constraint.positions or (1.0, 0.0))) != 2
+                ):
+                    raise ValueError("Same-curve symmetry requires two distinct line or arc parameters")
+                if types[2] == "line":
+                    axis = next(entity for entity in self.entities if entity.entity_id == constraint.entity_ids[2])
+                    if math.dist(axis.start, axis.end) <= 1e-9:
+                        raise ValueError("Symmetry line axis cannot be degenerate")
+            if constraint.kind in ("midpoint", "point_on_line"):
+                curves = ("line", "arc") if constraint.kind == "midpoint" else ("line",)
+                if types.count("point") != 1 or any(item != "point" and item not in curves for item in types):
+                    raise ValueError("Point relation requires one reference point and a supported curve")
+            if constraint.kind == "tangent" and ("arc" not in types or any(item not in ("line", "arc") for item in types)):
+                raise ValueError("Endpoint tangent requires two lines/arcs with at least one arc")
+            if constraint.kind in ("orientation", "horizontal", "vertical", "parallel", "perpendicular") and any(item != "line" for item in types):
+                raise ValueError("Orientation and direction constraints apply only to lines")
+            if constraint.kind == "equal" and ("line" in types and types != ["line", "line"]):
+                raise ValueError("Equal requires two lines or two circular entities")
             if constraint.kind == "arc_angle" and types != ["arc"]:
                 raise ValueError("Arc angle applies only to an arc")
-            if constraint.kind == "radius" and any(item not in ("arc", "circle") for item in types):
-                raise ValueError("Radius applies only to an arc or circle")
+            if constraint.kind in ("radius", "diameter", "concentric") and any(item not in ("arc", "circle") for item in types):
+                raise ValueError(f"{constraint.kind.title()} applies only to an arc or circle")
             if constraint.kind == "angle" and any(item == "circle" for item in types):
                 raise ValueError("Angle applies only to lines and arcs")
-            if constraint.kind in ("fixed_point", "coincident", "distance") and any(item == "circle" for item in types):
+            if constraint.kind in ("fixed_point", "coincident", "distance", "horizontal_distance", "vertical_distance") and any(item == "circle" for item in types):
                 # shortcut: full circles lack point anchors; add explicit datum points before supporting point constraints.
                 raise ValueError("Point constraints on a full circle are not supported")
         return self
 
 
 def _arc_dimension_profile(sketch, constraint):
-    if sketch.plane != "XY" or constraint.kind not in ("radius", "arc_angle"):
+    if sketch.plane != "XY" or constraint.kind not in ("radius", "diameter", "arc_angle"):
         return False
     profile = [item for item in sketch.entities if not item.construction]
     arc = next((item for item in profile
@@ -1242,11 +1418,11 @@ def _arc_dimension_profile(sketch, constraint):
         return False
     chord = chords[0]
     related = [item for item in sketch.constraints
-               if arc.entity_id in item.entity_ids or chord.entity_id in item.entity_ids]
-    dimensions = [item for item in related if item.kind in ("radius", "arc_angle")]
+               if item.driving and (arc.entity_id in item.entity_ids or chord.entity_id in item.entity_ids)]
+    dimensions = [item for item in related if item.kind in ("radius", "diameter", "arc_angle")]
     joins = [item for item in related if item.kind == "coincident"]
     if (not 1 <= len(dimensions) <= 2
-            or len({item.kind for item in dimensions}) != len(dimensions)
+            or len({"radius" if item.kind == "diameter" else item.kind for item in dimensions}) != len(dimensions)
             or constraint.constraint_id not in {item.constraint_id for item in dimensions}
             or len(joins) != 2 or len(related) != 2 + len(dimensions)
             or any(set(item.entity_ids) != {arc.entity_id, chord.entity_id} for item in joins)
@@ -1267,6 +1443,11 @@ def _rectangle_orientation_matches(sketch, constraint):
     return abs(math.remainder(degrees - constraint.value, 360)) <= 1e-5
 
 
+class TopologyOrigin(StrictModel):
+    project_id: str = Field(min_length=1, max_length=100)
+    design_version: int = Field(ge=1)
+
+
 class Feature(StrictModel):
     feature_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     name: str = Field(min_length=1, max_length=100)
@@ -1274,6 +1455,7 @@ class Feature(StrictModel):
     parameters: dict[str, Any]
     depends_on: list[str] = Field(default_factory=list)
     target_definition_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    topology_origin: TopologyOrigin | None = None
     status: Literal["dirty", "valid", "failed"] = "dirty"
     diagnostics: list[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=now)
@@ -1306,6 +1488,10 @@ class DrawingAnnotation(StrictModel):
     brep_part_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     brep_reference_id: str | None = Field(default=None, min_length=69, max_length=69, pattern=r"^brep_[a-f0-9]{64}$")
     brep_design_version: int | None = Field(default=None, ge=1)
+    brep_source_key: TopologySourceKey | None = None
+    brep_point_role: Literal["endpoint", "center"] | None = None
+    brep_endpoint_source_key: TopologySourceKey | None = None
+    topology_origin: TopologyOrigin | None = None
     kind: Literal["linear", "angular", "geometric"]
     value: float = Field(gt=0, le=1000)
     symbol: Literal["flatness", "parallelism", "perpendicularity", "position"] | None = None
@@ -1326,6 +1512,14 @@ class DrawingAnnotation(StrictModel):
                 or (self.brep_part_id is None) != (self.brep_reference_id is None)
                 or (self.brep_part_id is None) != (self.brep_design_version is None)):
             raise ValueError("A drawing annotation requires one feature parameter, sketch constraint or B-rep target")
+        if self.brep_source_key is not None and not brep_target:
+            raise ValueError("Topology source keys require a B-rep annotation target")
+        if self.topology_origin is not None and not brep_target:
+            raise ValueError("Topology origin requires a B-rep annotation target")
+        if (self.brep_point_role is not None and (not brep_target or self.kind != "linear"
+                or (self.brep_point_role == "endpoint") != (self.brep_endpoint_source_key is not None))
+                or self.brep_point_role is None and self.brep_endpoint_source_key is not None):
+            raise ValueError("Derived edge point annotations require a linear B-rep target and explicit point identity")
         if (not self.source_reference or any(ord(char) < 32 or ord(char) == 127 for char in self.source_reference)
                 or len(set(self.datum_ids)) != len(self.datum_ids)):
             raise ValueError("Drawing annotations require a source and unique datum references")
@@ -1479,14 +1673,19 @@ class Project(StrictModel):
                 binding = ("face", parameters["face_reference_id"], parameters["face_fingerprint"],
                            parameters["face_part_id"], parameters["face_topology_design_version"])
             if binding is None:
+                if feature.topology_origin is not None:
+                    raise ValueError("Topology origin requires a selected edge or face")
                 continue
             kind, reference_id, fingerprint, part_id, version = binding
             definition = definitions.get(instance_definitions.get(part_id))
-            if (version > self.current_version or definition is None
+            origin = feature.topology_origin
+            source_version = origin.design_version if origin else self.current_version
+            if (version > source_version or origin is not None and origin.project_id == self.id
+                    or definition is None
                     or definition.source_part_id != parameters["target_feature_id"]
                     or parameters["target_feature_id"] not in feature.depends_on):
                 raise ValueError(f"Selected {kind} must belong to the feature's target part and a prior design version")
-            if version == self.current_version:
+            if origin is None and version == self.current_version:
                 part = next((item for item in (self.geometry or {}).get("parts", [])
                              if item.get("part_id") == part_id), None)
                 reference = next((item for item in (part or {}).get("topology_refs", [])
@@ -1495,6 +1694,10 @@ class Project(StrictModel):
                         or reference is None or reference.get("kind") != kind or not reference.get("selectable")
                         or reference.get("fingerprint") != fingerprint):
                     raise ValueError(f"Selected {kind} must match a unique B-rep target in the current geometry")
+                source_key = parameters.get(f"{kind}_source_key")
+                if source_key and (reference.get("source_status") != "unique"
+                                   or reference.get("source_keys") != [source_key]):
+                    raise ValueError("Selected topology source must match the proven current reference")
         for feature in self.features:
             parameters = feature.parameters
             if feature.type == "pattern" and parameters["mode"] in ("rectangular", "circular"):
@@ -1525,11 +1728,19 @@ class Project(StrictModel):
                 if (instance_definitions.get(source.part_id) != definition.definition_id
                         or source.design_version != self.current_version
                         or self.geometry.get("design_version") != self.current_version
-                        or reference is None or reference.get("kind") != "face"
+                        or reference is None or reference.get("kind") != source.kind
                         or reference.get("fingerprint") != source.fingerprint
                         or reference.get("design_version") != self.current_version
                         or not reference.get("selectable")):
-                    raise ValueError("Valid datum must reference a unique selectable current-revision B-rep face on its own part")
+                    raise ValueError("Valid datum must reference a unique selectable current-revision B-rep source on its own part")
+                if source.kind == "edge":
+                    if derived_edge_point(reference, source.point_role, source.endpoint_source_key) is None:
+                        raise ValueError("Datum must reference a unique derived point on its current parent edge")
+                elif reference.get("geometry_type") != ("PLANE" if source.kind == "face" else "VERTEX"):
+                    raise ValueError("Datum source geometry must match its plane or point kind")
+                if source.source_key and (reference.get("source_status") != "unique"
+                                          or reference.get("source_keys") != [source.source_key]):
+                    raise ValueError("Datum source key must match its proven current topology")
         for sketch in self.sketches:
             if sketch.datum_id is None:
                 continue
@@ -1540,8 +1751,9 @@ class Project(StrictModel):
             if datum is None or datum.status != "valid":
                 continue
             for feature in self.features:
-                parameter_sketch_ids = {value for value in feature.parameters.values()
-                                        if isinstance(value, str) and value in sketch_ids}
+                parameter_sketch_ids = {feature.parameters.get(key)
+                                        for key in ("sketch_id", "profile_sketch_id", "path_sketch_id")
+                                        if isinstance(feature.parameters.get(key), str)}
                 parameter_sketch_ids.update(value for value in feature.parameters.get("section_sketch_ids", [])
                                              if isinstance(value, str))
                 if sketch.sketch_id in parameter_sketch_ids:
@@ -1570,16 +1782,20 @@ class Project(StrictModel):
                                if item.feature_id is not None else
                                ("sketch", item.sketch_id, item.constraint_id)
                                if item.sketch_id is not None else
-                               ("brep", item.brep_part_id, item.brep_reference_id),
+                               ("brep", item.brep_part_id, item.brep_reference_id,
+                                item.brep_point_role, item.brep_endpoint_source_key),
                                item.kind, item.symbol, tuple(item.datum_ids))
                               for item in self.drawing_annotations]
         if len(set(annotation_targets)) != len(annotation_targets):
             raise ValueError("A drawing target cannot have duplicate tolerance annotations")
         for annotation in self.drawing_annotations:
             if annotation.brep_reference_id is not None:
-                if annotation.brep_design_version > self.current_version:
+                origin = annotation.topology_origin
+                source_version = origin.design_version if origin else self.current_version
+                if (annotation.brep_design_version > source_version
+                        or origin is not None and origin.project_id == self.id):
                     raise ValueError("B-rep annotation cannot target a future design revision")
-                if annotation.brep_design_version == self.current_version and self.geometry is not None:
+                if origin is None and annotation.brep_design_version == self.current_version and self.geometry is not None:
                     part = next((item for item in (self.geometry or {}).get("parts", [])
                                  if item.get("part_id") == annotation.brep_part_id), None)
                     reference = next((item for item in part.get("topology_refs", [])
@@ -1588,6 +1804,14 @@ class Project(StrictModel):
                             or reference is None or reference.get("design_version") != self.current_version
                             or not reference.get("selectable")):
                         raise ValueError("B-rep drawing annotation requires a unique selectable current-revision reference")
+                    if annotation.brep_source_key and (reference.get("source_status") != "unique"
+                            or reference.get("source_keys") != [annotation.brep_source_key]):
+                        raise ValueError("Drawing source key must match its proven current reference")
+                    if reference.get("kind") == "vertex" and annotation.kind != "linear":
+                        raise ValueError("Vertex drawing annotations support only linear position tolerances")
+                    if annotation.brep_point_role is not None and derived_edge_point(
+                            reference, annotation.brep_point_role, annotation.brep_endpoint_source_key) is None:
+                        raise ValueError("Drawing annotation must reference a unique derived point on its current parent edge")
                 is_angle = annotation.kind == "angular"
             elif annotation.feature_id is not None:
                 feature = next((item for item in self.features if item.feature_id == annotation.feature_id), None)
@@ -1599,6 +1823,9 @@ class Project(StrictModel):
                 sketch = next((item for item in self.sketches if item.sketch_id == annotation.sketch_id), None)
                 constraint = next((item for item in sketch.constraints
                                    if item.constraint_id == annotation.constraint_id), None) if sketch else None
+                if constraint is not None and not constraint.driving:
+                    raise ValueError("Reference dimensions cannot be manufacturing annotation targets")
+                driving_constraints = [item for item in sketch.constraints if item.driving] if sketch else []
                 entity = next((item for item in sketch.entities
                                if constraint is not None and item.entity_id == constraint.entity_ids[0]), None) if sketch else None
                 consumers = ([item for item in self.features if item.type in ("cut", "hole")
@@ -1608,9 +1835,9 @@ class Project(StrictModel):
                                        if len(consumers) == 1 and consumers[0].target_definition_id else None)
                 profile = ([item for item in sketch.entities if not item.construction] if sketch else [])
                 line_ids = {item.entity_id for item in profile if item.type == "line"}
-                dimension_constraints = (bool(sketch and sketch.constraints)
+                dimension_constraints = (bool(driving_constraints)
                                          and all(item.kind in ("length", "distance", "angle", "orientation") and item.value is not None
-                                              for item in sketch.constraints))
+                                              for item in driving_constraints))
                 single_cut = len(consumers) == 1 and consumers[0].type == "cut"
                 line_target = (constraint is not None and constraint.kind == "length" and entity is not None
                                and entity.type == "line" and single_cut
@@ -1629,6 +1856,10 @@ class Project(StrictModel):
                                           and set(constraint.entity_ids) <= line_ids
                                           and single_cut)
                 distance_target = distance_target or polygon_distance_target
+                axis_distance_target = (constraint is not None
+                                        and constraint.kind in ("horizontal_distance", "vertical_distance")
+                                        and sketch.plane == "XY" and len(profile) == len(line_ids) >= 3
+                                        and set(constraint.entity_ids) <= line_ids and single_cut)
                 angle_target = (constraint is not None and constraint.kind == "angle"
                                 and len(profile) == 4 and len(line_ids) == 4
                                 and set(constraint.entity_ids) <= line_ids and single_cut
@@ -1647,13 +1878,17 @@ class Project(StrictModel):
                                               and entity is not None and entity.type == "line"
                                               and entity.entity_id in line_ids and single_cut)
                 orientation_target = orientation_target or polygon_orientation_target
-                circle_target = (constraint is not None and constraint.kind == "radius" and entity is not None
+                circle_target = (constraint is not None
+                                 and (constraint.kind == "radius" or constraint.kind == "diameter" and sketch.plane == "XY")
+                                 and entity is not None
                                  and entity.type == "circle" and len(profile) == 1 and profile[0] == entity
-                                 and all(item.kind == "radius" and item.entity_ids == [entity.entity_id]
+                                 and all((item.kind == "radius" or item.kind == "diameter" and sketch.plane == "XY")
+                                         and item.entity_ids == [entity.entity_id]
                                          and item.value is not None
-                                         and math.isclose(item.value, constraint.value or 0,
+                                         and math.isclose(item.value / (2 if item.kind == "diameter" else 1),
+                                                          (constraint.value or 0) / (2 if constraint.kind == "diameter" else 1),
                                                           rel_tol=1e-7, abs_tol=1e-4)
-                                         for item in sketch.constraints))
+                                         for item in driving_constraints))
                 multiwire_circle_target = (constraint is not None and constraint.kind == "radius"
                                            and entity is not None and entity.type == "circle"
                                            and len(profile) > 1 and single_cut
@@ -1661,13 +1896,13 @@ class Project(StrictModel):
                                                    and item.value is not None
                                                    and math.isclose(item.value, constraint.value or 0,
                                                                     rel_tol=1e-7, abs_tol=1e-4)
-                                                   for item in sketch.constraints
+                                                   for item in driving_constraints
                                                    if entity.entity_id in item.entity_ids)
                                            and any(item.kind == "radius" and item.entity_ids == [entity.entity_id]
-                                                   for item in sketch.constraints))
+                                                   for item in driving_constraints))
                 arc_target = (constraint is not None and entity is not None and entity.type == "arc"
                               and len(consumers) == 1 and consumers[0].type == "cut"
-                              and constraint.kind == "radius" and _arc_dimension_profile(sketch, constraint))
+                              and constraint.kind in ("radius", "diameter") and _arc_dimension_profile(sketch, constraint))
                 arc_angle_target = (constraint is not None and entity is not None and entity.type == "arc"
                                     and len(consumers) == 1 and consumers[0].type == "cut"
                                     and constraint.kind == "arc_angle"
@@ -1678,14 +1913,14 @@ class Project(StrictModel):
                                      and constraint.kind in ("radius", "arc_angle"))
                 if (consumer_definition is None or consumer_definition.manufacturing is None
                         or consumer_definition.manufacturing.process != "cnc"
-                        or not sketch.constraints or not (line_target or distance_target or angle_target
+                        or not driving_constraints or not (line_target or distance_target or axis_distance_target or angle_target
                                                           or circle_target or multiwire_circle_target
                                                           or arc_target or arc_angle_target or non_xy_arc_target
                                                           or orientation_target)):
                     raise ValueError("Sketch annotations require a supported CNC profile dimension or circle/arc target")
                 is_angle = constraint.kind in ("angle", "arc_angle", "orientation")
                 if annotation.kind != ("angular" if is_angle else "linear") or annotation.symbol is not None or annotation.datum_ids:
-                    raise ValueError("Sketch annotations support linear lengths, distances/radii or angular constraints")
+                    raise ValueError("Sketch annotations support linear lengths, distances/radii/diameters or angular constraints")
             if (annotation.kind == "angular") != is_angle:
                 raise ValueError("Drawing annotation units must match the referenced target")
             if annotation.kind == "geometric" and annotation.feature_id is not None:

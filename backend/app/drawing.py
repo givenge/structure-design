@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import re
 import hashlib
+import json
 import textwrap
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -47,7 +48,9 @@ PARAMETER_LABELS = {
 }
 SKETCH_DIMENSION_LABELS = {
     "length": "线长", "distance": "间距", "radius": "半径", "angle": "夹角",
-    "orientation": "方向角", "arc_angle": "圆弧角",
+    "horizontal_distance": "水平距离 ΔX", "vertical_distance": "竖直距离 ΔY",
+    "orientation": "方向角", "arc_angle": "圆弧角", "diameter": "直径", "concentric": "同心",
+    "symmetry": "两锚点对称",
 }
 
 
@@ -159,6 +162,19 @@ def _distance_dimension(ax, paths, points, label, font):
     ax.set_ylim(min(min(ys), q1[1], q2[1]) - margin, max(max(ys), q1[1], q2[1]) + margin)
 
 
+def _axis_distance_dimension(ax, paths, points, axis, label, font):
+    other_axis = 1 - axis
+    baseline = max(point[other_axis] for path in paths for point in path)
+    projected = []
+    for point in points:
+        endpoint = list(point)
+        endpoint[other_axis] = baseline
+        projected.append(tuple(endpoint))
+        ax.plot((point[0], endpoint[0]), (point[1], endpoint[1]),
+                color="#334b5b", linewidth=0.5)
+    _distance_dimension(ax, paths, projected, label, font)
+
+
 def _angle_dimension(ax, paths, geometry, label, font):
     vertex, first, second, _ = geometry
     angles = [math.degrees(math.atan2(point[1] - vertex[1], point[0] - vertex[0]))
@@ -265,6 +281,10 @@ def _feature_part_names(project):
 def _drawing_schedules(project):
     """List only dimensions and datums explicitly stored by the selected design revision."""
     part_names = _feature_part_names(project)
+    geometry = project.get("geometry") or {}
+    reports = (geometry.get("sketch_reports", [])
+               if isinstance(project.get("current_version"), int)
+               and geometry.get("design_version") == project["current_version"] else [])
     features = {feature["feature_id"]: feature for feature in project.get("features", [])}
     dimension_rows = []
     referenced_sketches = {}
@@ -304,6 +324,10 @@ def _drawing_schedules(project):
     sketch_names = {sketch["sketch_id"]: sketch["name"] for sketch in project.get("sketches", [])}
     for sketch in project.get("sketches", []):
         owner = referenced_sketches.get(sketch["sketch_id"], ("草图", sketch["name"]))
+        matched_reports = [item for item in reports if item.get("sketch_id") == sketch["sketch_id"]]
+        measurements = (matched_reports[0].get("reference_dimensions", []) if len(matched_reports) == 1
+                        and matched_reports[0].get("status") in ("fully_constrained", "underconstrained", "overconstrained") else [])
+        entity_types = {item["entity_id"]: item["type"] for item in sketch.get("entities", [])}
         origin = ", ".join(f"{value:g}" for value in sketch.get("origin", [0, 0, 0]))
         dimension_rows.append([owner[0][:20], owner[1], sketch["sketch_id"], "草图平面 / 局部原点",
                                f"{sketch.get('plane', '未记录')} / ({origin}) mm"])
@@ -313,7 +337,25 @@ def _drawing_schedules(project):
                     else "曲线参数" if kind == "fixed_point" else "mm")
             label = f"{sketch_names[sketch['sketch_id']]} · {SKETCH_DIMENSION_LABELS.get(kind, kind)} · {','.join(constraint['entity_ids'])}"
             displayed = f"{value:g} {unit}" if value is not None else "关系约束"
-            if constraint.get("positions") is not None:
+            if not constraint.get("driving", True):
+                measured = [item for item in measurements if item.get("constraint_id") == constraint["constraint_id"]]
+                value = measured[0].get("value") if len(measured) == 1 and measured[0].get("kind") == kind else None
+                displayed = (f"参考尺寸（实测） {value:g} {unit}"
+                             if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+                             else "参考尺寸（未求解）")
+                if kind == "length":
+                    label = f"{sketch['name']} · 长度 · {','.join(constraint['entity_ids'])}"
+            if kind == "symmetry":
+                references = constraint["entity_ids"]
+                positions = constraint.get("positions") or (1, 0)
+                for role, entity_id, position in zip(("A", "B"), references, positions):
+                    anchor = ("点位置" if entity_types[entity_id] == "point" else "圆心" if entity_types[entity_id] == "circle"
+                              else f"曲线参数 t={position:g}")
+                    displayed += f"；{role}={entity_id}（{anchor}）"
+                basis = references[2]
+                displayed += (f"；对称中心={basis}（点位置）" if entity_types[basis] == "point"
+                              else f"；对称轴={basis}（无限支撑线）")
+            elif constraint.get("positions") is not None:
                 displayed += "；positions=" + ",".join(f"{position:g}" for position in constraint["positions"])
             dimension_rows.append([owner[0][:20], owner[1],
                                    f"{sketch['sketch_id']}:{constraint['constraint_id']}", label, displayed])
@@ -385,6 +427,32 @@ def _drawing_schedule_pages(rows, widths):
     return pages
 
 
+def _brep_derived_annotation_point(reference, annotation):
+    from .domain import derived_edge_point
+
+    keys = reference.get("source_keys", [])
+    if annotation.get("kind") != "linear" or len(keys) != 1 or annotation.get("brep_source_key") != keys[0]:
+        return None
+    return derived_edge_point(reference, annotation.get("brep_point_role"), annotation.get("brep_endpoint_source_key"))
+
+
+def _brep_position_label(reference, annotation):
+    if annotation.get("brep_point_role") == "endpoint":
+        return "边派生端点"
+    if annotation.get("brep_point_role") == "center":
+        return "边派生圆心"
+    if annotation.get("brep_point_role") is not None or annotation.get("brep_endpoint_source_key") is not None:
+        return "边派生点"
+    return {"face": "面", "edge": "边", "vertex": "顶点"}[reference["kind"]]
+
+
+def _brep_annotation_origin_label(annotation):
+    origin = annotation.get("topology_origin")
+    if origin is None:
+        return None
+    return f"外部来源项目 {origin['project_id']} / 修订 v{origin['design_version']}"
+
+
 def _drawing_annotation_rows(project, projection_status=None):
     features = {item["feature_id"]: item for item in project.get("features", [])}
     sketches = {item["sketch_id"]: item for item in project.get("sketches", [])}
@@ -397,15 +465,24 @@ def _drawing_annotation_rows(project, projection_status=None):
     parts = {item["part_id"]: item for item in (project.get("geometry") or {}).get("parts", [])}
     rows = []
     for item in project.get("drawing_annotations", []):
+        origin_label = None
         if item.get("brep_reference_id"):
+            origin_label = _brep_annotation_origin_label(item)
             part = parts.get(item.get("brep_part_id"), {})
             reference = next((entry for entry in part.get("topology_refs", [])
                               if entry.get("reference_id") == item["brep_reference_id"]), {})
             owner = part.get("name", item.get("brep_part_id", "B-rep"))
-            if reference and item.get("brep_design_version") == (project.get("geometry") or {}).get("design_version"):
-                target = (f"B-rep {'面' if reference.get('kind') == 'face' else '边'}定位 · "
-                          f"X {reference['point_mm'][0]:g}, Y {reference['point_mm'][1]:g}, "
-                          f"Z {reference['point_mm'][2]:g} mm")
+            if origin_label is not None:
+                target = f"B-rep 定位 · {origin_label}"
+            elif reference and item.get("brep_design_version") == (project.get("geometry") or {}).get("design_version"):
+                target_kind = _brep_position_label(reference, item)
+                point = reference["point_mm"]
+                if item.get("brep_point_role") is not None or item.get("brep_endpoint_source_key") is not None:
+                    derived = _brep_derived_annotation_point(reference, item)
+                    point = derived["point_mm"] if derived is not None else None
+                target = (f"B-rep {target_kind}定位 · "
+                          + (f"X {point[0]:g}, Y {point[1]:g}, Z {point[2]:g} mm"
+                             if point is not None else "派生点来源待验证"))
             else:
                 target = f"B-rep 定位 · 旧修订 v{item.get('brep_design_version')}"
         elif item.get("feature_id"):
@@ -419,12 +496,15 @@ def _drawing_annotation_rows(project, projection_status=None):
             sketch = sketches[item["sketch_id"]]
             constraint = next(value for value in sketch["constraints"]
                               if value["constraint_id"] == item["constraint_id"])
+            if not constraint.get("driving", True):
+                raise ValueError("参考尺寸不能作为制造公差目标")
             feature = next(value for value in features.values()
                            if value.get("type") in ("cut", "hole")
                            and value.get("parameters", {}).get("sketch_id") == sketch["sketch_id"])
             owner_names = owners.get(feature["feature_id"], [])
             owner = owner_names[0] if owner_names else definitions.get(feature.get("target_definition_id"), {}).get("name", "项目特征")
-            dimension_kind = {"radius": "半径", "distance": "定位间距", "angle": "夹角",
+            dimension_kind = {"radius": "半径", "diameter": "直径", "distance": "定位间距", "angle": "夹角",
+                              "horizontal_distance": "水平距离 ΔX", "vertical_distance": "竖直距离 ΔY",
                               "orientation": "方向角",
                               "arc_angle": "圆弧角"}.get(
                 constraint["kind"], "线长")
@@ -441,29 +521,38 @@ def _drawing_annotation_rows(project, projection_status=None):
         datums = "、".join(item.get("datum_ids", [])) or "—"
         source = f"{source_labels[item['source_kind']]}：{item['source_reference']}"
         rows.append([f"{owner} · {target}", value, datums, source,
-                     projection_status.get(item["annotation_id"], "仅参数索引")])
+                     f"仅来源索引：{origin_label}" if origin_label is not None
+                     else projection_status.get(item["annotation_id"], "仅参数索引")])
     return rows
 
 
-def _brep_annotation_projection(shape, reference):
+def _brep_annotation_projection(shape, reference, context_shape=None, point_mm=None):
     if reference["kind"] == "edge":
-        length = shape.Length()
-        start = shape.positionAt(length * 0.49, mode="length")
-        end = shape.positionAt(length * 0.51, mode="length")
+        start = shape.positionAt(0.49, mode="length")
+        end = shape.positionAt(0.51, mode="length")
         direction = (end - start).toTuple()
-    edges = shape.Edges() if reference["kind"] == "face" else [shape]
+    if reference["kind"] == "vertex" or point_mm is not None:
+        if context_shape is None:
+            return None
+        members = context_shape.Vertices() if reference["kind"] == "vertex" else context_shape.Edges()
+        if shape not in members:
+            return None
+        edges = context_shape.Edges()
+    else:
+        edges = shape.Edges() if reference["kind"] == "face" else [shape]
     samples = []
     for edge in edges:
         points, _ = edge.sample(0.15)
         world = [point.toTuple() for point in points]
         samples.append((world, edge.IsClosed()))
-    point = reference["point_mm"]
+    point = point_mm if point_mm is not None else (
+        shape.Center().toTuple() if reference["kind"] == "vertex" else reference["point_mm"])
     # shortcut: choose among principal, diagonal and face-normal views; add arbitrary camera fitting only if these collapse a valid patch.
     candidates = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1), (1, -1, 1),
                   (-1, 1, 1), (1, 1, -1)]
     if reference["kind"] == "face":
         candidates.insert(0, shape.normalAt().toTuple())
-    else:
+    elif reference["kind"] == "edge":
         candidates.append(direction)
     best = None
     for direction in candidates:
@@ -493,7 +582,7 @@ def _brep_annotation_projection(shape, reference):
         if not xs or not ys:
             continue
         span_x, span_y = max(xs) - min(xs), max(ys) - min(ys)
-        score = (span_x * span_y if reference["kind"] == "face" else span_x + span_y)
+        score = (span_x + span_y if reference["kind"] == "edge" and point_mm is None else span_x * span_y)
         if best is None or score > best[0]:
             target = tuple(sum(value * axis for value, axis in zip(point, basis)) for basis in (right, up))
             best = (score, paths, target, direction)
@@ -502,42 +591,97 @@ def _brep_annotation_projection(shape, reference):
     return best[1:]
 
 
-def _step_brep_annotation_pages(project, step_shape):
+def _step_bezier_signature(edge):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.GeomConvert import GeomConvert_BSplineCurveToBezierCurve
+    from .cad import _edge_topology_signature
+
+    if edge.geomType() != "BSPLINE":
+        return None
+    try:
+        curve = edge._geomAdaptor()
+        conversion = GeomConvert_BSplineCurveToBezierCurve(
+            curve.BSpline(), curve.FirstParameter(), curve.LastParameter(), 1e-12)
+        if conversion.NbArcs() != 1:
+            return None
+        builder = BRepBuilderAPI_MakeEdge(conversion.Arc(1))
+        if not builder.IsDone():
+            return None
+        converted = cq.Edge(builder.Edge())
+        if converted.geomType() != "BEZIER":
+            return None
+        return _edge_topology_signature(converted)[0]
+    except Exception:
+        return None
+
+
+def _step_brep_fingerprints(shape, kind):
+    if kind == "vertex":
+        from .cad import _vertex_topology_signature
+
+        return {hashlib.sha256(_vertex_topology_signature(shape)[0].encode()).hexdigest()}
     from .cad import _edge_topology_signature, _face_topology_signature
 
+    signature, descriptor = (_face_topology_signature(shape) if kind == "face"
+                             else _edge_topology_signature(shape))
+    signatures = {signature}
+    # STEP encodes Bezier curves as splines; only exact single-arc conversion grants an alias.
+    if kind == "edge":
+        converted = _step_bezier_signature(shape)
+        if converted is not None:
+            signatures.add(converted)
+    else:
+        # shortcut: mixed native spline/Bezier boundaries need per-edge aliases; unmatched faces stay indexed.
+        converted = list(descriptor["edges"])
+        for edge in shape.Edges():
+            alias = _step_bezier_signature(edge)
+            if alias is not None:
+                converted.remove(_edge_topology_signature(edge)[0])
+                converted.append(alias)
+        if sorted(converted) != descriptor["edges"]:
+            signatures.add(json.dumps({**descriptor, "edges": sorted(converted)},
+                                      sort_keys=True, separators=(",", ":"), allow_nan=False))
+    return {hashlib.sha256(item.encode()).hexdigest() for item in signatures}
+
+
+def _step_brep_annotation_pages(project, step_shape):
     geometry = project.get("geometry") or {}
     parts = {item["part_id"]: item for item in geometry.get("parts", [])}
     pages, statuses = [], {}
     requested = {}
     for annotation in project.get("drawing_annotations", []):
-        if annotation.get("brep_reference_id") and annotation.get("brep_design_version") == project.get("current_version"):
+        if (annotation.get("brep_reference_id") and annotation.get("topology_origin") is None
+                and annotation.get("brep_design_version") == project.get("current_version")):
             part = parts.get(annotation["brep_part_id"])
             reference = next((item for item in part.get("topology_refs", [])
                               if item.get("reference_id") == annotation["brep_reference_id"]), None) if part else None
             if reference is not None and reference.get("selectable"):
                 requested.setdefault((reference["kind"], reference["fingerprint"]), [])
     remaining = {kind for kind, _ in requested}
-    for kind, shapes, signature_fn in (
-        ("face", step_shape.Faces(), _face_topology_signature),
-        ("edge", step_shape.Edges(), _edge_topology_signature),
+    for kind, shapes in (
+        ("face", step_shape.Faces()),
+        ("edge", step_shape.Edges()),
+        ("vertex", step_shape.Vertices()),
     ):
         if kind not in remaining:
             continue
         for subshape in shapes:
-            signature, _ = signature_fn(subshape)
-            key = (kind, hashlib.sha256(signature.encode()).hexdigest())
-            if key not in requested:
-                continue
-            requested[key].append(subshape)
-            if len(requested[key]) >= 2:
-                remaining.discard(kind)
-                if not any(requested_key[0] == kind and len(matches) < 2
-                           for requested_key, matches in requested.items()):
-                    break
+            for fingerprint in _step_brep_fingerprints(subshape, kind):
+                key = (kind, fingerprint)
+                if key not in requested:
+                    continue
+                requested[key].append(subshape)
+            if all(len(matches) >= 2 for (requested_kind, _), matches in requested.items()
+                   if requested_kind == kind):
+                break
     for annotation in project.get("drawing_annotations", []):
         if not annotation.get("brep_reference_id"):
             continue
         annotation_id = annotation["annotation_id"]
+        origin_label = _brep_annotation_origin_label(annotation)
+        if origin_label is not None:
+            statuses[annotation_id] = f"仅来源索引：{origin_label}"
+            continue
         if annotation["brep_design_version"] != project.get("current_version"):
             statuses[annotation_id] = (
                 f"仅来源索引：B-rep 定位来自旧修订 v{annotation['brep_design_version']}，需重新选择")
@@ -545,24 +689,83 @@ def _step_brep_annotation_pages(project, step_shape):
         part = parts.get(annotation["brep_part_id"])
         reference = next((item for item in part.get("topology_refs", [])
                           if item.get("reference_id") == annotation["brep_reference_id"]), None) if part else None
+        label = ("顶点" if reference is not None and reference.get("kind") == "vertex" else "面/边")
+        if reference is not None and (annotation.get("brep_point_role") is not None
+                                      or annotation.get("brep_endpoint_source_key") is not None):
+            label = _brep_position_label(reference, annotation)
         if reference is None or not reference.get("selectable"):
-            statuses[annotation_id] = "仅来源索引：当前修订没有唯一可选的 B-rep 面/边"
+            statuses[annotation_id] = f"仅来源索引：当前修订没有唯一可选的 B-rep {label}"
             continue
+        derived_requested = (annotation.get("brep_point_role") is not None
+                             or annotation.get("brep_endpoint_source_key") is not None)
+        derived = None
+        if derived_requested:
+            if (reference.get("design_version") != project.get("current_version")
+                    or geometry.get("design_version") != project.get("current_version")):
+                statuses[annotation_id] = "仅来源索引：派生点引用与当前几何修订不一致"
+                continue
+            derived = _brep_derived_annotation_point(reference, annotation)
+            if derived is None:
+                statuses[annotation_id] = "仅来源索引：当前边派生点没有唯一可证明的来源"
+                continue
+        elif reference["kind"] == "vertex":
+            if (reference.get("design_version") != project.get("current_version")
+                    or geometry.get("design_version") != project.get("current_version")):
+                statuses[annotation_id] = "仅来源索引：顶点引用与当前几何修订不一致"
+                continue
+            if annotation.get("kind") != "linear":
+                statuses[annotation_id] = "仅来源索引：顶点只支持线性位置标注"
+                continue
+            keys = reference.get("source_keys", [])
+            if (reference.get("source_status") != "unique" or len(keys) != 1
+                    or annotation.get("brep_source_key") != keys[0]):
+                statuses[annotation_id] = "仅来源索引：当前顶点没有唯一可证明的来源"
+                continue
         matches = requested.get((reference["kind"], reference["fingerprint"]), [])
         if len(matches) != 1:
-            statuses[annotation_id] = ("仅来源索引：同版 STEP 未找到该 B-rep 面/边" if not matches
-                                       else "仅来源索引：同版 STEP 中有多个相同 B-rep 面/边")
+            statuses[annotation_id] = (f"仅来源索引：同版 STEP 未找到该 B-rep {label}" if not matches
+                                       else f"仅来源索引：同版 STEP 中有多个相同 B-rep {label}")
             continue
         try:
-            projection = _brep_annotation_projection(matches[0], reference)
+            if derived is not None:
+                edge = matches[0]
+                if derived["point_role"] == "endpoint":
+                    vertices = edge.Vertices()
+                    points = [vertex.Center().toTuple() for vertex in vertices]
+                    valid = (not edge.IsClosed() and len(vertices) == 2
+                             and sum(math.dist(point, derived["point_mm"]) <= 1e-5 for point in points) == 1)
+                else:
+                    center = edge._geomAdaptor().Circle().Location() if edge.geomType() == "CIRCLE" else None
+                    valid = center is not None and math.dist(center.Coord(), derived["point_mm"]) <= 1e-5
+                if not valid:
+                    statuses[annotation_id] = "仅来源索引：当前边派生点与同版 STEP 不一致"
+                    continue
+                containers = [solid for solid in step_shape.Solids() if edge in solid.Edges()]
+                if len(containers) != 1:
+                    statuses[annotation_id] = "仅来源索引：同版 STEP 派生点没有唯一实体上下文"
+                    continue
+                projection = _brep_annotation_projection(edge, reference, containers[0], derived["point_mm"])
+            elif reference["kind"] == "vertex":
+                from .cad import _vertex_topology_signature
+
+                if _vertex_topology_signature(matches[0])[1]["point_mm"] != reference["point_mm"]:
+                    statuses[annotation_id] = "仅来源索引：当前顶点坐标与同版 STEP 不一致"
+                    continue
+                containers = [solid for solid in step_shape.Solids() if matches[0] in solid.Vertices()]
+                if len(containers) != 1:
+                    statuses[annotation_id] = "仅来源索引：同版 STEP 顶点没有唯一实体上下文"
+                    continue
+                projection = _brep_annotation_projection(matches[0], reference, containers[0])
+            else:
+                projection = _brep_annotation_projection(matches[0], reference)
         except Exception:
             projection = None
         if projection is None:
-            statuses[annotation_id] = "仅来源索引：无法为该 B-rep 面/边生成稳定投影"
+            statuses[annotation_id] = f"仅来源索引：无法为该 B-rep {label}生成稳定投影"
             continue
         paths, target, direction = projection
         statuses[annotation_id] = "同版 STEP 唯一映射，已生成位置引线"
-        pages.append({"annotation": annotation, "part": part, "reference": reference,
+        pages.append({"annotation": annotation, "part": part, "reference": reference, "derived_point": derived,
                       "paths": paths, "target": target, "direction": direction})
     return pages, statuses
 
@@ -1191,13 +1394,17 @@ def _sketch_hole_face(solid, feature, sketch, instance, instances):
     if len(profile) != 1 or profile[0].get("type") != "circle":
         return None
     entity = profile[0]
-    constraints = sketch.get("constraints", [])
-    if any(constraint.get("kind") != "radius"
+    constraints = [item for item in sketch.get("constraints", []) if item.get("driving", True)]
+    if any(constraint.get("kind") not in ("radius", "diameter")
            or constraint.get("entity_ids") != [entity["entity_id"]]
            or constraint.get("value") is None for constraint in constraints):
         return None
-    radius = constraints[0]["value"] if constraints else entity["radius"]
-    if any(not math.isclose(constraint["value"], radius, rel_tol=1e-7, abs_tol=1e-4)
+    if sketch.get("plane") != "XY" and any(item["kind"] == "diameter" for item in constraints):
+        return None
+    radius = (constraints[0]["value"] / (2 if constraints[0]["kind"] == "diameter" else 1)
+              if constraints else entity["radius"])
+    if any(not math.isclose(constraint["value"] / (2 if constraint["kind"] == "diameter" else 1), radius,
+                           rel_tol=1e-7, abs_tol=1e-4)
            for constraint in constraints):
         return None
     transform = _instance_transform(instance, instances)
@@ -1282,7 +1489,7 @@ def _sketch_arc_edge_geometry(edge):
 
 
 def _sketch_arc_constraint_geometry(sketch, constraint):
-    if constraint.get("kind") not in ("radius", "arc_angle"):
+    if constraint.get("kind") not in ("radius", "diameter", "arc_angle"):
         return None
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     entity_id = constraint.get("entity_ids", [None])[0]
@@ -1297,20 +1504,24 @@ def _sketch_arc_constraint_geometry(sketch, constraint):
     if len(chords) != 1:
         return None
     chord = chords[0]
-    constraints = sketch.get("constraints", [])
-    related = [item for item in constraints if item.get("kind") in ("radius", "arc_angle")
+    constraints = [item for item in sketch.get("constraints", []) if item.get("driving", True)]
+    related = [item for item in constraints if item.get("kind") in ("radius", "diameter", "arc_angle")
                and arc["entity_id"] in item.get("entity_ids", [])]
     dimensions = related
     joins = [item for item in constraints if item.get("kind") == "coincident"
              and set(item.get("entity_ids", [])) == {arc["entity_id"], chord["entity_id"]}]
     if (constraint not in dimensions or not 1 <= len(dimensions) <= 2
-            or len({item["kind"] for item in dimensions}) != len(dimensions)
+            or len({"radius" if item["kind"] == "diameter" else item["kind"] for item in dimensions}) != len(dimensions)
             or len(joins) != 2
             or constraint.get("entity_ids") != [arc["entity_id"]]
             or any(item.get("entity_ids") != [arc["entity_id"]] or item.get("value") is None
                    for item in dimensions)
             or any(set(item.get("entity_ids", [])) != {arc["entity_id"], chord["entity_id"]}
                    for item in joins)):
+        return None
+    if any(item["kind"] == "diameter" for item in dimensions) and (
+            sketch.get("plane") != "XY" or len(profile) != 2
+            or len(constraints) != len(dimensions) + len(joins)):
         return None
     from .sketch_solver import solve_sketch
     report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
@@ -1332,8 +1543,9 @@ def _sketch_arc_constraint_geometry(sketch, constraint):
     if geometry is None:
         return None
     cx, cy, radius, start, sweep = geometry
-    if any(not math.isclose(radius, item["value"], rel_tol=1e-7, abs_tol=1e-4)
-           for item in dimensions if item["kind"] == "radius"):
+    if any(not math.isclose(radius, item["value"] / (2 if item["kind"] == "diameter" else 1),
+                           rel_tol=1e-7, abs_tol=1e-4)
+           for item in dimensions if item["kind"] in ("radius", "diameter")):
         return None
     if any(not math.isclose(abs(math.degrees(sweep)), abs(item["value"]), rel_tol=1e-7, abs_tol=1e-4)
            for item in dimensions if item["kind"] == "arc_angle"):
@@ -1437,7 +1649,8 @@ def _sketch_multiwire_circle_radius_face(solid, feature, sketch, instance, insta
                    if item.get("entity_id") == entity_id and item.get("type") == "circle"), None)
     if sketch.get("plane") != "XY" or len(profile) <= 1 or circle is None:
         return None
-    dimensions = [item for item in sketch.get("constraints", []) if entity_id in item.get("entity_ids", [])]
+    dimensions = [item for item in sketch.get("constraints", [])
+                  if item.get("driving", True) and entity_id in item.get("entity_ids", [])]
     if (constraint not in dimensions or not dimensions
             or any(item.get("kind") != "radius" or item.get("entity_ids") != [entity_id]
                    or item.get("value") is None for item in dimensions)):
@@ -1514,7 +1727,7 @@ def _sketch_multiwire_circle_radius_face(solid, feature, sketch, instance, insta
 
 def _sketch_arc_chord_side_faces(solid, feature, sketch, instance, instances):
     constraint = next((item for item in sketch.get("constraints", [])
-                       if item.get("kind") in ("radius", "arc_angle")), None)
+                       if item.get("driving", True) and item.get("kind") in ("radius", "diameter", "arc_angle")), None)
     geometry = _sketch_arc_constraint_geometry(sketch, constraint) if constraint else None
     transform = _instance_transform(instance, instances)
     if geometry is None or transform is None:
@@ -1756,7 +1969,9 @@ def _sketch_distance_geometry(first_start, first_end, second_start, second_end, 
                          for axis in range(2))
                    for index, (start, end) in enumerate(((first_start, first_end),
                                                         (second_start, second_end))))
-    return points if math.isclose(math.dist(*points), constraint["value"], rel_tol=1e-7, abs_tol=1e-4) else None
+    axis = {"horizontal_distance": 0, "vertical_distance": 1}.get(constraint.get("kind"))
+    measured = math.dist(*points) if axis is None else points[1][axis] - points[0][axis]
+    return points if math.isclose(measured, constraint["value"], rel_tol=1e-7, abs_tol=1e-4) else None
 
 
 def _sketch_angle_geometry(sketch, constraint):
@@ -1871,6 +2086,8 @@ def _sketch_rectangle_faces(solid, feature, sketch, instance, instances):
         return None
     lines = {item["entity_id"]: item for item in profile}
     for constraint in sketch.get("constraints", []):
+        if not constraint.get("driving", True):
+            continue
         line = lines.get(constraint.get("entity_ids", [None])[0])
         if constraint.get("kind") == "length":
             if (line is None or constraint.get("value") is None
@@ -2148,13 +2365,18 @@ def _sketch_polygon_distance_faces(solid, feature, sketch, instance, instances, 
     profile = [item for item in sketch.get("entities", []) if not item.get("construction")]
     lines = {item["entity_id"]: item for item in profile if item.get("type") == "line"}
     entity_ids = constraint.get("entity_ids", [])
+    axis_distance = constraint.get("kind") in ("horizontal_distance", "vertical_distance")
     if (sketch.get("plane") != "XY" or not lines
-            or constraint.get("kind") != "distance" or len(entity_ids) != 2
+            or constraint.get("kind") not in ("distance", "horizontal_distance", "vertical_distance")
+            or (axis_distance and (len(profile) != len(lines) or feature.get("type") != "cut"))
+            or len(entity_ids) != 2
             or any(entity_id not in lines for entity_id in entity_ids)):
         return None
     from .sketch_solver import solve_sketch
     report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
     if not wires or report["closed_wire_count"] != len(wires) or _sketch_wire_edges(profile, entity_edges, wires) is None:
+        return None
+    if axis_distance and len(wires) != 1:
         return None
     first, second = (entity_edges[entity_id] for entity_id in entity_ids)
     if first.geomType() != "LINE" or second.geomType() != "LINE":
@@ -2735,6 +2957,9 @@ def _step_dimension_annotations(project, step_shape):
             sketch = sketches.get(annotation.get("sketch_id"))
             sketch_constraint = next((item for item in sketch.get("constraints", [])
                                       if item["constraint_id"] == annotation.get("constraint_id")), None) if sketch else None
+            if sketch_constraint is not None and not sketch_constraint.get("driving", True):
+                statuses[annotation["annotation_id"]] = "仅参数索引：参考尺寸不能作为制造公差目标"
+                continue
             consumers = [item for item in features.values() if item.get("type") in ("cut", "hole")
                          and item.get("parameters", {}).get("sketch_id") == annotation.get("sketch_id")]
             if sketch is None or sketch_constraint is None or len(consumers) != 1:
@@ -2742,7 +2967,8 @@ def _step_dimension_annotations(project, step_shape):
                 continue
             feature = consumers[0]
             parameter = (sketch_constraint.get("kind") if sketch_constraint.get("kind")
-                         in ("radius", "distance", "angle", "arc_angle", "orientation") else "length")
+                         in ("radius", "diameter", "distance", "horizontal_distance", "vertical_distance",
+                             "angle", "arc_angle", "orientation") else "length")
             value = sketch_constraint.get("value")
             projection_annotation = {**annotation, "feature_id": feature["feature_id"],
                                      "parameter": parameter, "sketch_constraint": sketch_constraint,
@@ -2802,7 +3028,8 @@ def _step_dimension_annotations(project, step_shape):
                                          and feature.get("target_definition_id") is None)
         is_sketch_cut = (feature.get("type") in ("cut", "hole")
                          and (parameter == "length" or sketch_constraint is not None
-                              and parameter in ("radius", "distance", "angle", "arc_angle", "orientation"))
+                              and parameter in ("radius", "diameter", "distance", "horizontal_distance", "vertical_distance",
+                                                "angle", "arc_angle", "orientation"))
                          and (definitions.get(feature.get("target_definition_id"), {}).get("manufacturing") or {}).get("process") == "cnc")
         is_sketch_angle = (sketch_constraint is not None and parameter in ("angle", "arc_angle", "orientation")
                            and feature.get("type") == "cut" and is_sketch_cut)
@@ -2828,23 +3055,23 @@ def _step_dimension_annotations(project, step_shape):
                                        if sketch_constraint is not None
                                        and item.get("entity_id") in sketch_constraint.get("entity_ids", [])), None)
                         tilted_circle = (sketch_constraint is not None
-                                         and sketch_constraint.get("kind") == "radius"
+                                         and sketch_constraint.get("kind") in ("radius", "diameter")
                                          and target is not None and target.get("type") == "circle")
                         tilted_line = (sketch_constraint is not None
                                        and sketch_constraint.get("kind") == "length"
                                        and parameter == "length"
                                        and target is not None and target.get("type") == "line")
                         tilted_arc = (sketch_constraint is not None
-                                      and sketch_constraint.get("kind") in ("radius", "arc_angle")
-                                      and parameter in ("radius", "arc_angle")
+                                      and sketch_constraint.get("kind") in ("radius", "diameter", "arc_angle")
+                                      and parameter in ("radius", "diameter", "arc_angle")
                                       and target is not None and target.get("type") == "arc")
                         tilted_orientation = (sketch_constraint is not None
                                              and sketch_constraint.get("kind") == "orientation"
                                              and parameter == "orientation"
                                              and target is not None and target.get("type") == "line")
                         tilted_distance = (sketch_constraint is not None
-                                           and sketch_constraint.get("kind") == "distance"
-                                           and parameter == "distance"
+                                           and sketch_constraint.get("kind") in ("distance", "horizontal_distance", "vertical_distance")
+                                           and parameter in ("distance", "horizontal_distance", "vertical_distance")
                                            and target is not None and target.get("type") == "line")
                         tilted_angle = (sketch_constraint is not None
                                         and sketch_constraint.get("kind") == "angle"
@@ -2884,7 +3111,8 @@ def _step_dimension_annotations(project, step_shape):
                                  or is_rib_position_dimension
                                  or is_rib_dimension
                                  and any(abs(value) > 1e-8 for value in transform[1:]))
-                            and not (is_pocket or is_pocket_radius or is_counterbore or is_sketch_cut)):
+                            and not (is_pocket or is_pocket_radius or is_counterbore
+                                     or is_sketch_cut and parameter not in ("horizontal_distance", "vertical_distance"))):
                         local_projection = True
                     matches = [(index, solid) for index, solid in enumerate(solids)
                                if _step_solid_matches_part(solid, part)]
@@ -3412,7 +3640,14 @@ def _step_dimension_annotations(project, step_shape):
                                                  if sketch["plane"] != "XY" else
                                                  "倾斜侧视 / STEP 多边形直壁长度" if transform is None else
                                                  "侧视 / STEP 多边形直壁长度")
-                            elif sketch_constraint.get("kind") == "radius":
+                            elif sketch_constraint.get("kind") in ("radius", "diameter"):
+                                is_diameter = sketch_constraint["kind"] == "diameter"
+                                radial_label = "直径" if is_diameter else "半径"
+                                profile_entities = [item for item in sketch["entities"] if not item.get("construction")]
+                                if is_diameter and (sketch.get("plane") != "XY"
+                                                    or len(profile_entities) not in (1, 2)):
+                                    reason = "仅参数索引：直径只支持 XY 单圆或圆弧与弦线轮廓"
+                                    break
                                 entity = next((item for item in sketch["entities"]
                                                if item["entity_id"] == sketch_constraint["entity_ids"][0]), None)
                                 if entity is not None and entity.get("type") == "circle":
@@ -3428,6 +3663,9 @@ def _step_dimension_annotations(project, step_shape):
                                         else:
                                             subshape = None
                                     else:
+                                        if is_diameter:
+                                            reason = "仅参数索引：直径只支持唯一单圆切削轮廓"
+                                            break
                                         if _duplicate_profile_feature(features.values(), sketches, feature):
                                             reason = "仅参数索引：不同草图引用同一 STEP 多圆切削侧壁"
                                             break
@@ -3442,10 +3680,11 @@ def _step_dimension_annotations(project, step_shape):
                                     if subshape is None:
                                         reason = "仅参数索引：圆半径、位置和轴向范围不能唯一匹配 STEP 圆柱"
                                         break
-                                    model_size = (2 * value, 2 * value)
+                                    model_size = (value, value) if is_diameter else (2 * value, 2 * value)
                                     view_name, subshape_kind = (
-                                        f"俯视 / {sketch['plane']} 草图圆半径" if sketch["plane"] == "XY" else
-                                        f"沿切削轴 / {sketch['plane']} 草图圆半径", "sketch-hole-radius")
+                                        f"俯视 / {sketch['plane']} 草图圆{radial_label}" if sketch["plane"] == "XY" else
+                                        f"沿切削轴 / {sketch['plane']} 草图圆{radial_label}",
+                                        "sketch-hole-diameter" if is_diameter else "sketch-hole-radius")
                                 elif entity is not None and entity.get("type") == "arc" and feature.get("type") == "cut":
                                     if _duplicate_profile_feature(features.values(), sketches, feature):
                                         reason = "仅参数索引：不同草图引用同一 STEP 侧壁"
@@ -3463,16 +3702,16 @@ def _step_dimension_annotations(project, step_shape):
                                             subshape, sketch["plane"],
                                             _instance_transform(mapping_instance, mapping_instances))
                                         projected_paths = _projected_paths(view_shape, (0, 0, 1))
-                                        view_name = f"沿切削轴 / {sketch['plane']} 草图圆弧半径"
+                                        view_name = f"沿切削轴 / {sketch['plane']} 草图圆弧{radial_label}"
                                     else:
-                                        view_name = "俯视 / XY 草图圆弧半径"
-                                    subshape_kind = "sketch-arc-radius"
+                                        view_name = f"俯视 / XY 草图圆弧{radial_label}"
+                                    subshape_kind = "sketch-arc-diameter" if is_diameter else "sketch-arc-radius"
                                 else:
-                                    reason = "仅参数索引：半径约束不是当前支持的圆或圆弧"
+                                    reason = f"仅参数索引：{radial_label}约束不是当前支持的圆或圆弧"
                                     break
                                 axis, direction = 0, circle_projection_direction or (0, 0, 1)
                                 if abs(direction[2]) < 1 - 1e-7:
-                                    view_name = f"沿切削轴 / {sketch['plane']} 草图圆半径"
+                                    view_name = f"沿切削轴 / {sketch['plane']} 草图圆{radial_label}"
                             elif sketch_constraint.get("kind") == "arc_angle":
                                 if _duplicate_profile_feature(features.values(), sketches, feature):
                                     reason = "仅参数索引：不同草图引用同一 STEP 侧壁"
@@ -3534,6 +3773,23 @@ def _step_dimension_annotations(project, step_shape):
                                     orientation_geometry = (cx, cy, radius, transform[0], math.radians(degrees))
                                     view_name = "俯视 / XY 草图方向角"
                                 axis, direction = 0, (0, 0, 1)
+                            elif sketch_constraint.get("kind") in ("horizontal_distance", "vertical_distance"):
+                                if value == 0:
+                                    reason = "仅参数索引：零跨度轴距不生成尺寸箭头"
+                                    break
+                                if _duplicate_profile_feature(features.values(), sketches, feature):
+                                    reason = "仅参数索引：不同草图引用同一 STEP 多边形定位轮廓"
+                                    break
+                                mapped = _sketch_polygon_distance_faces(
+                                    solid, feature, sketch, mapping_instance,
+                                    mapping_instances, sketch_constraint)
+                                if mapped is None:
+                                    reason = "仅参数索引：轴距参数点或单线框 STEP 侧壁不能唯一映射"
+                                    break
+                                subshape, constraint_points, model_size = mapped
+                                axis, direction = (0 if parameter == "horizontal_distance" else 1), (0, 0, 1)
+                                view_name = "俯视 / XY 草图局部轴距"
+                                subshape_kind = "sketch-polygon-axis-distance"
                             elif sketch_constraint.get("kind") == "distance":
                                 faces = _sketch_rectangle_faces(solid, feature, sketch,
                                                                 mapping_instance, mapping_instances)
@@ -3652,8 +3908,9 @@ def _step_dimension_annotations(project, step_shape):
                         elif sketch_constraint is None and subshape is not None:
                             circle = next(item for item in sketch["entities"]
                                           if item.get("type") == "circle" and not item.get("construction"))
-                            radius = next((item["value"] for item in sketch.get("constraints", [])
-                                           if item.get("kind") == "radius"), circle["radius"])
+                            radius = next((item["value"] / (2 if item["kind"] == "diameter" else 1)
+                                           for item in sketch.get("constraints", [])
+                                           if item.get("driving", True) and item.get("kind") in ("radius", "diameter")), circle["radius"])
                             model_size = (feature["parameters"]["length"], 2 * radius)
                             subshape_kind = "sketch-hole-wall"
                             view_name = {"XY": "侧视 / YZ 圆孔壁", "XZ": "侧视 / YZ 圆孔壁",
@@ -3784,15 +4041,16 @@ def _step_dimension_annotations(project, step_shape):
                            or is_rib_position_dimension
                            or is_opening_position_dimension
                            or sketch_constraint is not None
-                           and (sketch_constraint.get("kind") == "distance"
+                           and (sketch_constraint.get("kind") in ("distance", "horizontal_distance", "vertical_distance")
                                 or subshape_kind == "sketch-rect-length") else {}),
                         **({"angle_geometry": angle_geometry} if sketch_constraint is not None
                            and sketch_constraint.get("kind") == "angle" or is_shell_draft_angle
                            else {}),
                         **({"radius_geometry": radius_geometry} if is_pocket_radius or is_shell_corner_radius
                            or is_sheet_cutout_size_dimension and parameter == "corner_radius" or
-                           sketch_constraint is not None and sketch_constraint.get("kind") == "radius"
-                           and subshape_kind in ("sketch-arc-radius", "sketch-hole-radius") else {}),
+                           sketch_constraint is not None and sketch_constraint.get("kind") in ("radius", "diameter")
+                           and subshape_kind in ("sketch-arc-radius", "sketch-hole-radius",
+                                                "sketch-arc-diameter", "sketch-hole-diameter") else {}),
                         **({"arc_geometry": arc_geometry} if sketch_constraint is not None
                            and sketch_constraint.get("kind") == "arc_angle" else {}),
                         **({"orientation_geometry": orientation_geometry} if sketch_constraint is not None
@@ -4209,10 +4467,16 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         elif detail.get("subshape_kind") == "shell-draft-angle":
             target = (f"{feature['name']}.{PARAMETER_LABELS[annotation['parameter']]} "
                       f"{value:g}° ±{annotation['value']:g}°")
-    elif constraint.get("kind") == "radius":
+    elif constraint.get("kind") in ("radius", "diameter"):
         value = constraint["value"]
+        radial_label = "直径 Ø" if constraint["kind"] == "diameter" else "半径 R"
         target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
-                  f"{constraint['entity_ids'][0]} 半径 R{value:g} ±{annotation['value']:g} mm")
+                  f"{constraint['entity_ids'][0]} {radial_label}{value:g} ±{annotation['value']:g} mm")
+    elif constraint.get("kind") in ("horizontal_distance", "vertical_distance"):
+        value = constraint["value"]
+        symbol = "ΔX" if constraint["kind"] == "horizontal_distance" else "ΔY"
+        target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
+                  f"{' → '.join(constraint['entity_ids'])} {symbol} {value:g} ±{annotation['value']:g} mm")
     elif constraint.get("kind") == "distance":
         value = constraint["value"]
         target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
@@ -4234,8 +4498,10 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         target = (f"{annotation['sketch_name']}.{constraint['constraint_id']} · "
                   f"{constraint['entity_ids'][0]} 长度 {value:g} ±{annotation['value']:g} mm")
     radius_detail = detail.get("subshape_kind") in (
-        "sketch-hole-radius", "sketch-arc-radius", "pocket-corner-radius", "shell-corner-radius",
+        "sketch-hole-radius", "sketch-arc-radius", "sketch-hole-diameter", "sketch-arc-diameter",
+        "pocket-corner-radius", "shell-corner-radius",
         "sheet-cutout-corner-radius")
+    axis_distance_detail = detail.get("subshape_kind") == "sketch-polygon-axis-distance"
     distance_detail = detail.get("subshape_kind") in (
         "sketch-rect-distance", "sketch-polygon-distance", "sketch-rect-length", "pocket-bottom",
         "shell-wall-thickness", "shell-floor-thickness", "opening-x-position", "opening-z-position",
@@ -4250,7 +4516,7 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
     arc_angle_detail = detail.get("subshape_kind") == "sketch-arc-angle"
     if radius_detail:
         horizontal = vertical = target
-    elif distance_detail or angle_detail or orientation_detail or arc_angle_detail:
+    elif distance_detail or axis_distance_detail or angle_detail or orientation_detail or arc_angle_detail:
         horizontal = vertical = target
     elif detail.get("subshape_kind") == "sketch-rect-profile":
         horizontal = target if detail["axis"] == 0 else f"STEP 外形 X {detail['model_size'][0]:g} mm"
@@ -4324,8 +4590,12 @@ def _draw_step_dimension_page(detail, font, project, step_sha256):
         ax.plot([point[0] for point in path], [point[1] for point in path],
                 color="#263f4f", linewidth=0.7)
     if radius_detail:
-        _radius_leader(ax, detail["paths"], f"R{value:g} ±{annotation['value']:g} mm", font,
+        symbol = "Ø" if constraint is not None and constraint["kind"] == "diameter" else "R"
+        _radius_leader(ax, detail["paths"], f"{symbol}{value:g} ±{annotation['value']:g} mm", font,
                        detail.get("radius_geometry"))
+    elif axis_distance_detail:
+        _axis_distance_dimension(ax, detail["paths"], detail["constraint_points"], detail["axis"],
+                                 f"{symbol} {value:g} ±{annotation['value']:g} mm", font)
     elif distance_detail:
         label = (f"Ø{value:g} ±{annotation['value']:g} mm"
                  if detail.get("subshape_kind") == "sheet-cutout-hole-diameter"
@@ -4376,7 +4646,7 @@ def _draw_brep_position_page(detail, font, project, step_sha256):
     else:
         value = f"±{annotation['value']:g}{'°' if annotation['kind'] == 'angular' else ' mm'}"
     fig = plt.figure(figsize=(16.54, 11.69), facecolor="white")
-    part_label = "面" if reference["kind"] == "face" else "边"
+    part_label = _brep_position_label(reference, annotation)
     title = f"{part['name']} · B-rep {part_label}位置标注"
     fig.text(0.055, 0.97, title, va="top", fontsize=18, fontproperties=font,
              weight="bold", color="#233c4c")
@@ -4389,8 +4659,8 @@ def _draw_brep_position_page(detail, font, project, step_sha256):
     for path in detail["paths"]:
         ax.plot([point[0] for point in path], [point[1] for point in path],
                 color="#263f4f", linewidth=0.85)
-    xs = [point[0] for path in detail["paths"] for point in path]
-    ys = [point[1] for path in detail["paths"] for point in path]
+    xs = [point[0] for path in detail["paths"] for point in path] + [detail["target"][0]]
+    ys = [point[1] for path in detail["paths"] for point in path] + [detail["target"][1]]
     span = max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
     margin = span * 0.15
     ax.set_xlim(min(xs) - margin, max(xs) + margin)
@@ -4398,12 +4668,18 @@ def _draw_brep_position_page(detail, font, project, step_sha256):
     ax.set_aspect("equal", adjustable="box")
     ax.axis("off")
     ax.scatter([detail["target"][0]], [detail["target"][1]], color="#bd573d", s=18, zorder=4)
-    ax.annotate(value, xy=detail["target"], xycoords="data", xytext=(0.76, 0.88),
+    label_position = (0.76, 0.88)
+    if detail.get("derived_point") is not None:
+        target_fraction = tuple((coordinate - bounds[0]) / (bounds[1] - bounds[0])
+                                for coordinate, bounds in zip(detail["target"], (ax.get_xlim(), ax.get_ylim())))
+        if math.dist(target_fraction, label_position) < 0.12:
+            label_position = (0.24, 0.88)
+    ax.annotate(value, xy=detail["target"], xycoords="data", xytext=label_position,
                 textcoords="axes fraction", ha="center", va="bottom", fontproperties=font,
                 fontsize=11, color="#9b452e",
                 arrowprops={"arrowstyle": "-|>", "color": "#bd573d", "linewidth": 0.8,
                             "connectionstyle": "angle3,angleA=0,angleB=90"})
-    point = reference["point_mm"]
+    point = (detail.get("derived_point") or reference)["point_mm"]
     fig.text(0.055, 0.11,
              f"目标参考坐标：X {point[0]:.3f}, Y {point[1]:.3f}, Z {point[2]:.3f} mm · 引用 {reference['reference_id']}",
              fontsize=8, fontproperties=font, color="#334b5b")

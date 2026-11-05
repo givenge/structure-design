@@ -153,6 +153,7 @@ export const defaults: Record<string, Record<string, number | string | boolean |
   sheet_blank: { length: 100, width: 60, thickness: 2 },
   flange: { side: "front", direction: "up", position: 4, length: 42, height: 15, inside_radius: 2, corner_relief: 4 },
   sheet_cutout: { shape: "hole", x: 50, y: 30, length: 6, width: 6, corner_radius: 0, min_edge_distance: 4 },
+  extrude: { sketch_id: "", length: 10, reverse: false },
   cut: { sketch_id: "", length: 10, reverse: false, channel_group_id: "", channel_expected_port_count: null, channel_port_id: "", channel_bore_diameter_target_mm: null, channel_seat_diameter_target_mm: null, channel_seat_length_target_mm: null },
   hole: { sketch_id: "", length: 10, reverse: false, channel_group_id: "", channel_expected_port_count: null, channel_port_id: "", channel_bore_diameter_target_mm: null, channel_seat_diameter_target_mm: null, channel_seat_length_target_mm: null },
   fillet: { target_feature_id: "", size: 1, edge_set: "all", edge_reference_id: "", edge_fingerprint: "", edge_part_id: "", topology_design_version: 0, face_reference_id: "", face_fingerprint: "", face_part_id: "", face_topology_design_version: 0 },

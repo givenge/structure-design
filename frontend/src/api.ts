@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { materialCatalogSchema, processCatalogSchema, type MaterialSnapshot, type ProcessCatalogEntry } from "./materials";
 import type { Bom } from "./bom";
-import { staticAnalysisRunSchema, type StaticField } from "./schema";
+import { staticAnalysisRunSchema, sketchSchema, sketchPreviewSchema, referenceDimensionsMatch, toolResponseSchema,
+  type StaticField, type Sketch, type SketchPreview } from "./schema";
 const base = "/api/v1";
 let token: string | null | undefined;
 export class ServiceUnavailableError extends Error {}
@@ -33,7 +34,8 @@ export async function request(
   let response: Response;
   try {
     response = await fetch(`${base}${path}`, { ...init, headers });
-  } catch {
+  } catch (error) {
+    if (init.signal?.aborted) throw error;
     throw new ServiceUnavailableError(
       "设计服务未连接。请启动 FastAPI 服务后重试。",
     );
@@ -125,6 +127,35 @@ export async function loadBom(projectId: string, version: number): Promise<Bom> 
   const bom = bomSchema.parse(await request(`/projects/${encodeURIComponent(projectId)}/bom?version=${version}`));
   if (bom.project_id !== projectId || bom.design_version !== version) throw new Error("返回的 BOM 与请求的项目或版本不同");
   return bom;
+}
+export async function previewSketch(projectId: string, expectedVersion: number, sketch: Sketch, signal?: AbortSignal): Promise<SketchPreview> {
+  if (!Number.isInteger(expectedVersion) || expectedVersion < 1) throw new Error("设计版本必须是正整数");
+  const source = sketchSchema.parse(sketch);
+  const response = toolResponseSchema.parse(await request(`/projects/${encodeURIComponent(projectId)}/tools`, {
+    method: "POST", signal,
+    body: JSON.stringify({ tool: "preview_sketch", expected_version: expectedVersion, arguments: { sketch: source } }),
+  }));
+  const preview = sketchPreviewSchema.parse(response.result), report = preview.report;
+  if (response.project.id !== projectId || response.project.current_version !== expectedVersion
+    || preview.source_version !== expectedVersion)
+    throw new VersionConflictError("草图预览与请求的项目或版本不同，请重新求解");
+  if (report.sketch_id !== source.sketch_id || report.plane !== source.plane
+    || report.origin.some((value, axis) => value !== source.origin[axis])
+    || report.datum_definition_id !== source.datum_definition_id || report.datum_id !== source.datum_id
+    || report.entity_count !== source.entities.length || report.constraint_count !== source.constraints.length)
+    throw new Error("草图预览报告与请求的草图不同");
+  if (!referenceDimensionsMatch(source, report)) throw new Error("参考尺寸实测报告与请求的草图不同");
+  if (["contradictory", "invalid_geometry"].includes(report.status)) {
+    if (preview.entities.length) throw new Error("失败的草图预览不能包含求解实体");
+  } else {
+    const entities = new Map(source.entities.map((entity) => [entity.entity_id, entity]));
+    if (preview.entities.length !== source.entities.length || preview.entities.some((entity) => {
+      const original = entities.get(entity.entity_id);
+      return !original || original.type !== entity.type || original.construction !== entity.construction;
+    })) throw new Error("草图预览实体与请求的草图不同");
+    sketchSchema.parse({ ...source, entities: preview.entities });
+  }
+  return preview;
 }
 export async function download(
   projectId: string,

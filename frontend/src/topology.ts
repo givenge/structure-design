@@ -17,19 +17,23 @@ function multiplyQuaternion([ax, ay, az, aw]: Quaternion, [bx, by, bz, bw]: Quat
     aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz];
 }
 
-export function faceFrameInDefinition(project: Project, selection: TopologySelection): { point: Vector3; normal: Vector3 } | null {
+function referenceFrameInDefinition(project: Project, selection: TopologySelection): { point: Vector3; normal: Vector3 | null } | null {
   const instance = project.instances.find((item) => item.instance_id === selection.partId);
   const definition = instance && project.part_definitions.find((item) => item.definition_id === instance.definition_id);
   const part = project.geometry?.parts.find((item) => item.part_id === selection.partId);
   const { reference } = selection;
-  if (!instance || !definition || !part || reference.kind !== "face" || reference.geometry_type !== "PLANE"
-    || !reference.normal || !reference.selectable || selection.designVersion !== project.current_version) return null;
+  if (!instance || !definition || !part || !reference.selectable || selection.designVersion !== project.current_version
+    || reference.design_version !== project.current_version || project.geometry?.design_version !== project.current_version) return null;
   const chain: PartInstance[] = [];
+  const seen = new Set<string>();
   let current: PartInstance | undefined = instance;
   while (current) {
+    if (seen.has(current.instance_id)) return null;
+    seen.add(current.instance_id);
     chain.unshift(current);
-    current = current.parent_instance_id
-      ? project.instances.find((item) => item.instance_id === current!.parent_instance_id) : undefined;
+    const parentId: string | null = current.parent_instance_id;
+    current = parentId ? project.instances.find((item) => item.instance_id === parentId) : undefined;
+    if (parentId && !current) return null;
   }
   let translation: Vector3 = [0, 0, 0], rotation: Quaternion = [0, 0, 0, 1];
   for (const item of chain) {
@@ -40,15 +44,46 @@ export function faceFrameInDefinition(project: Project, selection: TopologySelec
   const inverse = (q: Quaternion): Quaternion => [-q[0], -q[1], -q[2], q[3]];
   const invRotation = inverse(rotation);
   let point = rotateVector(reference.point_mm.map((value, axis) => value - translation[axis]) as Vector3, invRotation);
-  let normal = rotateVector(reference.normal, invRotation);
+  let normal = reference.normal ? rotateVector(reference.normal, invRotation) : null;
   if (definition.source_part_id !== null) {
     if (chain.length !== 1 || !part.local_bbox) return null;
     const pivot = part.local_bbox.min, pose = instance.pose, localInverse = inverse(pose.rotation_xyzw);
     point = rotateVector(reference.point_mm.map((value, axis) => value - pivot[axis] - pose.translation_mm[axis]) as Vector3,
       localInverse).map((value, axis) => value + pivot[axis]) as Vector3;
-    normal = rotateVector(reference.normal, localInverse);
+    normal = reference.normal ? rotateVector(reference.normal, localInverse) : null;
   }
   return { point, normal };
+}
+
+export function faceFrameInDefinition(project: Project, selection: TopologySelection): { point: Vector3; normal: Vector3 } | null {
+  if (selection.reference.kind !== "face" || selection.reference.geometry_type !== "PLANE") return null;
+  const frame = referenceFrameInDefinition(project, selection);
+  return frame?.normal ? { point: frame.point, normal: frame.normal } : null;
+}
+
+export function vertexPointInDefinition(project: Project, selection: TopologySelection): Vector3 | null {
+  const reference = project.geometry?.parts.find((part) => part.part_id === selection.partId)?.topology_refs
+    .find((item) => item.reference_id === selection.reference.reference_id);
+  if (!reference || reference.kind !== "vertex" || reference.geometry_type !== "VERTEX"
+    || reference.fingerprint !== selection.reference.fingerprint || reference.source_status !== "unique"
+    || reference.source_keys?.length !== 1) return null;
+  return referenceFrameInDefinition(project, { ...selection, reference })?.point ?? null;
+}
+
+export function derivedPointInDefinition(project: Project, selection: TopologySelection): Vector3 | null {
+  const reference = project.geometry?.parts.find((part) => part.part_id === selection.partId)?.topology_refs
+    .find((item) => item.reference_id === selection.reference.reference_id);
+  const selected = selection.edgePoint;
+  if (!reference || reference.kind !== "edge" || !selected
+    || reference.fingerprint !== selection.reference.fingerprint || reference.source_status !== "unique"
+    || reference.source_keys?.length !== 1) return null;
+  const matches = reference.derived_points.filter((item) => item.point_role === selected.point_role
+    && item.endpoint_source_key === selected.endpoint_source_key);
+  const derived = matches.length === 1 ? matches[0] : undefined;
+  if (!derived || derived.source_status !== "unique"
+    || (derived.point_role === "center" ? reference.geometry_type !== "CIRCLE" || derived.endpoint_source_key !== null
+      : !derived.endpoint_source_key)) return null;
+  return referenceFrameInDefinition(project, { ...selection, reference: { ...reference, point_mm: derived.point_mm } })?.point ?? null;
 }
 
 export function quaternionForNormal(normal: Vector3): Quaternion {

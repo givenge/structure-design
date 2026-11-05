@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseProject, optimizationSchema, featureSchema, jointSchema, specSchema, dynamicsRunSchema, staticAnalysisRunSchema, drawingAnnotationSchema, sketchSchema } from "./schema";
+import { parseProject, optimizationSchema, featureSchema, jointSchema, specSchema, dynamicsRunSchema, staticAnalysisRunSchema, drawingAnnotationSchema, sketchSchema, sketchSolveReportSchema } from "./schema";
 import { manufacturingSettingsSchema, sheetMetalBendDataSchema } from "./materials";
 import { compareProjects } from "./compare";
 import { projectFixture } from "./schema.fixture";
@@ -8,18 +8,43 @@ describe("parameterized sketch input contract", () => {
     sketch_id: "editable-sketch", name: "编辑草图", plane: "XY" as const, origin: [0, 0, 0] as [number, number, number],
     datum_definition_id: null, datum_id: null,
     entities: [{ entity_id: "circle", type: "circle" as const, center: [0, 0] as [number, number], radius: 5, construction: false }],
-    constraints: [{ constraint_id: "radius", kind: "radius" as const, entity_ids: ["circle"], value: 5, positions: null }],
+    constraints: [{ constraint_id: "radius", driving: true, kind: "radius" as const, entity_ids: ["circle"], value: 5, positions: null }],
     created_at: "2026-10-29T00:00:00Z", modified_at: "2026-10-29T00:00:00Z",
   };
   it("accepts dimensions and constraints supported by the sketch model", () => {
     expect(sketchSchema.parse(sketch).constraints[0].kind).toBe("radius");
   });
+  it.each(["horizontal", "vertical", "parallel", "perpendicular", "equal"])("validates %s entity count, type and absent value", (kind) => {
+    const entities = ["a", "b"].map((entity_id) => ({ entity_id, type: "line", start: [0, 0], end: [10, 1], construction: false }));
+    const ids = ["horizontal", "vertical"].includes(kind) ? ["a"] : ["a", "b"];
+    const constraint = { constraint_id: "test", driving: true, kind, entity_ids: ids, value: null, positions: null };
+    expect(sketchSchema.parse({ ...sketch, entities, constraints: [constraint] }).constraints[0].kind).toBe(kind);
+    expect(() => sketchSchema.parse({ ...sketch, entities, constraints: [{ ...constraint, value: 1 }] })).toThrow("数值与类型不匹配");
+    expect(() => sketchSchema.parse({ ...sketch, entities, constraints: [{ ...constraint, entity_ids: ["a", "a"] }] })).toThrow("实体数量无效");
+    expect(() => sketchSchema.parse({ ...sketch, entities: [entities[0], { ...sketch.entities[0], entity_id: "b" }],
+      constraints: [{ ...constraint, entity_ids: ids.length === 1 ? ["b"] : ids }] })).toThrow(kind === "equal" ? "相等约束" : "仅适用于直线");
+  });
+  it("accepts equal radii for an arc and circle and rejects a nonpositive circle", () => {
+    const arc = { entity_id: "arc", type: "arc", start: [0, 0], through: [5, 5], end: [10, 0], construction: false };
+    expect(sketchSchema.parse({ ...sketch, entities: [...sketch.entities, arc], constraints: [
+      { constraint_id: "equal", driving: true, kind: "equal", entity_ids: ["arc", "circle"], value: null, positions: null },
+    ] }).constraints[0].kind).toBe("equal");
+    expect(() => sketchSchema.parse({ ...sketch, entities: [{ ...sketch.entities[0], radius: 0 }] })).toThrow();
+  });
+  it("retains redundant constraint counts separately from remaining freedom and conflict status", () => {
+    const report = { sketch_id: "test", plane: "XY", origin: [0, 0, 0], status: "overconstrained",
+      degrees_of_freedom: 2, redundant_constraints: 1, entity_count: 1, constraint_count: 2,
+      wire_count: 1, closed_wire_count: 0, reference_dimensions: [], diagnostics: ["冗余约束"] };
+    expect(sketchSolveReportSchema.parse(report)).toMatchObject({ status: "overconstrained", degrees_of_freedom: 2, redundant_constraints: 1 });
+    expect(sketchSolveReportSchema.parse({ ...report, status: "contradictory" }).status).toBe("contradictory");
+    expect(() => sketchSolveReportSchema.parse({ ...report, redundant_constraints: -1 })).toThrow();
+  });
   it("rejects unsupported point constraints on a full circle before staging", () => {
     expect(() => sketchSchema.parse({ ...sketch, constraints: [
-      { constraint_id: "coincident", kind: "coincident", entity_ids: ["circle", "circle-2"], value: null, positions: null },
+      { constraint_id: "coincident", driving: true, kind: "coincident", entity_ids: ["circle", "circle-2"], value: null, positions: null },
     ] })).toThrow("不存在的草图实体");
     expect(() => sketchSchema.parse({ ...sketch, constraints: [
-      { constraint_id: "fixed-point", kind: "fixed_point", entity_ids: ["circle"], value: 0.5, positions: null },
+      { constraint_id: "fixed-point", driving: true, kind: "fixed_point", entity_ids: ["circle"], value: 0.5, positions: null },
     ] })).toThrow("整圆不支持点约束");
   });
   it("rejects zero-length lines and degenerate arcs", () => {
@@ -37,13 +62,13 @@ describe("versioned CAD response boundary", () => {
     const part = project.geometry!.parts[0];
     const reference = { reference_id: `brep_${"a".repeat(64)}`, fingerprint: "b".repeat(64),
       design_version: 1, kind: "face" as const, geometry_type: "PLANE", point_mm: [0, 0, 0] as [number, number, number],
-      normal: [0, 0, 1] as [number, number, number], area_mm2: 100, selectable: true };
+      normal: [0, 0, 1] as [number, number, number], area_mm2: 100, selectable: true, derived_points: [] };
     part.topology_refs = [reference];
     project.part_definitions = [{ definition_id: "shell-definition", name: "下壳", kind: "manufactured",
       source_part_id: "shell", source_feature_ids: ["shell"], import_id: null, source_node_id: null,
       source_has_geometry: false, manufacturing: null, datums: [{ datum_id: "floor-plane", name: "底面",
         kind: "plane", pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] },
-        topology_source: { part_id: part.part_id, reference_id: reference.reference_id,
+        topology_source: { kind: "face", part_id: part.part_id, reference_id: reference.reference_id,
           fingerprint: reference.fingerprint, design_version: 1 }, status: "valid", invalid_reason: null }] }];
     project.instances = [{ instance_id: part.part_id, definition_id: "shell-definition", name: "下壳",
       pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: null }];
@@ -72,7 +97,7 @@ describe("versioned CAD response boundary", () => {
     const project = projectFixture(), part = project.geometry!.parts[0];
     part.topology_refs = [{ reference_id: `brep_${"a".repeat(64)}`, fingerprint: "b".repeat(64),
       design_version: 1, kind: "face", geometry_type: "PLANE", point_mm: [4, 5, 6], normal: [0, 0, 1],
-      area_mm2: 20, selectable: true }];
+      area_mm2: 20, selectable: true, derived_points: [] }];
     project.drawing_annotations = [{ annotation_id: "face-position", brep_part_id: part.part_id,
       brep_reference_id: part.topology_refs[0].reference_id, brep_design_version: 1,
       kind: "linear", value: 0.1, symbol: null, datum_ids: [], source_kind: "user_instruction",
@@ -127,7 +152,7 @@ describe("versioned CAD response boundary", () => {
       sketch_id: "hole-sketch", name: "孔轮廓", plane: "XY", origin: [0, 0, 0], datum_definition_id: null, datum_id: null,
       entities: [{ entity_id: "circle", type: "circle", center: [0, 0], radius: 1,
         construction: false }],
-      constraints: [{ constraint_id: "radius", kind: "radius", entity_ids: ["circle"],
+      constraints: [{ constraint_id: "radius", driving: true, kind: "radius", entity_ids: ["circle"],
         value: 1.5, positions: null }],
       created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
     }];
@@ -151,7 +176,7 @@ describe("versioned CAD response boundary", () => {
         { entity_id: "top", type: "line", start: [5, 4], end: [0, 4], construction: false },
         { entity_id: "bottom", type: "line", start: [0, 0], end: [5, 0], construction: false },
       ],
-      constraints: [{ constraint_id: "position", kind: "distance", entity_ids: ["left", "right"],
+      constraints: [{ constraint_id: "position", driving: true, kind: "distance", entity_ids: ["left", "right"],
         value: 5, positions: [0.5, 0.5] }],
       created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
     });
@@ -162,7 +187,7 @@ describe("versioned CAD response boundary", () => {
     }];
     expect(parseProject(project).drawing_annotations[0].constraint_id).toBe("position");
     project.sketches[1].constraints.push({
-      constraint_id: "angle", kind: "angle", entity_ids: ["bottom", "right"], value: -90, positions: null,
+      constraint_id: "angle", driving: true, kind: "angle", entity_ids: ["bottom", "right"], value: -90, positions: null,
     });
     project.drawing_annotations = [{
       annotation_id: "slot-angle-tolerance", sketch_id: "slot-sketch", constraint_id: "angle",
@@ -171,7 +196,7 @@ describe("versioned CAD response boundary", () => {
     }];
     expect(parseProject(project).drawing_annotations[0].kind).toBe("angular");
     project.sketches[1].constraints.push({
-      constraint_id: "orientation", kind: "orientation", entity_ids: ["bottom"], value: 0, positions: null,
+      constraint_id: "orientation", driving: true, kind: "orientation", entity_ids: ["bottom"], value: 0, positions: null,
     });
     project.drawing_annotations = [{
       annotation_id: "slot-orientation-tolerance", sketch_id: "slot-sketch", constraint_id: "orientation",
@@ -197,9 +222,9 @@ describe("versioned CAD response boundary", () => {
         { entity_id: "chord", type: "line", start: [-2, 0], end: [2, 0], construction: false },
       ],
       constraints: [
-        { constraint_id: "arc-radius", kind: "radius", entity_ids: ["arc"], value: 3, positions: null },
-        { constraint_id: "arc-join-a", kind: "coincident", entity_ids: ["arc", "chord"], value: null, positions: null },
-        { constraint_id: "arc-join-b", kind: "coincident", entity_ids: ["chord", "arc"], value: null, positions: null },
+        { constraint_id: "arc-radius", driving: true, kind: "radius", entity_ids: ["arc"], value: 3, positions: null },
+        { constraint_id: "arc-join-a", driving: true, kind: "coincident", entity_ids: ["arc", "chord"], value: null, positions: null },
+        { constraint_id: "arc-join-b", driving: true, kind: "coincident", entity_ids: ["chord", "arc"], value: null, positions: null },
       ],
       created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
     });
@@ -210,7 +235,7 @@ describe("versioned CAD response boundary", () => {
     }];
     expect(parseProject(project).drawing_annotations[0].constraint_id).toBe("arc-radius");
     project.sketches.find((sketch) => sketch.sketch_id === "arc-sketch")!.constraints.push({
-      constraint_id: "arc-angle", kind: "arc_angle", entity_ids: ["arc"], value: 120, positions: null,
+      constraint_id: "arc-angle", driving: true, kind: "arc_angle", entity_ids: ["arc"], value: 120, positions: null,
     });
     project.drawing_annotations = [{
       annotation_id: "arc-angle-tolerance", sketch_id: "arc-sketch", constraint_id: "arc-angle",
@@ -278,10 +303,10 @@ describe("versioned CAD response boundary", () => {
     part.topology_refs = [
       { reference_id: `brep_${"a".repeat(64)}`, kind: "face", geometry_type: "PLANE",
         fingerprint: "c".repeat(64), design_version: 1,
-        point_mm: [0, 0, 0], normal: [0, 0, 1], area_mm2: 10, selectable: true },
+        point_mm: [0, 0, 0], normal: [0, 0, 1], area_mm2: 10, selectable: true, derived_points: [] },
       { reference_id: `brep_${"b".repeat(64)}`, kind: "edge", geometry_type: "LINE",
         fingerprint: "d".repeat(64), design_version: 1,
-        point_mm: [5, 0, 0], length_mm: 10, selectable: true },
+        point_mm: [5, 0, 0], length_mm: 10, selectable: true, derived_points: [] },
     ];
     part.mesh.triangle_reference_indices = Array(part.mesh.triangles.length / 3).fill(0);
     part.mesh.edge_segments = [0, 0, 0, 10, 0, 0];
@@ -398,14 +423,14 @@ describe("versioned CAD response boundary", () => {
     project.sketches = [{
       sketch_id: "outline", name: "矩形轮廓", plane: "XY", origin: [0, 0, 0], datum_definition_id: null, datum_id: null,
       entities: [{ entity_id: "line", type: "line", start: [0, 0], end: [10, 0], construction: false }],
-      constraints: [{ constraint_id: "length", kind: "length", entity_ids: ["line"], value: 10, positions: null }],
+      constraints: [{ constraint_id: "length", driving: true, kind: "length", entity_ids: ["line"], value: 10, positions: null }],
       created_at: "2026-10-20T00:00:00Z", modified_at: "2026-10-20T00:00:00Z",
     }];
     project.geometry!.sketch_reports = [{
       sketch_id: "outline", plane: "XY", origin: [0, 0, 0], plane_frame: null,
       datum_definition_id: null, datum_id: null, status: "underconstrained",
-      degrees_of_freedom: 2, entity_count: 1, constraint_count: 1, wire_count: 1,
-      closed_wire_count: 0, diagnostics: ["草图仍有 2 个自由度"],
+      degrees_of_freedom: 2, redundant_constraints: 0, entity_count: 1, constraint_count: 1, wire_count: 1,
+      closed_wire_count: 0, reference_dimensions: [], diagnostics: ["草图仍有 2 个自由度"],
     }];
     expect(parseProject(project).geometry?.sketch_reports[0].degrees_of_freedom).toBe(2);
   });
