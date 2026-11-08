@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import copy
 import math
 
@@ -18,11 +19,11 @@ def stadium(length=20, radius=5):
     return {"sketch_id": "stadium", "name": "端点相切槽形", "plane": "XY", "origin": [0, 0, 0],
         "entities": [
             {"entity_id": "bottom", "type": "line", "start": [left, bottom], "end": [right, bottom]},
-            {"entity_id": "right", "type": "arc", "start": [right, bottom],
-             "through": [right + radius, center], "end": [right, bottom + 2 * radius]},
+            authored_arc({"entity_id": "right", "type": "arc", "start": [right, bottom],
+             "through": [right + radius, center], "end": [right, bottom + 2 * radius]}),
             {"entity_id": "top", "type": "line", "start": [right, bottom + 2 * radius], "end": [left, bottom + 2 * radius]},
-            {"entity_id": "left", "type": "arc", "start": [left, bottom + 2 * radius],
-             "through": [left - radius, center], "end": [left, bottom]},
+            authored_arc({"entity_id": "left", "type": "arc", "start": [left, bottom + 2 * radius],
+             "through": [left - radius, center], "end": [left, bottom]}),
             {"entity_id": "anchor", "type": "point", "position": [left, bottom], "construction": True},
         ], "constraints": [
             {"constraint_id": "fixed-anchor", "kind": "fixed", "entity_ids": ["anchor"]},
@@ -204,7 +205,7 @@ def test_tangent_invalid_types_parameters_and_reference_point_policy_are_rejecte
         invalids.append(sketch)
         sketch = stadium()
         sketch["entities"].append({"entity_id": "circle", "type": "circle", "center": [50, 0], "radius": 2})
-        sketch["constraints"] = [{"kind": "tangent", "entity_ids": ["circle", "right"]}]
+        sketch["constraints"] = [{"kind": "tangent", "entity_ids": ["circle", "bottom"]}]
         invalids.append(sketch)
         for sketch in invalids:
             response = client.post(url + "/tools", json={"tool": "create_sketch", "expected_version": project["current_version"],
@@ -229,7 +230,7 @@ def test_fixed_displaced_tangency_is_contradictory_and_update_keeps_previous_ste
         previous_step = path.read_bytes()
         failed = {"sketch_id": "stadium", "name": "固定错开的相切端点", "plane": "XY", "entities": [
             {"entity_id": "line", "type": "line", "start": [0, 0], "end": [2, 0]},
-            {"entity_id": "arc", "type": "arc", "start": [3, 0], "through": [4, 1], "end": [3, 2]}],
+            authored_arc({"entity_id": "arc", "type": "arc", "start": [3, 0], "through": [4, 1], "end": [3, 2]})],
             "constraints": [{"kind": "fixed", "entity_ids": ["line"]}, {"kind": "fixed", "entity_ids": ["arc"]},
                             {"kind": "tangent", "entity_ids": ["line", "arc"]}]}
         rejected_preview = preview(client, url, project, failed)
@@ -254,7 +255,7 @@ def test_multi_turn_arc_length_is_not_saved_as_a_different_half_circle(tmp_path)
         }})
         arc_sketch = {"sketch_id": "arc-length", "name": "相切半圆弧长", "plane": "XY", "entities": [
             {"entity_id": "line", "type": "line", "start": [-10, -5], "end": [0, -5]},
-            {"entity_id": "arc", "type": "arc", "start": [0, -5], "through": [5, 0], "end": [0, 5]}],
+            authored_arc({"entity_id": "arc", "type": "arc", "start": [0, -5], "through": [5, 0], "end": [0, 5]})],
             "constraints": [{"kind": "fixed", "entity_ids": ["line"]},
                             {"kind": "tangent", "entity_ids": ["line", "arc"]},
                             {"kind": "radius", "entity_ids": ["arc"], "value": 5},

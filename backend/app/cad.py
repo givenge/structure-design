@@ -761,12 +761,12 @@ def _snap_fit_geometry(p: dict, shell: dict, lid: dict, feature_id: str, source_
     clip = topology.boolean(beam, connector, "fuse", source_origin)
     for part in (neck, head):
         clip = topology.boolean(clip, part, "fuse", source_origin)
-    _valid(clip, feature_id)
+    clip = _valid(clip, feature_id)
     window = topology.translated(topology.box(p["beam_width"] + 2 * p["clearance"], window_range[1] - window_range[0],
                                               p["hook_height"] + p["clearance"] + 2 * EPS,
                                               [source_origin, "window"]),
                                  (x0 - p["clearance"], window_range[0], z0 - EPS))
-    _valid(window, feature_id)
+    window = _valid(window, feature_id)
     return clip, window
 
 
@@ -815,7 +815,14 @@ def _drafted_rounded_box(length: float, width: float, height: float, radius: flo
 
 
 def _valid(shape: cq.Shape, feature_id: str, solids: int = 1) -> cq.Shape:
-    if shape.isNull() or not shape.isValid() or len(shape.Solids()) != solids or not math.isfinite(shape.Volume()) or shape.Volume() <= EPS:
+    if shape.isNull() or not shape.isValid() or len(shape.Solids()) != solids:
+        raise GeometryFailure("invalid_solid: empty, invalid or disconnected geometry", feature_id)
+    try:
+        shape, _ = topology.precise_planar_ellipses(shape)
+        volume = topology.volume(shape)
+    except ValueError as exc:
+        raise GeometryFailure(f"invalid_solid: {exc}", feature_id) from exc
+    if not math.isfinite(volume) or volume <= EPS:
         raise GeometryFailure("invalid_solid: empty, invalid or disconnected geometry", feature_id)
     return shape
 
@@ -827,16 +834,16 @@ def _split_part_id(feature_id: str, index: int) -> str:
 def _split_solids(shape: cq.Shape, feature_id: str) -> list[cq.Solid]:
     solids = shape.Solids()
     if (len(solids) < 2 or not shape.isValid()
-            or any(solid.isNull() or not solid.isValid() or not math.isfinite(solid.Volume()) or solid.Volume() <= EPS
+            or any(solid.isNull() or not solid.isValid() or not math.isfinite(topology.volume(solid)) or topology.volume(solid) <= EPS
                    for solid in solids)):
         raise GeometryFailure("invalid_split: operation must produce at least two valid solids", feature_id)
     return sorted(solids, key=lambda solid: tuple(round(value, 6) for side in ("min", "max")
-                                                   for value in _bbox(solid)[side]) + (round(solid.Volume(), 6),))
+                                                   for value in _bbox(solid)[side]) + (round(topology.volume(solid), 6),))
 
 
 def _require_each_cut_profile_intersects(body: cq.Shape, cutter: cq.Compound, feature_id: str) -> None:
     for profile in cutter.Solids():
-        volume = body.intersect(profile).Volume()
+        volume = topology.volume(body.intersect(profile))
         if not math.isfinite(volume) or volume <= EPS:
             raise GeometryFailure("invalid_cut: every polygon must remove target material", feature_id)
 
@@ -871,6 +878,8 @@ def _datum_sketch_plane_frame(sketch: dict, datum: dict, design_version: int) ->
     if (len(rotation) != 4 or len(translation) != 3
             or not math.isclose(math.hypot(*rotation), 1, rel_tol=0, abs_tol=1e-8)):
         raise GeometryFailure("invalid_sketch_datum: plane pose is not a finite unit frame", f"sketch:{sketch['sketch_id']}")
+    rotation_norm = math.hypot(*rotation)
+    rotation = [value / rotation_norm for value in rotation]
     origin_offset = _rotate_by_quaternion(sketch.get("origin", [0, 0, 0]), rotation)
     return {
         "origin_mm": [translation[index] + origin_offset[index] for index in range(3)],
@@ -976,7 +985,7 @@ def _recover_datum(shape, definition_id, datum, project, step_sources):
         "pose": datum["pose"], "source_plane": source.get("source_plane")}))
     pose = baseline["pose"]
     normal = face.normalAt().normalized()
-    offset = face.Center().dot(normal)
+    offset = cq.Vector(topology.surface_properties(face).CentreOfMass()).dot(normal)
     origin = cq.Vector(*pose["translation_mm"])
     old_plane = baseline["source_plane"]
     reason = None
@@ -1047,10 +1056,12 @@ def _authored_edges(sketch_data, *, face_profile=False):
                 if len(signatures) != len(candidates):
                     try:
                         face, _ = topology._profile_face(candidates, cq.Location(), copy_inputs=True)
-                        expected = cq.Face.makeFromWires(sketch_data[1][0].copy())
-                        if (not face.isValid() or face.cut(expected).Area() > EPS
-                                or expected.cut(face).Area() > EPS):
+                        expected, _ = topology.precise_planar_ellipses(cq.Face.makeFromWires(sketch_data[1][0].copy()))
+                        if (not face.isValid() or topology.area(face.cut(expected)) > EPS
+                                or topology.area(expected.cut(face)) > EPS):
                             return None
+                    except topology.NativePropertiesError:
+                        raise
                     except Exception:
                         return None
                 return candidates
@@ -1112,7 +1123,7 @@ def _sheet_flange(p: dict, blank: dict, feature_id: str, source_origin) -> cq.So
     }
     wire = cq.Wire.assembleEdges(list(edges.values()))
     face = cq.Face.makeFromWires(wire)
-    if not face.isValid() or face.Area() <= EPS:
+    if not face.isValid() or topology.area(face) <= EPS:
         raise GeometryFailure("invalid_flange_profile: bent sheet cross-section is not a closed face", feature_id)
     return _valid(topology.template_solid(edges, None, p["length"], source_origin,
                                          cq.Vector(*(value * p["length"] for value in axis))), feature_id)
@@ -1397,12 +1408,12 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
                                              _rounded_profile(inner_length, inner_width, inner_radius, 0,
                                                               inset + groove_width, inset + groove_width),
                                              p["seal_groove_depth"], groove_origin)
-            if not face.isValid() or face.Area() <= EPS or not groove.isValid():
+            if not face.isValid() or topology.area(face) <= EPS or not groove.isValid():
                 raise GeometryFailure("invalid_seal_groove: groove profile is not a valid closed ring", fid)
-            if any(groove.intersect(bore).Volume() > EPS for bore in bores):
+            if any(topology.volume(groove.intersect(bore)) > EPS for bore in bores):
                 raise GeometryFailure("invalid_seal_groove: groove intersects a screw hole", fid)
             body = topology.boolean(body, groove, "cut", groove_origin)
-            if not body.isValid() or body.Volume() <= EPS:
+            if not body.isValid() or topology.volume(body) <= EPS:
                 raise GeometryFailure("invalid_seal_groove: groove breaks through or disconnects the lid", fid)
         groove_shape = groove if p["seal_groove_width"] > 0 else None
         snap_clips = []
@@ -1411,9 +1422,9 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
             pin_origin = [lid_origin, "pin", [locator_id, "locator", locator.get("created_at")]]
             pin = topology.translated(_locator_pin(lp, shell, p, locator_id, pin_origin),
                                       (-shell_shrink, -shell_shrink, -height - p["gap"]))
-            if any(pin.intersect(bore).Volume() > EPS for bore in bores):
+            if any(topology.volume(pin.intersect(bore)) > EPS for bore in bores):
                 raise GeometryFailure("locator_pin_interference: locating pin conflicts with the screw pattern", locator_id)
-            if groove_shape is not None and groove_shape.intersect(pin).Volume() > EPS:
+            if groove_shape is not None and topology.volume(groove_shape.intersect(pin)) > EPS:
                 raise GeometryFailure("locator_pin_interference: seal groove removes locating pin support", locator_id)
             body = topology.boolean(body, pin, "fuse", pin_origin)
             if not body.isValid() or len(body.Solids()) != 1:
@@ -1421,9 +1432,9 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
         for snap in snaps:
             snap_id = snap["feature_id"]
             clip = topology.translated(snap["clip"], (-shell_shrink, -shell_shrink, -height - p["gap"]))
-            if groove_shape is not None and groove_shape.intersect(clip).Volume() > EPS:
+            if groove_shape is not None and topology.volume(groove_shape.intersect(clip)) > EPS:
                 raise GeometryFailure("snap_fit_interference: seal groove removes snap clip support", snap_id)
-            if any(clip.intersect(previous).Volume() > EPS for previous in snap_clips):
+            if any(topology.volume(clip.intersect(previous)) > EPS for previous in snap_clips):
                 raise GeometryFailure("snap_fit_overlap: lid clips must remain separate", snap_id)
             body = topology.boolean(body, clip, "fuse", snap["source_origin"])
             if not body.isValid() or len(body.Solids()) != 1:
@@ -1459,6 +1470,8 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
                         and all(entity["entity_id"] in profile[4] for entity in profile_entities)):
                     profile_authors = {entity["entity_id"]: profile[4][entity["entity_id"]] for entity in profile_entities}
                     generation = [feature.get("created_at"), profile[3].get("created_at"), path[3].get("created_at")]
+                    if not all(isinstance(value, str) and value for value in generation):
+                        return legacy
                     try:
                         if len({_edge_topology_signature(edge)[0] for edge in profile_authors.values()}) != 5:
                             return legacy
@@ -1473,9 +1486,11 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
                             path_authors, _plane_for_sketch(path[0], path[2]).location,
                             fid, p["profile_sketch_id"], p["path_sketch_id"], generation if any(generation) else None,
                             solver_path_wire=path[1][0]), fid)
-                        if candidate.cut(reference).Volume() <= EPS and reference.cut(candidate).Volume() <= EPS:
+                        if topology.volume(candidate.cut(reference)) <= EPS and topology.volume(reference.cut(candidate)) <= EPS:
                             return candidate
-                    except Exception:
+                    except Exception as exc:
+                        if isinstance(exc, topology.NativePropertiesError) or isinstance(exc.__cause__, topology.NativePropertiesError):
+                            raise
                         pass
                 return legacy
         profile_edges, path_edges = _authored_edges(profile, face_profile=True), _authored_edges(path)
@@ -1522,9 +1537,11 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
                             authors, [_plane_for_sketch(section[0], section[2]).location for section in sections],
                             fid, p["section_sketch_ids"], p["ruled"], generation if any(generation) else None,
                             solver_wires=[section[1][0] for section in sections], welded_profiles=[True, True]), fid)
-                        if welded.cut(legacy).Volume() <= EPS and legacy.cut(welded).Volume() <= EPS:
+                        if topology.volume(welded.cut(legacy)) <= EPS and topology.volume(legacy.cut(welded)) <= EPS:
                             return welded
-                    except Exception:
+                    except Exception as exc:
+                        if isinstance(exc, topology.NativePropertiesError) or isinstance(exc.__cause__, topology.NativePropertiesError):
+                            raise
                         pass
                 return legacy
         section_edges = [_authored_edges(section) for section in sections]
@@ -1538,12 +1555,19 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
                                                       for section in sections], fid, p["section_sketch_ids"], p["ruled"],
                                       generation if any(generation) else None, shared_profiles=shared_profiles,
                                       solver_wires=[section[1][0] for section in sections])
+            except topology.NativePropertiesError:
+                raise
             except ValueError:
                 if not any(shared_profiles):
                     raise
             else:
                 return _valid(shape, fid)
-        return _valid(cq.Solid.makeLoft(wires, p["ruled"]), fid)
+        fallback = _valid(cq.Solid.makeLoft(wires, p["ruled"]), fid)
+        if any(shared_profiles):
+            from OCP.BRepAlgoAPI import BRepAlgoAPI_Check
+            if not BRepAlgoAPI_Check(fallback.wrapped, False, True).IsValid():
+                raise GeometryFailure("invalid_solid: shared loft fallback has self-intersections", fid)
+        return fallback
     if kind in ("extrude", "cut", "hole", "revolve"):
         item = sketches.get(p["sketch_id"])
         if item is None:
@@ -1551,34 +1575,34 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
         profile_entities = [entity for entity in item[3]["entities"] if not entity.get("construction")]
         if kind == "hole" and (len(profile_entities) != 1 or profile_entities[0].get("type") != "circle"):
             raise GeometryFailure("invalid_hole: a hole requires one complete circle", fid)
-        if kind == "cut" and len(item[1]) > 1:
-            # shortcut: multiwire cuts support standard planes and line/circular profiles only; add CAD/STEP coverage before other curves.
+        if kind in ("extrude", "cut") and len(item[1]) > 1:
+            # shortcut: multiwire prisms support disjoint line/circular profiles without authored sources; extend after curve/history acceptance.
             profile_types = {entity.get("type") for entity in profile_entities}
             if (item[0]["plane"] not in ("XY", "XZ", "YZ") or not profile_entities
                     or not profile_types <= {"line", "arc", "circle"}
                     or item[0]["closed_wire_count"] != len(item[1])):
-                raise GeometryFailure("invalid_profile: multiple cut wires require closed XY/XZ/YZ lines, arcs or circles", fid)
+                raise GeometryFailure(f"invalid_profile: multiple {kind} wires require closed XY/XZ/YZ lines, arcs or circles", fid)
             plane = _plane_for_sketch(item[0], item[2])
             wires = [wire.moved(plane.location) for wire in item[1]]
             try:
                 faces = [cq.Face.makeFromWires(wire) for wire in wires]
-                if any(not face.isValid() or face.Area() <= EPS for face in faces):
+                if any(not face.isValid() or topology.area(face) <= EPS for face in faces):
                     raise ValueError("profile does not enclose a finite area")
-                if any(faces[index].intersect(faces[other]).Area() > EPS
+                if any(topology.area(faces[index].intersect(faces[other])) > EPS
                        for index in range(len(faces)) for other in range(index + 1, len(faces))):
-                    raise ValueError("multiple cut polygons must be disjoint and cannot nest")
+                    raise ValueError(f"multiple {kind} polygons must be disjoint and cannot nest")
             except Exception as exc:
                 if isinstance(exc, GeometryFailure):
                     raise
                 raise GeometryFailure(f"invalid_profile: {exc}", fid) from exc
             distance = -p["length"] if p["reverse"] else p["length"]
-            cutters = [_valid(cq.Solid.extrudeLinear(wire, [], plane.zDir * distance), fid)
+            solids = [_valid(cq.Solid.extrudeLinear(wire, [], plane.zDir * distance), fid)
                        for wire in wires]
-            return _valid(cq.Compound.makeCompound(cutters), fid, solids=len(cutters))
+            return _valid(cq.Compound.makeCompound(solids), fid, solids=len(solids))
         world_wire = _profile_wire(item, fid)
         try:
-            face = cq.Face.makeFromWires(world_wire)
-            if not face.isValid() or face.Area() <= EPS:
+            face, _ = topology.precise_planar_ellipses(cq.Face.makeFromWires(world_wire))
+            if not face.isValid() or topology.area(face) <= EPS:
                 raise ValueError("profile does not enclose a finite area")
         except Exception as exc:
             raise GeometryFailure(f"invalid_profile: {exc}", fid) from exc
@@ -1599,9 +1623,11 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
                 try:
                     welded = _valid(topology.prism(authors, plane.location, plane.zDir * distance, fid, p["sketch_id"],
                                                     generation if any(generation) else None, solver_wire=item[1][0]), fid)
-                    if welded.cut(legacy).Volume() <= EPS and legacy.cut(welded).Volume() <= EPS:
+                    if topology.volume(welded.cut(legacy)) <= EPS and topology.volume(legacy.cut(welded)) <= EPS:
                         return welded
-                except Exception:
+                except Exception as exc:
+                    if isinstance(exc, topology.NativePropertiesError) or isinstance(exc.__cause__, topology.NativePropertiesError):
+                        raise
                     pass
                 # Unknown construction history keeps the original valid solver material without sources.
                 return legacy
@@ -1688,9 +1714,10 @@ def _channel_port_openings(channel, boundary, final_body):
         except Exception:
             continue
         for patch in patches.Faces():
-            if patch.Area() <= EPS:
+            properties = topology.surface_properties(patch)
+            if properties.Mass() <= EPS:
                 continue
-            center = patch.Center().toTuple()
+            center = properties.CentreOfMass().Coord()
             plus = cq.Vector(*(center[axis] + normal[axis] * 0.02 for axis in range(3)))
             minus = cq.Vector(*(center[axis] - normal[axis] * 0.02 for axis in range(3)))
             try:
@@ -1704,8 +1731,10 @@ def _channel_port_openings(channel, boundary, final_body):
                                         cq.Vector(*(center[axis] + outward[axis] * 0.02 for axis in range(3))),
                                         cq.Vector(*outward))
             try:
-                if final_body.intersect(ray).Volume() > EPS:
+                if topology.volume(final_body.intersect(ray)) > EPS:
                     continue
+            except topology.NativePropertiesError:
+                raise
             except Exception:
                 continue
             circular_edges = []
@@ -1724,8 +1753,10 @@ def _channel_port_openings(channel, boundary, final_body):
             touching_axes, all_axes = [], []
             for solid in channel.Solids():
                 try:
-                    if solid.intersect(boundary_face).Area() <= EPS:
+                    if topology.area(solid.intersect(boundary_face)) <= EPS:
                         continue
+                except topology.NativePropertiesError:
+                    raise
                 except Exception:
                     continue
                 for face in solid.Faces():
@@ -1802,13 +1833,14 @@ def _edge_topology_signature(edge) -> tuple[str, dict]:
 
 def _face_topology_signature(face) -> tuple[str, dict]:
     bounds = _bbox(face)
+    properties = topology.surface_properties(face)
     try:
         normal = _topology_point(face.normalAt())
     except Exception:
         normal = None
     descriptor = {
-        "geometry_type": face.geomType(), "area_mm2": round(float(face.Area()), 6),
-        "point_mm": _topology_point(face.Center()), "normal": normal,
+        "geometry_type": face.geomType(), "area_mm2": round(float(properties.Mass()), 6),
+        "point_mm": _topology_point(cq.Vector(properties.CentreOfMass())), "normal": normal,
         "bbox": {key: _topology_coordinates(values) for key, values in bounds.items()},
         "edges": sorted(_edge_topology_signature(edge)[0] for edge in face.Edges()),
     }
@@ -1993,13 +2025,19 @@ def _topology_preview(shape: cq.Shape, fid: str, design_version: int) -> tuple[d
 
 def _part(shape: cq.Shape, fid: str, name: str, kind: str, feature_ids: list[str], design_version: int) -> dict:
     mesh, topology_refs = _topology_preview(shape, fid, design_version)
-    center = shape.Center().toTuple()
-    inertia = cq.Shape.matrixOfInertia(shape)
-    if not shape.Volume() > EPS or any(not math.isfinite(value) for value in center + tuple(value for row in inertia for value in row)):
+    try:
+        properties = topology.volume_properties(shape)
+    except ValueError as exc:
+        raise GeometryFailure(f"mass_properties_failure: {exc}", fid) from exc
+    volume = properties.Mass()
+    center = properties.CentreOfMass().Coord()
+    matrix = properties.MatrixOfInertia()
+    inertia = [[matrix.Value(row, column) for column in range(1, 4)] for row in range(1, 4)]
+    if not volume > EPS or any(not math.isfinite(value) for value in center + tuple(value for row in inertia for value in row)):
         raise GeometryFailure("mass_properties_failure: exact shape has invalid center or inertia", fid)
     return {
         "part_id": fid, "feature_ids": feature_ids, "name": name, "kind": kind,
-        "bbox": _bbox(shape), "volume_mm3": shape.Volume(),
+        "bbox": _bbox(shape), "volume_mm3": volume,
         "solid_count": len(shape.Solids()),
         "mass_properties": {"center_of_mass_mm": list(center), "inertia_tensor_mm5": inertia},
         "mesh": mesh, "topology_refs": topology_refs,
@@ -2143,11 +2181,14 @@ def _step_nodes(assembly: cq.Assembly, import_id: str) -> tuple[list[dict], dict
         shape = node.obj if isinstance(node.obj, cq.Shape) else None
         has_geometry = shape is not None
         if shape is not None:
-            if not shape.isValid() or not shape.Solids() or any(solid.Volume() <= EPS for solid in shape.Solids()):
+            if not shape.isValid() or not shape.Solids():
                 raise GeometryFailure("step_invalid_solid: every imported physical item must contain valid solids", node_id)
             face_count += len(shape.Faces())
             if face_count > _STEP_MAX_FACES:
                 raise GeometryFailure("step_resource_limit: STEP face count exceeds 100,000")
+            shape = _valid(shape, node_id, len(shape.Solids()))
+            if any(not math.isfinite(topology.volume(solid)) or topology.volume(solid) <= EPS for solid in shape.Solids()):
+                raise GeometryFailure("step_invalid_solid: every imported physical item must contain valid solids", node_id)
             shapes[node_id] = shape
         translation, quaternion = node.loc.toTuple()[0], node.loc.wrapped.Transformation().GetRotation()
         nodes.append({
@@ -2279,7 +2320,7 @@ def _measure_pairs(parts: list[dict], shapes: list[cq.Shape]) -> tuple[list[dict
                    or right["bbox"]["max"][axis] <= left["bbox"]["min"][axis] for axis in range(3)):
                 continue
             common = a.intersect(b)
-            overlap = 0 if common.isNull() else common.Volume()
+            overlap = 0 if common.isNull() else topology.volume(common)
             if overlap > EPS:
                 interferences.append({**pair, "volume_mm3": overlap})
             continue
@@ -2289,7 +2330,7 @@ def _measure_pairs(parts: list[dict], shapes: list[cq.Shape]) -> tuple[list[dict
         clearances.append({**pair, "distance_mm": distance})
         if distance <= EPS:
             common = a.intersect(b)
-            overlap = 0 if common.isNull() else common.Volume()
+            overlap = 0 if common.isNull() else topology.volume(common)
             if overlap > EPS:
                 interferences.append({**pair, "volume_mm3": overlap})
     return interferences, clearances
@@ -2421,7 +2462,7 @@ def _check_trajectory(parts: list[dict], shapes: list[cq.Shape], samples: list[d
             volume = 0.0
             if distance <= EPS:
                 common = left.intersect(right)
-                volume = 0.0 if common.isNull() else common.Volume()
+                volume = 0.0 if common.isNull() else topology.volume(common)
             if distance > clearance_threshold_mm and volume <= EPS:
                 continue
             record = metrics.setdefault(pair, {"part_ids": list(pair), "first_sampled_collision_time_s": None,
@@ -2533,8 +2574,8 @@ def _export(shape: cq.Shape, output_dir: Path, stl_shape: cq.Shape | None = None
         if not mesh_shape.exportStl(str(folder / "model.stl"), tolerance=0.15, angularTolerance=0.15, relative=False):
             raise GeometryFailure("stl_export: OCCT writer failed")
         imported = cq.importers.importStep(str(folder / "model.step")).val()
-        _valid(imported, "step_roundtrip", len(shape.Solids()))
-        if not math.isclose(imported.Volume(), shape.Volume(), rel_tol=1e-7, abs_tol=1e-4):
+        imported = _valid(imported, "step_roundtrip", len(shape.Solids()))
+        if not math.isclose(topology.volume(imported), topology.volume(shape), rel_tol=1e-7, abs_tol=1e-4):
             raise GeometryFailure("step_roundtrip: imported volume differs from source")
         for side in ("min", "max"):
             if any(abs(a - b) > 1e-4 for a, b in zip(_bbox(imported)[side], _bbox(shape)[side])):
@@ -2556,8 +2597,8 @@ def _export_cnc_part(shape: cq.Shape, output_dir: Path, design_version: int,
         if not content or len(content) > 50 * 1024 * 1024:
             raise GeometryFailure("cnc_part_export_limit: STEP is empty or exceeds 50 MiB", instance_id)
         imported = cq.importers.importStep(str(path)).val()
-        _valid(imported, "cnc_part_step_roundtrip", len(shape.Solids()))
-        if not math.isclose(imported.Volume(), shape.Volume(), rel_tol=1e-7, abs_tol=1e-4):
+        imported = _valid(imported, "cnc_part_step_roundtrip", len(shape.Solids()))
+        if not math.isclose(topology.volume(imported), topology.volume(shape), rel_tol=1e-7, abs_tol=1e-4):
             raise GeometryFailure("cnc_part_step_roundtrip: imported volume differs from source", instance_id)
         if any(abs(a - b) > 1e-4 for side in ("min", "max")
                for a, b in zip(_bbox(imported)[side], _bbox(shape)[side])):
@@ -2596,14 +2637,14 @@ def _export_fdm_part(shape: cq.Shape, output_dir: Path, design_version: int, def
 
 def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: list[dict] | None = None,
                    clearance_threshold_mm: float = 1.0, max_surface_motion_mm: float = 1.0,
-                   mesh_instance_id: str | None = None) -> dict:
+                   mesh_instance_id: str | None = None, projection_context: dict | None = None) -> dict:
     """Build versioned parametric bodies; failures return diagnostics, never fabricated geometry."""
     result = {
         "protocol_version": PROTOCOL_VERSION, "design_version": project.get("current_version"),
         "status": "geometry_failure",
         "kernel": {"name": "OCCT", "version": ".".join(OCP.__version__.split(".")[:3]), "binding": "OCP", "binding_version": version("cadquery-ocp"), "cadquery_version": cq.__version__, "python_version": platform.python_version()},
         "exact": {"format": "B-rep", "valid": False, "solid_count": 0, "volume_mm3": 0},
-        "parts": [], "bounding_box": None, "diagnostics": [], "recomputed_feature_ids": [], "sketch_reports": [],
+        "parts": [], "bounding_box": None, "diagnostics": [], "recomputed_feature_ids": [], "sketch_reports": [], "projection_sketches": [],
         "imported_nodes": [], "imported_files": [], "part_fdm_exports": [], "part_cnc_exports": [],
         "part_sheet_exports": [], "feature_bounds": [], "channel_checks": [], "datum_recoveries": [],
     }
@@ -2621,6 +2662,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
         process = project.get("spec", {}).get("process", "injection_molding")
         step_sources = _project_step_sources(project, output_dir)
         sketches = {}
+        from .sketch_projection import derived_constraints, resolve_projected_sketch
+        linked_sketches = {item["sketch_id"]: item for item in project.get("sketches", []) if derived_constraints(item)}
         sketch_consumers = set()
         unused_invalid_datum_sketches = set()
         for feature in project.get("features", []):
@@ -2641,6 +2684,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
             if source and project.get("_initialize_datum_sources"):
                 source["design_version"] = project["current_version"]
         for sketch in project.get("sketches", []):
+            if sketch["sketch_id"] in linked_sketches:
+                continue
             report, wires, entity_edges = solve_sketch(sketch, return_entity_edges=True)
             datum_definition_id = sketch.get("datum_definition_id")
             datum_id = sketch.get("datum_id")
@@ -2727,6 +2772,19 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                                if feature["type"] == "sheet_blank" and feature.get("target_definition_id")}
         keys, shapes = {}, {}
         invalidated = set(project.get("invalidated_feature_ids", []))
+
+        def ensure_projection_sketch(sketch_id):
+            if sketch_id not in linked_sketches or sketch_id in sketches:
+                return
+            raw = resolve_projected_sketch(project, linked_sketches[sketch_id], shapes, datums, step_sources)
+            report, wires, entity_edges = solve_sketch(raw, return_entity_edges=True)
+            report.update(plane_frame=raw.plane_frame, datum_definition_id=raw["datum_definition_id"], datum_id=raw["datum_id"])
+            if report["status"] in ("contradictory", "invalid_geometry"):
+                raise GeometryFailure("projected sketch constraints could not be solved: " + "; ".join(report["diagnostics"]), f"sketch:{sketch_id}")
+            sketches[sketch_id] = (report, wires, report["origin"], raw, entity_edges)
+            result["sketch_reports"].append(report)
+            result["projection_sketches"].append(dict(raw))
+
         for feature in features:
             active_id = feature["feature_id"]
             sketch_ids = []
@@ -2736,6 +2794,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 sketch_ids = [parameters[active_id]["profile_sketch_id"], parameters[active_id]["path_sketch_id"]]
             elif feature["type"] == "loft":
                 sketch_ids = parameters[active_id]["section_sketch_ids"]
+            for sketch_id in sketch_ids:
+                ensure_projection_sketch(sketch_id)
             sketch_data = [sketches[sketch_id][3] for sketch_id in sketch_ids if sketch_id in sketches]
             datum_snapshots = [_datum_cache_key(datums.get((sketch.get("datum_definition_id"), sketch.get("datum_id"))))
                                for sketch in sketch_data if sketch.get("datum_id")]
@@ -2799,6 +2859,9 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 _SHAPES.move_to_end(key)
             shapes[active_id] = _SHAPES[key]
 
+        for sketch_id in linked_sketches:
+            ensure_projection_sketch(sketch_id)
+
         body_root_ids = {feature["feature_id"] for feature in base_features}
         modifier_types = {"fillet", "chamfer", "boss", "rib", "opening", "extrude", "cut", "hole", "revolve",
                           "sweep", "loft", "hollow", "pattern", "mirror", "boolean", "pocket", "counterbore", "flange", "sheet_cutout"}
@@ -2839,6 +2902,9 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 if not item:
                     continue
                 raw = item[3]
+                # Linked geometry and its plane belong to the declared root output stage.
+                if sketch_id in linked_sketches:
+                    continue
                 definition_id, datum_id = raw.get("datum_definition_id"), raw.get("datum_id")
                 datum = datums.get((definition_id, datum_id))
                 if not datum or not (datum.get("topology_source") or {}).get("source_key"):
@@ -2895,25 +2961,25 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     tool = shapes.get(p["tool_feature_id"])
                     if tool is None:
                         raise GeometryFailure("invalid_boolean_tool: tool must produce a native solid", active_id)
-                    before = body.Volume()
+                    before = topology.volume(body)
                     if p["operation"] == "fuse":
                         body = topology.boolean(body, tool, "fuse", feature_origins[active_id])
                         channel_boundary = channel_boundary.fuse(tool).clean()
-                        if body.Volume() <= before + EPS:
+                        if topology.volume(body) <= before + EPS:
                             raise GeometryFailure("empty_fuse: tool did not add material to the target", active_id)
                     elif p["operation"] == "common":
                         channel_boundary_supported = False
                         body = topology.boolean(body, tool, "common", feature_origins[active_id])
-                        if body.isNull() or body.Volume() <= EPS:
+                        if body.isNull() or topology.volume(body) <= EPS:
                             raise GeometryFailure("empty_common: bodies do not produce a nonempty intersection", active_id)
                     else:
                         channel_boundary_supported = False
                         body = topology.boolean(body, tool, "cut", feature_origins[active_id])
-                        if body.isNull() or before - body.Volume() <= EPS:
+                        if body.isNull() or before - topology.volume(body) <= EPS:
                             raise GeometryFailure("empty_cut: tool did not remove target material", active_id)
                         if p["operation"] == "split":
                             body = topology.subset(cq.Compound.makeCompound(_split_solids(body, active_id)), body)
-                    if body.isNull() or not body.isValid() or not math.isfinite(body.Volume()) or body.Volume() <= EPS:
+                    if body.isNull() or not body.isValid() or not math.isfinite(topology.volume(body)) or topology.volume(body) <= EPS:
                         raise GeometryFailure("invalid_boolean_result: operation produced an invalid or empty body", active_id)
                 elif feature["type"] in ("fillet", "chamfer"):
                     channel_boundary_supported = False
@@ -2953,10 +3019,10 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                         raise GeometryFailure("unsupported_hollow_target: hollow requires one solid body", active_id)
                     try:
                         signed_thickness = p["thickness"] * (1 if p["direction"] == "outward" else -1)
-                        before = source.Volume()
+                        before = topology.volume(source)
                         hollowed = topology.hollow(source, opening_faces, signed_thickness, feature_origins[active_id])
-                        _valid(hollowed, active_id)
-                        volume_change = hollowed.Volume() - before
+                        hollowed = _valid(hollowed, active_id)
+                        volume_change = topology.volume(hollowed) - before
                         if abs(volume_change) <= EPS:
                             raise GeometryFailure("hollow_failure: thickness did not change the target solid", active_id)
                         if p["direction"] == "outward":
@@ -2975,7 +3041,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                         if isinstance(exc, GeometryFailure):
                             raise
                         raise GeometryFailure(f"hollow_failure: {type(exc).__name__}: {exc}", active_id) from exc
-                    if body.Volume() <= 0:
+                    if topology.volume(body) <= 0:
                         raise GeometryFailure("hollow_failure: operation removed all material", active_id)
                 elif feature["type"] == "draft":
                     channel_boundary_supported = False
@@ -2991,7 +3057,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     _, _, _, pull_direction = _datum_frame(axis_datum, "axis", project["current_version"], active_id)
                     neutral_origin, _, _, neutral_normal = _datum_frame(
                         neutral_datum, "plane", project["current_version"], active_id)
-                    before = body.Volume()
+                    before = topology.volume(body)
                     try:
                         operation = BRepOffsetAPI_DraftAngle()
                         operation.Init(body.wrapped)
@@ -3008,14 +3074,14 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                         if isinstance(exc, GeometryFailure):
                             raise
                         raise GeometryFailure(f"draft_failure: {type(exc).__name__}: {exc}", active_id) from exc
-                    if abs(body.Volume() - before) <= EPS:
+                    if abs(topology.volume(body) - before) <= EPS:
                         raise GeometryFailure("draft_failure: draft did not change the target solid", active_id)
                 elif feature["type"] in ("pattern", "mirror"):
                     p = parameters[active_id]
                     source = shapes.get(p["target_feature_id"])
                     if source is None:
                         raise GeometryFailure("invalid_pattern_source: target must produce a solid feature", active_id)
-                    before = body.Volume()
+                    before = topology.volume(body)
                     source_feature = next(item for item in features if item["feature_id"] == p["target_feature_id"])
                     source_is_cut = (source_feature["type"] in ("opening", "cut", "hole", "pocket", "counterbore", "sheet_cutout")
                                      or source_feature["type"] in ("revolve", "sweep", "loft")
@@ -3025,11 +3091,11 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
 
                     def apply_pattern_copy(copy):
                         nonlocal body, channel_boundary
-                        previous = body.Volume()
+                        previous = topology.volume(body)
                         body = topology.boolean(body, copy, "cut" if source_is_cut else "fuse", feature_origins[active_id])
                         if not source_is_cut:
                             channel_boundary = channel_boundary.fuse(copy).clean()
-                        changed = previous - body.Volume() if source_is_cut else body.Volume() - previous
+                        changed = previous - topology.volume(body) if source_is_cut else topology.volume(body) - previous
                         if changed <= EPS:
                             raise GeometryFailure("empty_pattern: repeated feature did not change the target body", active_id)
 
@@ -3063,12 +3129,12 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                         axis = {"XY": (0, 0, p["offset"]), "XZ": (0, p["offset"], 0),
                                 "YZ": (p["offset"], 0, 0)}[p["plane"]]
                         apply_pattern_copy(topology.mirrored(source, p["plane"], axis))
-                    if (source_is_cut and before - body.Volume() <= EPS
-                            or not source_is_cut and body.Volume() <= before + EPS):
+                    if (source_is_cut and before - topology.volume(body) <= EPS
+                            or not source_is_cut and topology.volume(body) <= before + EPS):
                         raise GeometryFailure("empty_pattern: operation did not change the target body", active_id)
                 elif (feature["type"] in ("opening", "cut", "hole", "pocket", "counterbore", "sheet_cutout")
                       or feature["type"] in ("revolve", "sweep", "loft") and parameters[active_id]["operation"] == "cut"):
-                    before = body.Volume()
+                    before = topology.volume(body)
                     if (feature["type"] in ("revolve", "sweep", "loft")
                             and parameters[active_id]["target_feature_id"] != root_id):
                         raise GeometryFailure("invalid_cut_target: profile must cut its declared target body", active_id)
@@ -3077,7 +3143,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                         _require_each_cut_profile_intersects(body, cutter, active_id)
                     removed = body.intersect(cutter) if channel_group_id else None
                     body = topology.boolean(body, cutter, "cut", feature_origins[active_id])
-                    if before - body.Volume() <= EPS:
+                    if before - topology.volume(body) <= EPS:
                         raise GeometryFailure("invalid_cut: profile does not remove material", active_id)
                     if channel_group_id and removed is not None:
                         channel_cutters_by_root.setdefault(root_id, {}).setdefault(channel_group_id, []).append(
@@ -3085,7 +3151,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 else:
                     body = topology.boolean(body, shapes[active_id], "fuse", feature_origins[active_id])
                     channel_boundary = channel_boundary.fuse(shapes[active_id]).clean()
-                _valid(body, active_id, len(body.Solids()) if feature["type"] == "boolean" else 1)
+                body = _valid(body, active_id, len(body.Solids()) if feature["type"] == "boolean" else 1)
                 _cache_put(aggregate_key, body)
                 if active_id not in result["recomputed_feature_ids"]:
                     result["recomputed_feature_ids"].append(active_id)
@@ -3098,14 +3164,14 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     p = parameters[active_id]
                     bore = cq.Solid.makeCylinder(p["hole_diameter"] / 2, p["height"],
                                                  cq.Vector(p["x"], p["y"], shell["floor_thickness"]))
-                    tolerance = max(EPS, bore.Volume() * 1e-9)
-                    obstruction = body.intersect(bore).Volume()
+                    tolerance = max(EPS, topology.volume(bore) * 1e-9)
+                    obstruction = topology.volume(body.intersect(bore))
                     if not math.isfinite(obstruction):
                         raise GeometryFailure("boss_hole_check_failed: non-finite material volume inside declared bore", active_id)
                     if obstruction > tolerance:
                         related = [f["feature_id"] for f in modifiers
                                    if f["type"] in ("boss", "rib") and f["feature_id"] != active_id
-                                   and shapes[f["feature_id"]].intersect(bore).Volume() > tolerance]
+                                   and topology.volume(shapes[f["feature_id"]].intersect(bore)) > tolerance]
                         raise GeometryFailure(
                             f"blocked_boss_hole: declared blind bore contains {obstruction:.8g} mm³ of material; "
                             f"related features: {', '.join(related or [root_id])}; move or resize the conflicting structure",
@@ -3142,34 +3208,34 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                                [locator_id, "locator", locator.get("created_at")], "hole"]
                 cutter = topology.translated(topology.cylinder_or_cone(radius, radius, embed + EPS, hole_origin),
                                               (x, y, shell["height"] - embed))
-                if any(cutter.intersect(previous).Volume() > EPS for previous in cut_features):
+                if any(topology.volume(cutter.intersect(previous)) > EPS for previous in cut_features):
                     raise GeometryFailure("locator_holes_overlap: locating clearance holes must remain separate", locator_id)
                 expected = math.pi * radius * radius * embed
-                actual = body.intersect(cutter).Volume()
+                actual = topology.volume(body.intersect(cutter))
                 if abs(actual - expected) > max(1e-5, expected * 1e-4):
                     raise GeometryFailure("locator_hole_wall: locating hole must pass only through a supported top-wall section", locator_id)
                 for feature in shell_modifiers:
-                    if feature["type"] in ("boss", "rib") and shapes[feature["feature_id"]].intersect(cutter).Volume() > EPS:
+                    if feature["type"] in ("boss", "rib") and topology.volume(shapes[feature["feature_id"]].intersect(cutter)) > EPS:
                         raise GeometryFailure("locator_hole_obstructed: locating hole crosses a boss or rib", locator_id)
                 body = topology.boolean(body, cutter, "cut", feature_origins[locator_id])
-                _valid(body, locator_id)
+                body = _valid(body, locator_id)
                 cut_features.append(cutter)
                 if locator_id not in result["recomputed_feature_ids"]:
                     result["recomputed_feature_ids"].append(locator_id)
             for snap in snaps:
                 snap_id, window = snap["feature_id"], snap["window"]
-                if any(window.intersect(previous).Volume() > EPS for previous in cut_features):
+                if any(topology.volume(window.intersect(previous)) > EPS for previous in cut_features):
                     raise GeometryFailure("snap_fit_overlap: shell window overlaps another connection cut", snap_id)
-                if any(window.intersect(shapes[f["feature_id"]]).Volume() > EPS
+                if any(topology.volume(window.intersect(shapes[f["feature_id"]])) > EPS
                        for f in features if f["type"] == "opening"):
                     raise GeometryFailure("snap_fit_overlaps_opening: clip window conflicts with a side opening", snap_id)
-                if body.intersect(window).Volume() <= EPS:
+                if topology.volume(body.intersect(window)) <= EPS:
                     raise GeometryFailure("snap_fit_window: shell window does not remove wall material", snap_id)
                 for feature in shell_modifiers:
-                    if feature["type"] in ("boss", "rib") and shapes[feature["feature_id"]].intersect(window).Volume() > EPS:
+                    if feature["type"] in ("boss", "rib") and topology.volume(shapes[feature["feature_id"]].intersect(window)) > EPS:
                         raise GeometryFailure("snap_fit_obstructed: shell window crosses a boss or rib", snap_id)
                 body = topology.boolean(body, window, "cut", feature_origins[snap_id])
-                _valid(body, snap_id)
+                body = _valid(body, snap_id)
                 cut_features.append(window)
                 if snap_id not in result["recomputed_feature_ids"]:
                     result["recomputed_feature_ids"].append(snap_id)
@@ -3265,16 +3331,16 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     if feature is target_blank:
                         continue
                     active_id = feature["feature_id"]
-                    before = imported_body.Volume()
+                    before = topology.volume(imported_body)
                     if feature["type"] == "flange":
                         imported_body = topology.boolean(imported_body, shapes[active_id], "fuse", feature_origins[active_id])
-                        if imported_body.Volume() <= before + EPS:
+                        if topology.volume(imported_body) <= before + EPS:
                             raise GeometryFailure("detached_flange: flange must fuse to its target blank", active_id)
                     elif feature["type"] == "sheet_cutout":
                         imported_body = topology.boolean(imported_body, shapes[active_id], "cut", feature_origins[active_id])
-                        if before - imported_body.Volume() <= EPS:
+                        if before - topology.volume(imported_body) <= EPS:
                             raise GeometryFailure("invalid_cut: sheet profile does not remove target material", active_id)
-                    _valid(imported_body, active_id)
+                    imported_body = _valid(imported_body, active_id)
                     if active_id not in result["recomputed_feature_ids"]:
                         result["recomputed_feature_ids"].append(active_id)
             else:
@@ -3282,19 +3348,19 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
             for feature in ([] if target_blank else target_features):
                 active_id = feature["feature_id"]
                 restore_feature_datums(feature, imported_body)
-                before = imported_body.Volume()
+                before = topology.volume(imported_body)
                 if feature["type"] == "extrude":
                     imported_body = topology.boolean(imported_body, shapes[active_id], "fuse", feature_origins[active_id])
-                    if imported_body.Volume() <= before + EPS or len(imported_body.Solids()) != len(source_shape.Solids()):
+                    if topology.volume(imported_body) <= before + EPS or len(imported_body.Solids()) != len(source_shape.Solids()):
                         raise GeometryFailure("detached_feature: additive feature must fuse to the imported part", active_id)
                 else:
                     cutter = shapes[active_id]
                     if feature["type"] == "cut" and isinstance(cutter, cq.Compound):
                         _require_each_cut_profile_intersects(imported_body, cutter, active_id)
                     imported_body = topology.boolean(imported_body, cutter, "cut", feature_origins[active_id])
-                    if before - imported_body.Volume() <= EPS:
+                    if before - topology.volume(imported_body) <= EPS:
                         raise GeometryFailure("invalid_cut: sketch profile does not remove imported material", active_id)
-                _valid(imported_body, active_id, len(imported_body.Solids()))
+                imported_body = _valid(imported_body, active_id, len(imported_body.Solids()))
                 if active_id not in result["recomputed_feature_ids"]:
                     result["recomputed_feature_ids"].append(active_id)
             imported_bodies[definition_id] = imported_body
@@ -3320,10 +3386,23 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     result["datum_recoveries"].append(recovered)
                     if recovered["status"] == "unique" and datum.get("status") == "valid":
                         for sketch_id, (report, _, _, raw, _) in sketches.items():
-                            if (sketch_id not in sketch_consumers and sketch_id not in unused_invalid_datum_sketches
+                            if (sketch_id not in sketch_consumers and sketch_id not in linked_sketches and sketch_id not in unused_invalid_datum_sketches
                                     and raw.get("datum_definition_id") == definition_id
                                     and raw.get("datum_id") == datum["datum_id"]):
                                 report["plane_frame"] = _datum_sketch_plane_frame(raw, datum, project["current_version"])
+
+        for sketch_id in linked_sketches:
+            report, _, _, raw, _ = sketches[sketch_id]
+            datum = datums[(raw["datum_definition_id"], raw["datum_id"])]
+            current_frame = _datum_sketch_plane_frame(raw, datum, project["current_version"])
+            if any(math.dist(report["plane_frame"][key], current_frame[key]) > 1e-9
+                   for key in ("origin_mm", "x_dir", "normal")):
+                raise GeometryFailure("unsupported_projection_datum_stage: final modifiers changed the root target plane", f"sketch:{sketch_id}")
+
+        if projection_context is not None:
+            projection_context.update(shapes=shapes, bodies=bodies, datums=datums, step_sources=step_sources)
+            result["status"] = "success"
+            return result
 
         base_parts = []
         consumed_tools = {parameters[feature["feature_id"]]["tool_feature_id"]
@@ -3421,7 +3500,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     physical_shapes.append(placed)
         exact = cq.Compound.makeCompound(physical_shapes)
         expected_solids = sum(len(shape.Solids()) for shape in physical_shapes)
-        _valid(exact, "assembly", expected_solids)
+        exact = _valid(exact, "assembly", expected_solids)
         active_id = "interference_checks"
         interferences, clearances = _measure_pairs(parts, part_shapes)
         if mesh_instance_id is not None:
@@ -3434,8 +3513,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
             if static_step.stat().st_size > 100 * 1024 * 1024:
                 raise GeometryFailure("static_mesh_source_limit: selected STEP part exceeds 100 MiB", mesh_instance_id)
             restored = cq.importers.importStep(str(static_step)).val()
-            _valid(restored, "static_mesh_source", len(source_shape.Solids()))
-            if (not math.isclose(restored.Volume(), source_shape.Volume(), rel_tol=1e-7, abs_tol=1e-4)
+            restored = _valid(restored, "static_mesh_source", len(source_shape.Solids()))
+            if (not math.isclose(topology.volume(restored), topology.volume(source_shape), rel_tol=1e-7, abs_tol=1e-4)
                     or any(abs(a - b) > 1e-4 for side in ("min", "max")
                            for a, b in zip(_bbox(restored)[side], _bbox(source_shape)[side]))):
                 raise GeometryFailure("static_mesh_source_roundtrip: selected B-rep differs after STEP export", mesh_instance_id)
@@ -3445,7 +3524,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     digest.update(block)
             result.update({
                 "status": "success", "parts": parts, "bounding_box": _bbox(exact),
-                "exact": {"format": "B-rep", "valid": True, "solid_count": len(exact.Solids()), "volume_mm3": exact.Volume()},
+                "exact": {"format": "B-rep", "valid": True, "solid_count": len(exact.Solids()), "volume_mm3": topology.volume(exact)},
                 "interferences": interferences, "clearances": clearances,
                 "mesh_source": {"design_version": project["current_version"],
                                 "instance_id": mesh_instance_id, "file_name": static_step.name,
@@ -3455,7 +3534,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
         if motion_samples is not None:
             result.update({
                 "status": "success", "parts": parts, "bounding_box": _bbox(exact),
-                "exact": {"format": "B-rep", "valid": True, "solid_count": len(exact.Solids()), "volume_mm3": exact.Volume()},
+                "exact": {"format": "B-rep", "valid": True, "solid_count": len(exact.Solids()), "volume_mm3": topology.volume(exact)},
                 "interferences": interferences, "clearances": clearances,
                 "trajectory": _check_trajectory(parts, part_shapes, motion_samples, project["current_version"],
                                                  clearance_threshold_mm, max_surface_motion_mm),
@@ -3544,7 +3623,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                       "B-rep validity and STEP round-trip checked. Geometric draft and pull checks cover implemented features only; material suitability, moldability, tolerances, threads and strength are not verified.")
         result.update({
             "status": "success", "parts": parts, "bounding_box": _bbox(exact),
-            "exact": {"format": "B-rep", "valid": True, "solid_count": len(exact.Solids()), "volume_mm3": exact.Volume()},
+            "exact": {"format": "B-rep", "valid": True, "solid_count": len(exact.Solids()), "volume_mm3": topology.volume(exact)},
             "topology": {"face_count": len(exact.Faces()), "edge_count": len(exact.Edges()),
                          "semantic_references": "version-bound geometric B-rep references; ambiguous matches are nonselectable"},
             "interferences": interferences, "clearances": clearances,

@@ -1,4 +1,5 @@
 """Real STEP import, hierarchy, unit and versioned-source regressions."""
+from sketch_fixtures import authored_arc
 
 import asyncio
 import csv
@@ -366,8 +367,8 @@ def test_non_xy_sketch_dimensions_map_to_step_faces(
         elif profile_kind == "arc_chord":
             half_chord = 3 * math.cos(math.pi / 6)
             entities = [
-                {"entity_id": "arc", "type": "arc", "start": [half_chord, 1.5],
-                 "through": [0, 3], "end": [-half_chord, 1.5]},
+                authored_arc({"entity_id": "arc", "type": "arc", "start": [half_chord, 1.5],
+                 "through": [0, 3], "end": [-half_chord, 1.5]}),
                 {"entity_id": "chord", "type": "line", "start": [-half_chord, 1.5],
                  "end": [half_chord, 1.5]},
             ]
@@ -388,11 +389,11 @@ def test_non_xy_sketch_dimensions_map_to_step_faces(
         elif profile_kind == "capsule":
             entities = [
                 {"entity_id": "capsule-top", "type": "line", "start": [-1, -5], "end": [1, -5]},
-                {"entity_id": "capsule-right", "type": "arc", "start": [1, -5],
-                 "through": [3, -7], "end": [1, -9]},
+                authored_arc({"entity_id": "capsule-right", "type": "arc", "start": [1, -5],
+                 "through": [3, -7], "end": [1, -9]}),
                 {"entity_id": "capsule-bottom", "type": "line", "start": [1, -9], "end": [-1, -9]},
-                {"entity_id": "capsule-left", "type": "arc", "start": [-1, -9],
-                 "through": [-3, -7], "end": [-1, -5]},
+                authored_arc({"entity_id": "capsule-left", "type": "arc", "start": [-1, -9],
+                 "through": [-3, -7], "end": [-1, -5]}),
             ]
             constraints = [
                 {"constraint_id": "capsule-top-length", "kind": "length",
@@ -420,8 +421,8 @@ def test_non_xy_sketch_dimensions_map_to_step_faces(
         elif profile_kind == "multiwire_arc":
             half_chord = 3 * math.cos(math.pi / 6)
             entities = [
-                {"entity_id": "arc", "type": "arc", "start": [half_chord, 1.5],
-                 "through": [0, 3], "end": [-half_chord, 1.5]},
+                authored_arc({"entity_id": "arc", "type": "arc", "start": [half_chord, 1.5],
+                 "through": [0, 3], "end": [-half_chord, 1.5]}),
                 {"entity_id": "chord", "type": "line", "start": [-half_chord, 1.5],
                  "end": [half_chord, 1.5]},
                 {"entity_id": "circle", "type": "circle", "center": [0, -3], "radius": 1},
@@ -449,10 +450,10 @@ def test_non_xy_sketch_dimensions_map_to_step_faces(
             for index, center_x in enumerate((-2.55, 2.55)):
                 arc_id, chord_id = f"arc-{index}", f"chord-{index}"
                 entities.extend([
-                    {"entity_id": arc_id, "type": "arc",
+                    authored_arc({"entity_id": arc_id, "type": "arc",
                      "start": [center_x + half_chord, radius / 2],
                      "through": [center_x, radius],
-                     "end": [center_x - half_chord, radius / 2]},
+                     "end": [center_x - half_chord, radius / 2]}),
                     {"entity_id": chord_id, "type": "line",
                      "start": [center_x - half_chord, radius / 2],
                      "end": [center_x + half_chord, radius / 2]},
@@ -477,8 +478,8 @@ def test_non_xy_sketch_dimensions_map_to_step_faces(
             for index, start_degrees in enumerate((30, 150)):
                 arc_id, chord_id = f"arc-{index}", f"chord-{index}"
                 entities.extend([
-                    {"entity_id": arc_id, "type": "arc", "start": point(start_degrees),
-                     "through": point(start_degrees + 30), "end": point(start_degrees + 60)},
+                    authored_arc({"entity_id": arc_id, "type": "arc", "start": point(start_degrees),
+                     "through": point(start_degrees + 30), "end": point(start_degrees + 60)}),
                     {"entity_id": chord_id, "type": "line", "start": point(start_degrees + 60),
                      "end": point(start_degrees)},
                 ])
@@ -496,9 +497,9 @@ def test_non_xy_sketch_dimensions_map_to_step_faces(
             for index, (start_degrees, radius) in enumerate(((30, 3), (150, 3.000001))):
                 arc_id, chord_id = f"near-arc-{index}", f"near-chord-{index}"
                 entities.extend([
-                    {"entity_id": arc_id, "type": "arc", "start": point(start_degrees, radius),
+                    authored_arc({"entity_id": arc_id, "type": "arc", "start": point(start_degrees, radius),
                      "through": point(start_degrees + 30, radius),
-                     "end": point(start_degrees + 60, radius)},
+                     "end": point(start_degrees + 60, radius)}),
                     {"entity_id": chord_id, "type": "line",
                      "start": point(start_degrees + 60, radius),
                      "end": point(start_degrees, radius)},
@@ -534,11 +535,11 @@ def test_non_xy_sketch_dimensions_map_to_step_faces(
                 inner, outer = f"inner-{index}", f"outer-{index}"
                 end, beginning = f"end-{index}", f"beginning-{index}"
                 entities.extend([
-                    {"entity_id": inner, "type": "arc", "start": point(start, inner_radius),
+                    authored_arc({"entity_id": inner, "type": "arc", "start": point(start, inner_radius),
                      "through": point(start + sweep / 2, inner_radius),
-                     "end": point(start + sweep, inner_radius)},
-                    {"entity_id": outer, "type": "arc", "start": point(start + sweep, outer_radius),
-                     "through": point(start + sweep / 2, outer_radius), "end": point(start, outer_radius)},
+                     "end": point(start + sweep, inner_radius)}),
+                    authored_arc({"entity_id": outer, "type": "arc", "start": point(start + sweep, outer_radius),
+                     "through": point(start + sweep / 2, outer_radius), "end": point(start, outer_radius)}),
                     {"entity_id": end, "type": "line", "start": point(start + sweep, inner_radius),
                      "end": point(start + sweep, outer_radius)},
                     {"entity_id": beginning, "type": "line", "start": point(start, outer_radius),
@@ -553,10 +554,10 @@ def test_non_xy_sketch_dimensions_map_to_step_faces(
                 return [radius * math.cos(angle), radius * math.sin(angle)]
 
             entities = [
-                {"entity_id": "arc-first", "type": "arc", "start": point(30),
-                 "through": point(60), "end": point(90)},
-                {"entity_id": "arc-second", "type": "arc", "start": point(90),
-                 "through": point(120), "end": point(150)},
+                authored_arc({"entity_id": "arc-first", "type": "arc", "start": point(30),
+                 "through": point(60), "end": point(90)}),
+                authored_arc({"entity_id": "arc-second", "type": "arc", "start": point(90),
+                 "through": point(120), "end": point(150)}),
                 {"entity_id": "chord", "type": "line", "start": point(150), "end": point(30)},
                 {"entity_id": "circle", "type": "circle", "center": [0, -3], "radius": 1},
             ]
@@ -569,16 +570,16 @@ def test_non_xy_sketch_dimensions_map_to_step_faces(
                 return [radius * math.cos(angle), radius * math.sin(angle)]
 
             entities = [
-                {"entity_id": "inner-a", "type": "arc", "start": point(30, 3),
-                 "through": point(90, 3), "end": point(150, 3)},
+                authored_arc({"entity_id": "inner-a", "type": "arc", "start": point(30, 3),
+                 "through": point(90, 3), "end": point(150, 3)}),
                 {"entity_id": "chord-a", "type": "line", "start": point(150, 3),
                  "end": point(30, 3)},
-                {"entity_id": "inner-b", "type": "arc", "start": point(150, 3),
-                 "through": point(90, 3), "end": point(30, 3)},
+                authored_arc({"entity_id": "inner-b", "type": "arc", "start": point(150, 3),
+                 "through": point(90, 3), "end": point(30, 3)}),
                 {"entity_id": "radial-start", "type": "line", "start": point(30, 3),
                  "end": point(30, 5)},
-                {"entity_id": "outer-b", "type": "arc", "start": point(30, 5),
-                 "through": point(90, 5), "end": point(150, 5)},
+                authored_arc({"entity_id": "outer-b", "type": "arc", "start": point(30, 5),
+                 "through": point(90, 5), "end": point(150, 5)}),
                 {"entity_id": "radial-end", "type": "line", "start": point(150, 5),
                  "end": point(150, 3)},
             ]
@@ -1337,8 +1338,8 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
         arc_sketch = _tool(client, project["id"], "create_sketch", project["current_version"], {"sketch": {
             "sketch_id": "four-cnc-arc-sketch", "name": "CNC 半圆切口", "plane": "XY",
             "origin": [0, 0, -5], "entities": [
-                {"entity_id": "profile-arc", "type": "arc", "start": [12, -4],
-                 "through": [10, -2], "end": [8, -4]},
+                authored_arc({"entity_id": "profile-arc", "type": "arc", "start": [12, -4],
+                 "through": [10, -2], "end": [8, -4]}),
                 {"entity_id": "profile-chord", "type": "line", "start": [8, -4], "end": [12, -4]},
             ], "constraints": [
                 {"constraint_id": "arc-radius", "kind": "radius", "entity_ids": ["profile-arc"], "value": 3},
@@ -1429,8 +1430,8 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
                 {"entity_id": "triangle-bottom", "type": "line", "start": [-5, -13], "end": [-2, -13]},
                 {"entity_id": "triangle-right", "type": "line", "start": [-2, -13], "end": [-3.5, -10]},
                 {"entity_id": "triangle-left", "type": "line", "start": [-3.5, -10], "end": [-5, -13]},
-                {"entity_id": "arc", "type": "arc", "start": [-12, 1],
-                 "through": [-10, 3], "end": [-12, 5]},
+                authored_arc({"entity_id": "arc", "type": "arc", "start": [-12, 1],
+                 "through": [-10, 3], "end": [-12, 5]}),
                 {"entity_id": "chord", "type": "line", "start": [-12, 5], "end": [-12, 1]},
             ], "constraints": [
                 {"constraint_id": "multiwire-arc-radius", "kind": "radius",
@@ -1477,11 +1478,11 @@ def test_four_manufacturing_processes_share_one_step_assembly_and_revision(tmp_p
             "sketch_id": "four-cnc-capsule-sketch", "name": "CNC 胶囊槽",
             "plane": "XY", "origin": [0, 0, -5], "entities": [
                 {"entity_id": "capsule-top", "type": "line", "start": [-1, -5], "end": [1, -5]},
-                {"entity_id": "capsule-right", "type": "arc", "start": [1, -5],
-                 "through": [3, -7], "end": [1, -9]},
+                authored_arc({"entity_id": "capsule-right", "type": "arc", "start": [1, -5],
+                 "through": [3, -7], "end": [1, -9]}),
                 {"entity_id": "capsule-bottom", "type": "line", "start": [1, -9], "end": [-1, -9]},
-                {"entity_id": "capsule-left", "type": "arc", "start": [-1, -9],
-                 "through": [-3, -7], "end": [-1, -5]},
+                authored_arc({"entity_id": "capsule-left", "type": "arc", "start": [-1, -9],
+                 "through": [-3, -7], "end": [-1, -5]}),
             ], "constraints": [
                 {"constraint_id": "capsule-top-length", "kind": "length",
                  "entity_ids": ["capsule-top"], "value": 2},

@@ -449,8 +449,165 @@
 ### 本次文档整理与接续（2026-11-05）
 
 - 已完成：历史交接、旧验收流水和过期说明移入 [归档目录](README.md)，新增 [文档索引](../README.md)；完整 P0–P14 任务清单、当前 loft 验收和 sweep 失败基线保留，任务状态未变。
-- 修改入口：根/前端 README、AGENTS.md、本文、validation.md、CAD/求解器/图纸文档及 docs/archive/。实际运行 `python3 .artifacts/docs-archive-20261105/check.py` 通过（24份文档、155个链接/锚点、12段归档原文、102个任务条目、248个非文档文件SHA、1张图片）；`git diff --check -- AGENTS.md README.md docs frontend/README.md` 通过。结果记录在 [本次验证](../validation.md#2026-11-05文档整理与历史归档)。
+- 修改入口：根/前端 README、AGENTS.md、本文、validation.md、CAD/求解器/图纸文档及 docs/archive/。实际运行 `python3 .artifacts/docs-archive-20261105/check.py` 通过（24份文档、155个链接/锚点、12段归档原文、102个任务条目、248个非文档文件SHA、1张图片）；`git diff --check -- AGENTS.md README.md docs frontend/README.md` 通过。结果记录在 [本次验证](validation-p9-20261105-06.md#2026-11-05文档整理与历史归档)。
 - 尚未完成：P9.3 sweep 的开放 LINE trim、14 descriptor、history/status probe 及后续实现/消费者验收。归档时本机无相关测试/服务进程，8000/5173 无监听；“待完成”不表示有运行句柄。
 - 环境阻塞：P8.1 仍缺独立挂载的持久卷，`production_validated=false`；需提供独立卷并按计划验收迁移、备份与新目录恢复。原证据见 [P8 历史记录](validation-delivery.md#2026-10-28p81-arm64-systemd-runtime-部署独立数据卷仍缺)。
 - 下一条可直接执行的动作：读取 `.artifacts/p93-solver-weld-sweep-20261105/restricted-baseline-handoff.md` 和 `api-baseline-handoff.md`，核对 probe 产物及源码，再补齐上述 probe 的终态验收；满足原计划条件后才改受限 sweep 产品入口。
 - 本次仅整理文档，未重跑 CAD、前后端或真实求解器测试，未启动服务、迁移、部署或触碰正式项目库。原有未提交代码和验证事实保留。
+
+## 2026-11-06：圆弧目标接续前的交接原文
+
+来自当前计划的前一轮状态；保留当时的日期、SHA、验证命令和未完成范围。随后会话 `01a1aa58-86f4-7470-b795-0996289128db` 暂停在圆弧 helper 和 7 项单测之后，尚未完成 UI 接入与文档更新。本记录不代表重新运行历史检查。
+
+- 当前主任务：P9.5 仍为 `[ ]`。已完成整圆相切、椭圆实体、周期样条闭合轮廓，以及单交点直线修剪/延伸子集。相切和曲线限制见 [P9.5 验证记录](validation-p9-20261105-06.md#2026-11-06p95-单交点直线修剪延伸验收)。P9.3 仍为 `[ ]`；受限 shared-arc/open two-LINE sweep 的 14 个 descriptor 子阶段不外推到其它来源范围。
+- 当前源码 SHA256：`backend/app/domain.py` `51d717243a369f94a5860da33b10bace3aba0c5262cc56f0fcdaee0ac1b12212`；`backend/app/sketch_solver.py` `91772c6019066108e4219acb38828389e43c7c2d5b5d7db298d5b08f2a4af499`；`backend/app/cad.py` `4676216e395c52bfaee2032eb54e10bb789ea15e4a46e83d2686094dfeb92dfc`；`backend/app/drawing.py` `b9974b2dd823ab0bdd42fd6831e4aa14f507393e325a285f2a57d8f1b6fca882`；`backend/app/topology.py` `587dded16e328e1c54c0969a74b671ebd719cc017725e9b3cbbb7748516ced57`；`backend/tests/test_sketch_interaction.py` `47fe3862cd86fb85b2ac77942336b82ab21183edaa7aecf3a267ba52a8429cb4`；`frontend/src/App.tsx` `afaedca95a0d5dab39260a5f1d6bf57aafa375505b1ed7741a33c6248ac93d9a`；`frontend/src/schema.ts` `c1a2b11b6121f77a141718c02f5bad5a917baacb77d79bd83f9fff2c5675a3b2`；`frontend/src/sketchGeometry.ts` `ee84523a8da9216fc7fed4ad9c8767e4beb7d9ff46327c06fc3b6d305aed219a`；`frontend/src/SketchCanvas.tsx` `a10d7b3653044cd4abdf75ca6302a3a8a819b17f07edd8911d3e1332970d85b9`；`frontend/src/sketchGeometry.test.ts` `487ff93796a9b06606ef163c12da99d6b405415c14b77c35623f19fdef73b488`；`frontend/src/sketchSpline.test.ts` `b8984165a901616c58abbef4661f9bd2a2ef70878023829620af187081f801aa`；`frontend/src/sketchTrimExtend.test.ts` `b68c810e2e17ee985627295c1053e7cae8aeffde39b8afd7628cf73b3830c40d`；`frontend/e2e/sketch-ellipse.pw.ts` `cab0efba51658a84623796eba9395db7bdba721a3782e11e4023bd1a914b755b`；`frontend/e2e/sketch-spline.pw.ts` `7cd743b72e5aea151165b2c2241da48d0f19ebd402aaf713bf5b245959d994de`；`frontend/e2e/sketch-trim-extend.pw.ts` `4f4f388e0b7027cd76ec5e6348a956b0959ff7538ca02e35f0319a31382b7563`；`frontend/src/Viewport.tsx` `4697ae2504a6d630e3d40bee70312656b74f4d6ced620bb4ef41d9c9c49371d4`。
+- 本轮验证：前端 `npm test` **469 passed /28 files /1.97s**，`npm run build` 通过；整圆相切/椭圆/周期样条/修剪延伸浏览器联合回归 **4 passed /41.8s**。修剪/延伸流程包含直线、圆弧边界交点，真实 API 预览、保存、矩形拉伸、有效单实体及 STEP 导出，截图已目检。后端最近草图/特征/圆关系联合回归为 **102 passed /1 warning /361.57s**；本轮未改后端，浏览器流程通过真实后端与 OCCT CAD。
+- 尚未完成：P9.5 尚需圆/弧作为目标的修剪/延伸、偏移/镜像/阵列、草图圆角/倒角、椭圆约束扩展、关联投影/交线。当前修剪/延伸仅支持直线目标，边界可为有限直线段、整圆或有限圆弧；同一操作出现多个候选交点时拒绝。周期样条只支持闭合周期样条与 fixed，画布 Catmull-Rom 曲线仅是显示近似，CAD/STEP 保留 OCCT 周期 B-spline。整圆相切未做闭合实体 STEP 往返。P9.3 的真单 Vertex 多直接后代分裂、完整投影/关联构造/测量和其它来源范围仍未完成。
+- 修改入口：`frontend/src/sketchGeometry.ts` 的直线与线段/圆/圆弧边界求交及端点改写；`frontend/src/SketchCanvas.tsx` 的修剪/延伸工具、操作反馈与关联约束确认删除。测试入口为 `frontend/src/sketchTrimExtend.test.ts`、`frontend/e2e/sketch-trim-extend.pw.ts`；椭圆、样条与整圆相切实现仍保留其原入口和证据。
+- 运行状态与阻塞：无测试、应用或后台进程；无外部阻塞。首次 E2E 的隐藏 SVG 定位器超时与构造标志误选已修正，目标流程最终通过，失败 trace 留在 `.artifacts/p95-trim-extend-20261106/`。未读写正式项目数据或模型凭据；没有部署、提交、推送、新依赖或数据库迁移。Vite 保留 Zod 注释和 Three.js bundle size 非阻断 warning。
+- 下一条可直接执行的动作：实现以圆弧为目标、有限直线为边界的修剪/延伸，验证保留弧段、端点重建、退化/重复交点与约束删除确认；其后继续偏移/镜像/阵列。关联投影仍等待对应 P9.3-A 来源范围；P9.3 多直接 Vertex 等待新的真实 builder/input，不重复 `.artifacts/p9-derived-20261104/vertex-split-resume.md` 已有六例。
+- 发布边界保持：x86_64 和 ARM64 分别验证的独立单机；ARM64 P8.1 独立持久卷和 P8.5 综合验收未完成，`production_validated=false`。x86_64 挂载证据见 [服务器验证记录](validation-p9-20261105-06.md#2026-11-05x86_64-测试机清理与-sda2-永久挂载)。
+
+## 2026-11-06：草图镜像开始前的交接原文
+
+- 当前主任务：P9.5 仍为 `[ ]`。本轮接续指定会话暂停的圆弧目标修剪/延伸，已补齐 UI、确认取消、有限直线单交点、退化保护、真实拉伸与 STEP 材料回读；[当前验证](validation-p9-20261105-06.md#2026-11-06p95-圆弧目标修剪延伸验收)。整圆相切、椭圆、周期样条和直线修剪/延伸的原验收移入 [11 月 5–6 日归档](validation-p9-20261105-06.md)，原日期/失败/命令保持。P9.3 仍为 `[ ]`，14 个受限 sweep descriptor 子阶段不外推到其它来源。
+- 已完成的验证：前端 `cd frontend && npm test` **480 passed /28 files /1.99s**，`npm run build` **exit 0**；圆弧浏览器从半圆修剪、约束取消/确认、重复交点拒绝、延伸、保存重载到弧加弦拉伸和 STEP 下载 **1 passed /10.7s**。`sh scripts/test-backend.sh -q --tb=short --junitxml=.artifacts/p95-arc-trim-extend-20261106/step-readback.xml .artifacts/p95-arc-trim-extend-20261106/test_step_readback.py` **1 passed /3.08s**：回读有效单实体，体积 `70.71487177940423 mm³`，与独立圆柱截取模型双向材料差均 `0 mm³`；直线流程 STEP 回读 `1600 mm³`。
+- 本轮浏览器联合终态：`cd frontend && npm run test:e2e -- e2e/sketch-trim-extend.pw.ts e2e/sketch-full-circle-tangent.pw.ts e2e/sketch-ellipse.pw.ts e2e/sketch-spline.pw.ts --output ../.artifacts/p95-arc-trim-extend-20261106/playwright-stable`，**5 passed /1.4m /exit 0**。首轮关闭定位器和第二轮新建项目 ID 读取竞态均修正，原失败 trace 保留；样条超时时实际求解已返回 200，等待的是旧项目 ID。本轮没有后端生产改动；历史 **102 passed** 联合矩阵保留原日期。13 个源码/依赖锁 SHA256 见 `.artifacts/p95-arc-trim-extend-20261106/source-sha256.json`；当前下载 STEP 的重复独立检查 **1 passed**，结果见 `step-readback-stable.xml` / `step-readback.json`。
+- 尚未完成：P9.5 的圆目标与曲线边界修剪/延伸、多交点拆分、偏移/镜像/阵列、草图圆角/倒角、椭圆深化约束、关联投影/交线。当前圆弧仅接受有限直线边界的单交点，保持 ID/方向/支撑圆并删除已确认的全部关联约束；不迁移约束语义。样条仅闭合周期样条与 fixed，画布显示近似而 CAD/STEP 为真实周期 B-spline。整圆相切闭合实体 STEP 往返仍未验收。P9.3 真单 Vertex 多直接后代、完整投影/关联构造/测量与其它来源仍未完成。
+- 修改入口：`frontend/src/sketchGeometry.ts` 的 `trimArcAtIntersection` / `extendArcAtIntersection` 与重建退化门；`frontend/src/SketchCanvas.tsx` 的目标路径分派、确认与工具反馈；`frontend/src/sketchTrimExtend.test.ts`、`frontend/e2e/sketch-trim-extend.pw.ts`。契约/架构/能力差距/前端 README 同步，旧接续和 11 个已收尾验证节归档；没有数据库变更、新依赖、提交、推送或部署，未读取正式项目数据及模型凭据。
+- 运行状态与阻塞：当前无测试/应用/后台进程；子任务和上述运行均终态，无外部阻塞。Vite 既有 Zod 注释和 Three.js chunk size warning 非阻断。P9.3 多直接 Vertex 等待新的真实 builder/input，不重复已记录的六例；解除方法见 `.artifacts/p9-derived-20261104/vertex-split-resume.md`。
+- 下一条可直接执行的动作：继续 P9.5 偏移/镜像/阵列；以选中直线/圆弧/圆及有限直线轴的草图镜像开始，验证新实体身份、原约束保持、镜像约束边界、预览/CAS/实体及 STEP 材料。关联投影仍按所用 P9.3-A 来源范围解锁。
+- 发布边界保持：x86_64 与 ARM64 分别验证的独立单机；ARM64 P8.1 独立持久卷、P8.5 综合验收未完成，`production_validated=false`。[x86_64 挂载历史证据](validation-p9-20261105-06.md#2026-11-05x86_64-测试机清理与-sda2-永久挂载)。
+
+## 2026-11-06：草图偏移开始前的交接原文
+
+- 当前主任务：P9.5 仍为 `[ ]`。指定会话暂停的圆弧修剪/延伸已补齐并验收；本轮继续完成同一草图 line/arc/circle 的关联镜像，以及镜像多闭合轮廓到真实拉伸/STEP 的路径。[本轮验证](validation-p9-20261105-06.md#2026-11-06p95-关联草图镜像与多轮廓拉伸验收)；圆弧与此前子阶段的原日期/失败/命令保留在 [11 月 5–6 日归档](../archive/validation-p9-20261105-06.md)。P9.3 仍 `[ ]`，多轮廓拉伸的 untracked 来源不外推到已验收来源范围。
+- 已完成：镜像保留源实体与全部原约束，生成新 ID 副本，通过 line 两端/arc 实际 0/0.5/1 参数点 symmetry、circle 圆心 symmetry+equal 关联无限直线轴；源或轴变参后旧副本可真实求解跟随，键鼠选轴和 Esc 取消通过。多轮廓拉伸复用原 cut 门，逐 wire 检查闭合、有效正面积、互不重叠/嵌套，生成真实 Compound；属于一个来源零件中的多个 solid，没有隐式 fixed、新 API 或数据库字段。
+- 本轮测试：`cd frontend && npm test` **488 passed /29 files /2.30s**；`npm run build` **exit 0**。镜像+修剪/延伸+整圆相切+椭圆+样条联合浏览器 **7 passed /2.3m**；移除冗余成功提示后 `npm run test:e2e -- e2e/sketch-mirror.pw.ts --output ../.artifacts/p95-mirror-20261106/playwright-stable` **2 passed /45.2s**，截图已目检。初轮多轮廓保存失败的日志与 trace 保留，未覆盖为通过。
+- 后端/材料：`sh scripts/test-backend.sh -q --tb=short --junitxml=.artifacts/p95-mirror-20261106/backend-multiwire.xml backend/tests/test_sketch_mirror.py` **16 passed /98.31s**；同一隔离入口运行 `backend/tests/test_sketch_features.py` **39 passed /274.86s**，XML `backend-features-regression.xml`。真实 API/STEP 覆盖 2/4 wire、XZ/YZ+reverse/非零 origin、源轴编辑/JSON/历史/CAS/untracked 和 5 类拒绝；独立回读浏览器下载 STEP **2 passed /4.08s**，矩形 2 solid/1200 mm³，圆弧圆 4 solid/272π mm³，与独立原语模型双向材料差均 0。完整命令、结果与证据路径见当前 validation。
+- 尚未完成：P9.5 的偏移/阵列、其它曲线与跨草图镜像、圆目标与圆弧曲线边界修剪/延伸、多交点拆分、草图圆角/倒角、椭圆/样条深化约束、关联投影/交线。多 wire extrude/cut 仅 line/arc/circle，不支持嵌套孔区域或 ellipse/spline 多轮廓；来源为 untracked，hollow/draft 等仍执行原单实体/融合门，不代表通用多体编辑。整圆相切闭合实体 STEP 往返仍未验收；P9.3 真单 Vertex 多直接后代与其它来源/完整消费者联验仍缺。
+- 修改入口：`frontend/src/sketchGeometry.ts` 的 `mirrorSketchEntities`、`frontend/src/SketchCanvas.tsx` 的镜像工具；`backend/app/cad.py` 的 `_make_feature` 多 wire 分支。对应 `frontend/src/sketchMirror.test.ts`、`frontend/e2e/sketch-mirror.pw.ts`、`backend/tests/test_sketch_mirror.py`；契约、架构、能力差距、前端 README、当前/归档索引同步，完整任务清单保留。没有新依赖、数据库变更、提交、推送或部署，未读取正式项目数据和模型凭据。
+- 运行状态与阻塞：本轮全部测试与浏览器均终态，无应用/测试/后台进程，无本轮外部阻塞。既有 Starlette httpx 弃用、Zod 注释和 Three.js chunk size warning 非阻断。P9.3 多直接 Vertex 等待新的真实 builder/input，不重复六例；解除方法见 `.artifacts/p9-derived-20261104/vertex-split-resume.md`。完整开发目标保持 active。
+- 下一条可直接执行的动作：继续 P9.5 草图偏移；先沿现有选中实体/草稿/预览/CAS 入口实现 line/arc/circle 的给定距离偏移，明确原约束保留、关联关系和退化/越界边界，再验闭合轮廓拉伸、变参、失败回滚及 STEP 材料。阵列随后推进；关联投影仍按所用 P9.3-A 来源范围解锁。
+- 发布边界保持：x86_64 与 ARM64 分别验证的独立单机；ARM64 P8.1 独立持久卷、P8.5 综合验收未完成，`production_validated=false`。[x86_64 挂载历史证据](../archive/validation-p9-20261105-06.md#2026-11-05x86_64-测试机清理与-sda2-永久挂载)。
+
+## 2026-11-06：草图线性阵列开始前的交接原文
+
+- 当前主任务：P9.5 仍为 `[ ]`。指定会话暂停的圆弧修剪/延伸、随后关联镜像与多轮廓拉伸已分别验收；本轮完成同一草图单曲线 line/arc/circle 的关联偏移。[本轮验证](validation-p9-20261105-06.md#2026-11-06p95-单曲线关联偏移验收)，镜像与此前阶段原日期/失败/命令在 [11月5–6日归档](validation-p9-20261105-06.md)。P9.3仍 `[ ]`，多wire作者来源保持untracked。
+- 已完成：新普通 driving offset 关系有序关联源/副本，距离为有限有符号非零mm且绝对值≤10000；直线沿源左法向，圆/圆弧同心径向、圆弧保实际起角/有向扫角。保留原实体/约束与construction，新ID副本无隐式fixed。源长度/方向/圆心/半径或偏移距离变更可使旧副本真实求解跟随；UI单选/距离/创建/输入Escape、预算/越界/半径坍缩均验收。
+- 本轮测试：`cd frontend && npm test` **510 passed /30 files /2.32s**；`npm run build` **exit0 /Vite1.54s**，最终日志 `frontend-{test,build}-final.log`。`npm run test:e2e -- e2e/sketch-offset.pw.ts e2e/sketch-mirror.pw.ts e2e/sketch-trim-extend.pw.ts e2e/sketch-full-circle-tangent.pw.ts e2e/sketch-ellipse.pw.ts e2e/sketch-spline.pw.ts --output ../.artifacts/p95-offset-20261106/playwright-final` **9 passed /2.4m**，包括真实保存重开/v2→v3、CAS409、构造几何/失败与STEP下载；4张最终草图/实体截图已目检。
+- 后端/材料：`sh scripts/test-backend.sh -q --tb=short --junitxml=.artifacts/p95-offset-20261106/backend-final.xml backend/tests/test_sketch_offset.py backend/tests/test_sketch_mirror.py backend/tests/test_sketch_symmetry.py backend/tests/test_sketch_circular_relations.py backend/tests/test_sketch_reference_dimensions.py backend/tests/test_sketch_point_relations.py` **266 passed /1 warning /145.35s**；偏移单独41、旧求解关系209通过。下载STEP独立回读 `sh scripts/test-backend.sh -q --tb=short --junitxml=.artifacts/p95-offset-20261106/step-readback-final.xml .artifacts/p95-offset-20261106/test_step_readback.py` **2 passed /3.68s**：矩形1solid/720mm³、半圆柱+圆柱2solid/324πmm³，独立原语双向材料差均0。初轮37项中1个CadQuery短线插值断言失败及修复前37通过的XML保留，最终解析Jacobian覆盖合法自由短线，源长度门未放松。
+- 尚未完成：P9.5偏移自动接角/多曲线轮廓/ellipse/spline、草图阵列、其它曲线与跨草图镜像、圆目标及圆弧曲线边界修剪/延伸、多交点拆分、圆角/倒角、深化椭圆/样条约束、关联投影/交线。多wire仍仅不重叠/嵌套line/arc/circle，hollow/draft等保原门，无新增制造公差或稳定来源；完整多实体下游工程图/仿真未验。整圆相切闭合实体STEP尚未验；P9.3真单Vertex多直接后代及其余来源/消费者联验仍缺。
+- 修改入口：`backend/app/domain.py`、`backend/app/sketch_solver.py` 的 offset 契约/残差/解析Jacobian；`frontend/src/schema.ts`、`sketchGeometry.ts` 的 `offsetSketchEntity`、`SketchCanvas.tsx` 与 `App.tsx`。测试为 `backend/tests/test_sketch_offset.py`、`frontend/src/sketchOffset.test.ts`、`frontend/e2e/sketch-offset.pw.ts`；契约、架构、能力差距、前端README及当前/归档索引同步。无新依赖、数据库变更、提交/推送/部署，未读取正式数据/模型凭据。
+- 运行状态与阻塞：上述全部测试/浏览器终态，无应用/测试/后台进程，8000/5173无监听，无本轮外部阻塞。本轮源码连接核对已收尾，无仍运行的子任务；既有Starlette/Zod/Three.js warning非阻断。P9.3多直接Vertex等待新有效builder/input，解除方法见 `.artifacts/p9-derived-20261104/vertex-split-resume.md`。完整开发目标active。
+- 下一条可直接执行的动作：继续P9.5关联线性草图阵列，先沿既有实体变换、普通关系/求解、选中/草稿/预览/CAS入口确定最小距离与数量契约；保留源/原约束、新副本ID，验源/间距变参、退化/预算/失败原子、闭合轮廓真实多solid拉伸及STEP材料。圆周/矩形阵列随后扩展；关联投影按所用P9.3-A范围解锁。
+- 发布边界保持：x86_64与ARM64分别验证的独立单机；ARM64 P8.1独立持久卷、P8.5综合验收未完成，`production_validated=false`。[x86_64挂载历史证据](validation-p9-20261105-06.md#2026-11-05x86_64-测试机清理与-sda2-永久挂载)。
+
+## 2026-11-06：草图圆周阵列开始前的交接原文
+
+来源：圆周阵列开始前的 `docs/development-plan.md` 接续原文；保留原日期、命令、失败、未完成项与当时运行状态，只规范归档相对链接。
+
+- 当前主任务：P9.5仍 `[ ]`；同一草图line/arc/circle整组关联线性阵列子集已验收，包含真实源/步距跟随、数量增减、编辑器、保存重开、CAS/JSON/历史和下载STEP独立材料回读。[本轮验证](validation-p9-20261105-06.md#2026-11-06p95-关联线性草图阵列验收)。指定会话暂停的圆弧修剪/延伸及其后镜像、偏移的原日期/失败/命令保留在 [11月5–6日归档](validation-p9-20261105-06.md)；P9.3仍 `[ ]`，多wire作者来源保持untracked。
+- 已完成：新增一条普通driving `linear_pattern`，ordered实体引用记录源组/副本组、source_count与局部XY步距，数量由组数推导含源。创建保源/原约束/construction、副本新ID；数量增减保留仍存在ID/对象，减少副本先确认关联约束删除，取消不改草稿。源或步距编辑后的旧副本经真实Translation求解跟随；line/arc/circle解析Jacobian复用现有固定消元、秩和短线真实B-rep，不隐式fixed，也不借整圆圆周点约束。
+- 本轮测试：`cd frontend && npm test` **552 passed /31 files /2.45s**；`npm run build` **exit0 /Vite1.90s**。`npm run test:e2e -- e2e/sketch-linear-pattern.pw.ts e2e/sketch-offset.pw.ts e2e/sketch-mirror.pw.ts e2e/sketch-trim-extend.pw.ts e2e/sketch-full-circle-tangent.pw.ts e2e/sketch-ellipse.pw.ts e2e/sketch-spline.pw.ts --output ../.artifacts/p95-linear-pattern-20261106/playwright-final` **11 passed /4.0m**。非法数量/零步距/越界、输入Escape、减量确认/取消、构造几何、有向大弧与v2→v3真实链通过，最终4张草图/实体截图已逐张目检；初轮JSON导出期望值错误的两份失败trace保留。
+- 后端/材料：`sh scripts/test-backend.sh -q --tb=short --junitxml=.artifacts/p95-linear-pattern-20261106/backend-final.xml backend/tests/test_sketch_linear_pattern.py backend/tests/test_sketch.py backend/tests/test_sketch_circular_relations.py backend/tests/test_sketch_reference_dimensions.py backend/tests/test_sketch_point_relations.py` **175 passed /1 warning /124.96s**；新增阵列低层42、真实API5、偏移/镜像/对称相关146通过。`sh scripts/test-backend.sh -q --tb=short --junitxml=.artifacts/p95-linear-pattern-20261106/step-readback-final.xml .artifacts/p95-linear-pattern-20261106/test_step_readback.py` **2 passed /3.25s**，最终下载矩形3solid/864mm³、半圆柱与圆柱4solid/272πmm³，与独立原语双向材料差均0、v3/bbox一致。初轮合法短线CadQuery采样断言的40通过/2失败XML保留，源长度门未放松；详细命令、日志与失败说明见本轮验证。
+- 尚未完成：P9.5圆周/矩形及point/ellipse/spline/跨草图阵列、偏移自动接角/多曲线、其它曲线与跨草图镜像、圆目标及圆弧曲线边界修剪/延伸、多交点拆分、圆角/倒角、深化椭圆/样条约束、关联投影/交线。多wire仅不重叠/嵌套line/arc/circle，hollow/draft等保原门，无新增制造目标或稳定来源；完整多实体下游工程图/仿真未验。整圆相切闭合实体STEP尚未验；P9.3真单Vertex多直接后代及其余来源/消费者联验仍缺。
+- 修改入口：`backend/app/domain.py`、`backend/app/sketch_solver.py`；`frontend/src/schema.ts`、`frontend/src/sketchGeometry.ts` 的 `linearPatternSketchEntities` / `resizeLinearSketchPattern`、`SketchCanvas.tsx` / `App.tsx`。测试为 `backend/tests/test_sketch_linear_pattern.py`、`frontend/src/sketchLinearPattern.test.ts`、`frontend/e2e/sketch-linear-pattern.pw.ts`；契约、架构、能力差距、前端README与当前/归档索引同步。证据 `.artifacts/p95-linear-pattern-20261106/`；无新依赖、数据库变更、提交/推送/部署，未读取正式数据/模型凭据。
+- 运行状态与阻塞：本轮所有测试/浏览器均终态，收尾进程核对无应用/pytest/Playwright进程，无本轮外部阻塞；既有Starlette/Zod/Three.js warning非阻断。P9.3多直接Vertex等待新有效builder/input，解除方法见 `.artifacts/p9-derived-20261104/vertex-split-resume.md`。完整开发目标active，后续任务运行状态须随下一接续更新。
+- 下一条可直接执行的动作：继续P9.5关联圆周草图阵列，先沿已有整组约束/内部变换/编辑器确定局部中心、角步距及数量契约，保留源/原约束/副本ID，验源/中心/角度变参、数量增减、冲突/退化/预算/失败保护，以及闭合轮廓真实多solid拉伸和STEP材料；随后矩形阵列。关联投影按所用P9.3-A范围解锁，不等待完整P9.3-B。
+- 发布边界保持：x86_64与ARM64分别验证的独立单机；ARM64 P8.1独立持久卷、P8.5综合验收未完成，`production_validated=false`。[x86_64挂载历史证据](validation-p9-20261105-06.md#2026-11-05x86_64-测试机清理与-sda2-永久挂载)。
+
+## 2026-11-06：草图矩形阵列开始前的交接原文
+
+来源：矩形阵列开始前的 `docs/development-plan.md` 当前接续点整节；保留原日期、命令、失败、未完成项与当时运行状态，只规范归档相对链接。
+
+## 当前接续点
+
+- 当前主任务：P9.5仍 `[ ]`；同一草图line/arc/circle整组关联圆周阵列子集已验收，普通约束/真实Rotation求解、源/圆心/有符号角步距跟随、数量增减、编辑器、保存重开、CAS/JSON/历史和最终下载STEP独立材料回读均通过。[本轮验证](validation-p9-20261105-06.md#2026-11-06p95-关联圆周草图阵列验收)。线性阵列及指定会话暂停的圆弧修剪/延伸、镜像、偏移原日期/失败/命令保留在 [11月5–6日归档](validation-p9-20261105-06.md)；P9.3仍 `[ ]`，多wire作者来源保持untracked。
+- 已完成：新增普通driving `circular_pattern`，ordered源组/副本组引用、source_count、明确局部center_mm及有符号step_degrees；数量含源且由组数推导，组角mod360互异，正角局部逆时针。创建保源/原约束/construction、副本新ID；变参/数量更新保现存ID，减量确认关联约束删除，取消不改草稿。line/arc/circle解析Jacobian复用固定消元、秩和短线B-rep；内部弧起角方向按CadQuery实际定义处理，保有向扫角。不隐式fixed，不增加公开rotation、新API或依赖。
+- 后端/AI测试：`sh scripts/test-backend.sh -q --tb=short --junitxml=.artifacts/p95-circular-pattern-20261106/backend-lowlevel-accepted.xml backend/tests/test_sketch_circular_pattern.py -k 'not api'` **57 passed /4.28s**；对应真实API **5 passed /71.16s**、线性/偏移/镜像/对称 **193 passed /186.05s**、旧kind兼容 **128 passed /50.65s**、AI schema/Agent/capability **13 passed /6.48s**，均exit0。圆周收尾62用例由最终低层/API/AI并集覆盖、无missing。补源与副本求解后实际线长及显式驱动Length目标>1e-9mm门，五份历史失败XML/log保留。Agent prompt/机械设计技能与当前合同同步，未做真实模型调用；完整命令与证据见本轮验证。
+- 前端/浏览器测试：`cd frontend && npm test` **582 passed /32 files /3.48s**；`npm run build` **exit0 /Vite1.69s**，初轮旧线性联合参数TS断言失败保留。`npm run test:e2e -- e2e/sketch-circular-pattern.pw.ts e2e/sketch-linear-pattern.pw.ts e2e/sketch-offset.pw.ts e2e/sketch-mirror.pw.ts e2e/sketch-trim-extend.pw.ts e2e/sketch-full-circle-tangent.pw.ts e2e/sketch-ellipse.pw.ts e2e/sketch-spline.pw.ts --output ../.artifacts/p95-circular-pattern-20261106/playwright-final` **13 passed /5.5m /exit0**；独立圆周初轮2passed/1.4m，最终4张草图/实体截图逐张目检。
+- STEP材料：`sh scripts/test-backend.sh -q --tb=short --junitxml=.artifacts/p95-circular-pattern-20261106/step-readback-final.xml .artifacts/p95-circular-pattern-20261106/test_step_readback.py > .artifacts/p95-circular-pattern-20261106/step-readback-final.log 2>&1` **2 passed /3.15s /exit0**，独立初轮2passed/2.94s证据保留。最终圆心 `[2,-3]`、角步距−90°、数量3、拉伸4mm：矩形3solid/864mm³/bbox `[-28,-33,0]→[32,6,4]`；构造半圆/圆源的两组副本4solid/272πmm³/bbox `[-28,-33,0]→[12,13,4]`。独立Box/半圆柱/圆柱双向extra/missing材料差均0，v3/bbox一致；78/44个拓扑引用均untracked/空source_keys。
+- 尚未完成：P9.5矩形及point/ellipse/spline/跨草图阵列、偏移自动接角/多曲线、其它曲线与跨草图镜像、圆目标及圆弧曲线边界修剪/延伸、多交点拆分、圆角/倒角、深化椭圆/样条约束、关联投影/交线。多wire仅不重叠/不嵌套line/arc/circle，hollow/draft及追加融合保原门，无新增制造目标或稳定来源；完整多实体下游工程图/仿真未验。整圆相切闭合实体STEP尚未验；P9.3真单Vertex多直接后代及其余来源/消费者联验仍缺。
+- 修改入口：`backend/app/domain.py`、`backend/app/sketch_solver.py`、`backend/app/agent.py`、机械设计技能；前端schema、sketchGeometry的 `circularPatternSketchEntities` / `resizeCircularSketchPattern`、SketchCanvas/App。测试为 `backend/tests/test_sketch_circular_pattern.py`、`frontend/src/sketchCircularPattern.test.ts`、`frontend/e2e/sketch-circular-pattern.pw.ts`，旧线性类型断言同步；契约、架构、能力差距、前端README及六份当前/归档文档同步。证据 `.artifacts/p95-circular-pattern-20261106/`；无新依赖、数据库变更、迁移、提交/推送/部署，未读取正式数据/模型凭据。
+- 运行状态与阻塞：本轮所有测试/浏览器句柄终态，2026-11-06T16:22:01+08:00 root核对应用/pytest/Playwright/Vite进程为0、8000/5173无监听；`terminal-runtime-check.json` 与18份 `accepted-source/` 收尾快照保存，无后台依赖/本轮外部阻塞；既有Starlette/Zod/Three.js warning非阻断。P9.3多直接Vertex等待新有效builder/input，解除方法见 `.artifacts/p9-derived-20261104/vertex-split-resume.md`。六份文档归档/链接/103任务唯一状态检查通过，历史线性原文与五份失败保全；完整开发目标active，后续任务运行状态须随下一接续更新。
+- 下一条可直接执行的动作：继续P9.5同一草图line/arc/circle整组关联矩形阵列，沿已有关系/内部变换/编辑器确定双局部步距与数量契约，保源/原约束/副本ID；验两方向与源变参、数量增减、冲突/退化/预算/失败保护，以及闭合轮廓多solid拉伸和STEP材料。关联投影按所用P9.3-A范围解锁，不等待完整P9.3-B。
+- 发布边界保持：x86_64与ARM64分别验证的独立单机；ARM64 P8.1独立持久卷、P8.5综合验收未完成，`production_validated=false`。[x86_64挂载历史证据](validation-p9-20261105-06.md#2026-11-05x86_64-测试机清理与-sda2-永久挂载)。
+
+
+## 2026-11-06：圆弧曲线边界开始前的交接原文
+
+来源：圆弧曲线边界实施前保存的 `docs/development-plan.md` 接续点，原文快照 `.artifacts/p95-arc-curve-boundaries-20261106/current-handoff-before.md`，SHA256 `40167450d5938cae01a5a85a7a5c35beeed5573c62d0f50cf67e9f8292295631`。以下“当前”、暂停及运行状态均指原记录当时；只调整移动后的相对链接。
+
+## 当前接续点
+
+- 当前主任务：P9.5仍 `[ ]`；同一草图line/arc/circle整组关联矩形阵列子集已验收，源/双局部步距跟随、行列增减按cell保ID、真实求解、删除确认/取消、保存重开/CAS/JSON/历史和下载STEP独立双向材料通过。[本轮验证](validation-p9-20261105-06.md#2026-11-06p95-关联矩形草图阵列验收)。圆周/线性及指定原会话暂停的圆弧修剪等原日期/失败/命令见[11月5–6日归档](validation-p9-20261105-06.md)。P9.3仍 `[ ]`，多wire作者来源保持untracked。
+- 已完成：普通driving rectangular_pattern，source_count、column_count和局部XY step_mm，row-major源cell(0,0)/完整副本组；rows由组数/列数推导，严格kind/形状匹配、至少2组、64实体与活动轴绝对步距>1e-9mm门。创建保源/原约束/construction、新副本ID；resize按原cell保交集ID/对象/旧作者坐标，增列在行内插入新组，减格确认全部引用约束删除，取消与Escape保草稿。内部Translation复用Jacobian/fixed/rank/短线与显式Length目标门，保弧几何和有向扫角。矩形默认步距20/20独立于线性20/0。
+- 后端测试：`sh scripts/test-backend.sh -q --tb=short --junitxml=.artifacts/p95-rectangular-pattern-20261106/backend-lowlevel-initial.xml backend/tests/test_sketch_rectangular_pattern.py -k 'not api'` 64passed/3.65s；对应API5passed/81.19s，旧linear/circular/offset150passed/172.30s，AI/schema/Agent/capability13passed/6.45s，均exit0。collect69与64低层/5API并集相同、无遗漏；AI含1重复新schema，不相加声称唯一总数。XY/XZ/YZ/reverse/origin、真实2×2→3×2→2×3、JSON重构/history/CAS/422全部工件及STEP材料通过；未重跑全后端或真实模型。
+- 前端/交互：最终 `cd frontend && npm test` 607passed/33files/2.96s，`npm run build` exit0/Vite1.63s。最终 `npm run test:e2e -- e2e/sketch-rectangular-pattern.pw.ts e2e/sketch-circular-pattern.pw.ts e2e/sketch-linear-pattern.pw.ts e2e/sketch-offset.pw.ts e2e/sketch-mirror.pw.ts --output ../.artifacts/p95-rectangular-pattern-20261106/playwright-accepted` 10passed/5.0m/exit0；初轮2/1.4m与默认修复前联合10/4.8m、初单位/build日志保留。最终4张PNG已逐张目检，阵列标签/构造/4或6实体布局可辨；既有密集源固定标签部分顶部裁切记录在QA，不宣称全部标签无裁切。
+- STEP材料：`sh scripts/test-backend.sh -q --tb=short --junitxml=.artifacts/p95-rectangular-pattern-20261106/step-readback-accepted.xml .artifacts/p95-rectangular-pattern-20261106/test_step_readback_accepted.py > .artifacts/p95-rectangular-pattern-20261106/step-readback-accepted.log 2>&1` 2passed/3.10s/exit0，初轮2/2.23s与initial JSON/脚本保持。最终v3拉伸4mm：矩形源12×6、2×2 step[30,−20]，4solid1152mm³/bbox[0,−20,0]→[42,6,4]；构造半圆/弦及圆源、三组非构造副本、2×2 step[30,−40]，6solid408πmm³/bbox[−6,−59,0]→[36,6,4]。独立Box/半圆柱/圆柱双向extra/missing材料均0；104/66个拓扑引用untracked/空source_keys。
+- 尚未完成：P9.5 point/ellipse/spline/跨草图阵列、偏移自动接角/多曲线、其它曲线/跨草图镜像、圆目标及圆弧曲线边界修剪/延伸、多交点拆分、圆角/倒角、深化椭圆/样条约束、关联投影/交线。多wire仅不重叠/不嵌套line/arc/circle，原hollow/draft/追加融合门保持；完整多实体工程图/仿真未验，整圆相切闭合实体STEP尚未验，无新增制造/GD&T目标或稳定作者来源。
+- 修改入口：backend domain/sketch_solver/agent、机械技能；frontend schema/sketchGeometry矩形helpers/SketchCanvas/App；新增test_sketch_rectangular_pattern.py、sketchRectangularPattern.test.ts、sketch-rectangular-pattern.pw.ts。契约/架构/gap/frontendREADME与当前/归档索引同步，证据 `.artifacts/p95-rectangular-pattern-20261106/`。21份源码/测试/锁/技能收尾快照已保存，后端五SHA与交付匹配、锁文件与圆周相同；仅证明收尾，原历史命令/SHA不重构。
+- 运行状态与阻塞：本轮测试与浏览器句柄全部终态，2026-11-06T17:28:55+08:00核相关进程0、8000/5173无监听，见terminal-runtime-check.json；没有本轮外部阻塞。未读正式项目库/模型凭据，无新依赖/数据库/API、迁移/提交/推送/部署。P9.3多直接Vertex仍等待新有效builder/input，解除方法见[既有记录](../../.artifacts/p9-derived-20261104/vertex-split-resume.md)。下一阶段只读几何范围审查已收尾（next-arc-boundary-scope.md），无运行中的子任务，不作为验收；完整开发目标已按用户请求暂停（2026-11-06T17:45:27.536492+08:00）；恢复时从下条动作继续。
+- 文档收尾：check_docs.py及git diff --check通过，25Markdown/233本地链接有效，103主任务状态编号唯一不变，圆周原验收/整节交接/历史失败仅修链接并保全；原搬移链接失败证据保留。当前计划完整保留所有未完成项。
+- 下一条可直接执行的动作：扩展圆弧目标对圆/圆弧边界的唯一交点修剪/延伸，复用实际弧参数和端点重建，核单对曲线切线重根/边界扫角/延长方向、同圆重叠/多边界重复与近相切双根，不能自动选最近；保持引用约束确认/取消、CAD失败保护并验真实闭合实体与STEP材料。关联投影按所用P9.3-A范围解锁，不等待完整P9.3-B。
+- 发布边界保持：x86_64与ARM64独立单机；ARM64 P8.1独立持久卷、P8.5综合验收未完成，production_validated=false。
+
+---
+
+原交接结束；现行状态见[开发计划](../development-plan.md)。
+
+## 2026-11-06：两有限直线倒角收尾接续原文（2026-11-07归档）
+
+
+- 当前主任务：P9.5仍 `[ ]`，完整开发目标active；两有限直线唯一严格共享端点的普通几何倒角子集已实施并验收。圆弧对圆/有限圆弧边界保守求交及真实CCW证据已完成，冻结CW连续名义切点链仍失败，整个圆弧子阶段未验收；P9.3仍 `[ ]`。完整任务清单状态保持，详见[当前验证](../validation.md)。
+- 已完成倒角：两距离按选择顺序沿共享角退让，保源ID/方向/另一端/construction，新增普通line连接边；输入及完整proposal走原schema/预算。退让、实际移动/残段/connector有限且>1e−9mm，退让小于对应源长，unit cross>1e−10；拒绝第三line/arc严格端点支路及第三有限line内部穿角/数值不确定。全部源关联关系先列入删除确认，取消/非法输入保完整草稿。无driving倒角关系、新API/字段或任意轮廓减材保证。
+- 最新真实证据：倒角74新unit通过；全前端704passed/1failed/34files/2.26s，唯一失败为未改原CW链；最后生产UI构建exit0/Vite1.54s。后端新增16项由8低层、6三平面/双向/origin API、非法/失败batch1、合法CNC图纸遗留保护1分组覆盖通过，实际helper→API/JSON/STEP联验1通过；30份后端独立材料双向差0。浏览器初2passed1.3m，最终联合8passed4.3m；initial下载STEP2passed1.93s、joint下载2passed1.87s，均独立材料双向差0。四joint截图逐张目检；新两样件1solid/788mm³，bbox约[0,0,0]→[20,10,4]。没有以此将原CW失败改为通过。
+- 尚未完成：冻结CW R10 quarter→有限arc边界trim首短弧→circle名义切点extend首→trim尾链。三点定义实际支撑漂移约−2.0169e−14mm，产生约7.33e−7mm间距双根；真实OCP/free/fixed及五轮preview/JSON也漂移。保存现有派生支撑不能恢复名义R10；另加明确[0,0]/R10作者条件的工件链/显式OCP STEP可行性通过，当前strict生产schema仍拒绝该新条件，不代替旧链验收。详情见[持久支撑调查](../../.artifacts/p95-arc-curve-boundaries-20261106/numeric-next/persistent-support-proposal.md)。
+- 修改入口：frontend/src/sketchGeometry.ts的chamferSketchLines、SketchCanvas选择/两退让/确认/取消入口，新sketchChamfer.test.ts与e2e/sketch-chamfer.pw.ts；backend新增test_sketch_chamfer.py，生产backend未因倒角改动。App沿旧props/API复用。契约/架构/gap/frontendREADME/机械技能同步实际边界；详细命令、初失败、SHA及后端普通CAD证据分组见[验证](validation-p95-chamfer-20261106.md#2026-11-06p95-两有限直线几何倒角实施与初步证据)。
+- 运行状态：倒角unit/build/backend/初轮及联合browser/两个下载STEP回读均已核终态。当前继续进行隔离的boundary-independent三点创建精度规范研究；仅研究工件，生产未改，不算CW验收。最终进程/端口、源码/工件清单由倒角目录root收尾记录；未读取正式项目库/模型凭据，无新依赖、迁移、部署或提交。无外部环境阻塞；CW是尚待实现的几何语义问题。P9.3真实单Vertex多直接后代仍待有效builder/input，原解除方法保留。
+- 下一条可直接执行的动作：验证三点创建时的确定精度、病态拒绝与完整arc几何影响界；候选q按三点局部chord尺度固定二进制网格，独立于求交边界，尚未成为生产合同。完成规范后，贯通实际圆支撑、创建/点编辑/平移/旋转/镜像/offset/pattern、原5DOF、显式OCP圆边、preview/JSON/CAS/重开，再用原冻结字面三点与原三操作验收CW。禁止ULP搜索、吞正h²或换容易夹具。草图圆角、其它曲线倒角、投影/交线及P9.5其余范围继续未完成。
+- 历史与发布边界：矩形及此前完整证据按原日期保全归档，见[矩形验证](validation-p9-20261105-06.md#2026-11-06p95-关联矩形草图阵列验收)。圆弧630/1与联合7/1属于此前21:00收尾快照，不改写为本轮704/1及倒角8/0。x86_64与ARM64独立单机；ARM64 P8.1独立持久卷、P8.5综合验收未完成，production_validated=false。
+
+
+## 2026-11-07持久实际圆支撑实施中的交接原文
+
+- 2026-11-07本轮继续：P9.5持久实际圆支撑在实施，仍 `[ ]`。前端required support_circle、精确constructor、创建/点编辑/刚体/镜像/offset/pattern及普通圆角已切换；新54数学+7持久联验通过，原字面CW三操作前端/每步JSON通过，生产构建通过。共享26case/原107输入逐位参考一致；21显式OCP独立边的实际端点最大误差1.55205e-11mm。正式backend domain/solver/API全链及所有fixtures正在同步，尚未browser/生产CAD验收；不据数学/孤立边通过勾整项。运行中的子任务为后端核心、后端fixtures、前端fixtures；工件在.artifacts/p95-persistent-arc-20261107，勿重新启动旧已终态服务。
+
+- 当前主任务：P9.5仍 `[ ]`，完整开发目标active。两有限直线唯一严格共享端点的普通几何圆角已实施并验收；同范围倒角已完成原验收。圆弧曲线边界的冻结CW连续名义切点链仍失败，P9.3仍 `[ ]`；完整103项任务清单与主状态保持。
+- 已完成圆角：两线同construction、角端点唯一严格相同，半径和内角计算两切点/普通小arc，复用倒角全部支路、退化、预算及约束删除proposal。保源ID/方向/另一端和无关几何；取消/Esc/非法输入保草稿，无driving半径/API/字段/制造或稳定来源扩展。修改入口为frontend/src/sketchGeometry.ts的filletSketchLines、SketchCanvas圆角入口、新sketchFillet.test.ts及e2e/sketch-fillet.pw.ts；旧倒角E2E流程提至sketchCornerFlow.ts复用。生产backend/App/schema本轮未改，新增test_sketch_fillet.py。
+- 最新真实证据：新圆角42+旧倒角74共116unit通过；全前端746passed/1原CWfailed/35files/2.13s，生产build exit0/Vite1.76s（初TS测试回调错误保留）。后端完整16passed/45.48s，26份独立材料双向差0。browser初2passed/1.1m，最终新圆角/旧倒角/旧修剪联合6passed/2.7m；最终两下载STEP回读2passed/1.81s、双向材料差0，1solid/V约796.56637061436mm³/bbox约[0,0,0]→[20,10,4]，四截图已目检。详情及逐字命令见[当前验证](validation-p95-arc-fillet-20261106-07.md#2026-11-07p95-两有限直线共享角普通几何圆角验收)，不以联合旧line边界CW成功替代原新曲线边界冻结链。
+- 创建规范研究已完成：精确binary64有理外接圆、chord固定二进制q与nearest-even、最终double全有理精度门可给数学有限弧≤1e-9mm影响界。107研究输入101可接受/6拒绝；原字面三点经一次精确创建+隔离持久support后原三操作链true且每步JSON支撑不变，生产普通链false；两根与hypot伪切保守门保持。详见[创建规范](../../.artifacts/p95-arc-support-20261107/creation-spec/creation-spec.md)与[合同审查](../../.artifacts/p95-arc-support-20261107/contract-audit.md)。此为候选数学与隔离证据，没有新生产constructor/support字段或OCP建边验收，不能勾选整个圆弧子阶段。
+- 尚未完成：正式三点创建/点编辑规范落地、actual支撑在创建/编辑/平移/旋转/镜像/offset/pattern及preview/采用/JSON/CAS/重开链中持久、原5DOF显式OCP圆边、实际kernel点求值精度、原冻结CW三操作browser/STEP验收。其它曲线圆角/倒角、多交点分段、投影/交线和P9.5其余任务保持未完成；P9.3真实单Vertex多直接后代仍待有效builder/input，原解除方法保留。
+- 运行状态与环境：本轮backend/unit/build/browser/STEP/研究均终态；8000/5173无监听，无本轮运行中的开发或验证任务。无本轮外部环境阻塞；未读正式库/模型凭据，无新依赖、迁移、部署、提交/推送。ARM64 P8.1独立持久卷仍缺、P8.5综合验收未完成，production_validated=false；两服务器继续独立单机，原测试范围不外推。
+- 下一条可直接执行的动作：按上述候选规范实施共享确定三点constructor与跨语言一致性fixtures，正式持久arc support作为实际圆权威；同步schema/所有创建与点编辑/变换/AI与API fixtures，solver输入输出使用原5DOF和显式gp_Circ边，核真实OCP的端点/through及支撑、五轮preview/JSON/CAS/重开，再保原冻结字面三点和三操作验收CW/browser/独立STEP。不能靠ULP搜索、重算规范化、吞正h²、隐藏缓存或换容易夹具；病态输入精度/有向区间无法验证须明确拒绝并保草稿。
+- 历史保全：2026-11-06倒角原初失败、完整联合与下载材料流水已归入[倒角归档](validation-p95-chamfer-20261106.md)，原接续全文归入[历史](development-history.md#2026-11-06两有限直线倒角收尾接续原文2026-11-07归档)。矩形及更早完整流水继续见[11月5–6日归档](validation-p9-20261105-06.md)；当前保留圆弧未完成证据、创建规范和本轮圆角，日期/失败/证据路径不改写。
+
+
+## 2026-11-07：持久圆弧最终回归前接续原文
+
+- 当前主任务：P9.5 持久实际圆支撑实施与最终验收中，仍 `[ ]`；完整开发目标active，103项清单及P9.3/P9.5主状态保持。arc required support_circle及共享精确三点创建/明确点编辑已接入；transform/mirror/offset/pattern和普通圆角直接维护实际支撑。solver保原5DOF与through有向参数角色，gp_Circ seam在作者起点，并核实际kernel端点/through绝对误差≤1e-9mm。修改入口为frontend/src/sketchArc.ts、sketchGeometry.ts、schema/App/SketchCanvas，backend/app/arc_geometry.py、domain/sketch_solver/cad/topology/drawing/agent及fixtures/arc-support-creation.json。
+- 已实跑：59数学、8持久前端联验；最终全前端814passed/37files/3.31s，`npm run build` exit0/Vite1.75s（包含类型检查）。109独立有理参考binary64一致（103接受/6拒绝），共享28例（23数学接受/5拒绝）；原107研究输入、22旧快照、57原三点表达式及原CW unit/browser三步序列保留。正1e-16 modulo与精确面积阈值的重复float门已最小修复；前端越界诊断也已补齐，全部首败日志保留。
+- 后端核心84passed/183.66s：共享28case、所有23数学接受case的正式preview/kernel（22接受/最大误差1.451975e-11mm，1按实际精度门明确invalid_geometry/no entities）、原5DOF及变换、三平面×reverse原CW五轮preview/JSON/save/reopen/CAS/history/STEP且每轮相对原字面点累计≤1e-9。先前49、6kernel、11targeted与60稳定轮均保原日志，重复范围不累加。该84证据在后续仅shared-loft非法fallback质量guard之前；guard另有最终4passed/8.36s，不能合称全部后端同源码验收。
+- 浏览器与实际下载已终态：十file联合19项首轮15passed/4failed/15.5m；CCW在31.078s被frontend HMR中断，另三失败为旧through角色假定及越界诊断，原300s失败和trace保留。固定源码后四file复跑8passed/4.9m，保原作者点/操作/材料/DOF/CAS，五轮preview采用分别对同一baseline检查累计点误差与支撑字面一致；原v2重开、v3拉伸、JSON/STEP通过。两下载独立STEP 2passed/1.84s，valid/1solid、独立quarter cylinder/−60°wedge双向材料差0；最大累计点误差6.123234e-16/1.069508e-14mm。四截图已逐张目检；不把重叠复跑相加，也不声称十file同次全绿。
+- 旧回归：六首轮完整组覆盖50files/1068tests，逐字命令/result/XML在backend-fixtures/regression-index.json；283transform与67图纸消费者先过。solver四个midpoint测试已同步r5→r8的实际支撑，4修复节点通过且原独立实际中点断言保留。raw反序、merged具体来源pair与pointtouch拓扑细节最小更新后3passed/15.14s，并有独立材料/正式history/原API拒绝与版本STEP保护；原源码及SHA保全。最终50file已按15 solver/features、9 transforms/import、26 topology/drawing三组并行，须等待各自终态。
+- shared raw-loft质量问题已修并专门验收：原mixed retained/discarded raw loft在memory有10个BOPAlgo_SelfIntersect、STEP回读7个；普通BRepCheck-valid和STEP字节相同不足以证明材料有效，clean/ShapeFix/fuzzy不能修。仅此fallback加BRepAlgoAPI_Check(...,False,True)门，非法材料invalid_solid原子拒绝；最终4passed/8.36s覆盖原输入的memory/STEP自交、正式拒绝、API geometry_failure保current/history及原STEP全部字节，合法矩形/圆fallback独立材料仍通过。最初3passed/1fixture失败及v2 4passed均保留。
+- 当前运行：后端fixtures的50file三组最终回归；core只读准备下一受限关联投影范围。root browser/STEP/814unit/build/84core/4guard与三旧节点均终态，8000/5173无监听。全工件在[本轮目录](../../.artifacts/p95-persistent-arc-20261107/)，各轮命令、stdout/XML、源码SHA与失败原因保留；唯一验收待办为50file稳定终态及最终文档核对。
+- 环境与数据：无本轮外部阻塞；未读正式项目库/模型凭据，无新依赖、迁移、部署、提交/推送。当前唯一开发JSON的arc要求实际支撑，无旧格式适配器。ARM64 P8.1独立卷缺口/P8.5综合验收未完，production_validated=false；原解除方法和两机独立单机范围保持。其它曲线圆角/倒角、多交点分段、模型投影/交线和P9.3真实单Vertex多直接后代仍未完成。
+- 下一动作：取得50file三组最终旧回归XML/result、去重计数及源码稳定证据，通过后记录持久圆弧/曲线边界子阶段完成，P9.3/P9.5整项仍 `[ ]`；继而依据next-projection-scope.md继续P9.5依赖已满足的模型边投影/交线子集。不ULP搜索、不重新拟合支撑、不吞正h²/伪切、不换冻结输入。初失败和圆角原实跑归档见[旧日期记录](validation-p95-arc-fillet-20261106-07.md)，现证据见[当前验证](../validation.md)。
+
+## 2026-11-07：Section来源桥与共享Datum修复期间接续原文
+
+以下保留当时的进行中接续；当前结果见[现行计划](../development-plan.md)及[本轮完整验收](validation-p95-section-20261107.md)。
+
+## 当前接续点
+
+- 本次进行中：真实Section单圆来源桥，首个完整圆及四组独立root/薄片memory与STEP材料已通过，完整变参/来源拒绝矩阵仍在验。新增内部`sketch_section.py`，尚未公开Section API。调用者审查实际复现`update_datum z4→z3`返回200但report仍z4/STEP不变（正确行为测试1failed/3.91s）；先修共享Datum对全部引用Sketch的条件CAD重算，再冻结公开Section合同。工件入口`.artifacts/p95-section-20261107/`，原圆/弧验收时点保持。
+- 当前接续：2026-11-07平行圆/有限圆弧模型关联正投影子阶段已完成实现与验收，继续P9.5真实交线的来源桥。完整103项主状态保持，P9.3/P9.5仍`[ ]`，整个开发目标active；不能据本子阶段宣称全部项目或完整CAD已完成。
+- 已完成：同native Definition独立单circle/ARC+chord普通extrude root、唯一parent/有限弧两个ordered真实Vertex、平行/反平行有效plane Datum；实际Circle支撑与trim0.5内点、circle3/arc5物理参数精确锁、ordinary消费者、空proposal/采用/UI保护、历史/CAS/JSON/fresh/STEP。原LINE范围保持；raw drawing snapshot的非finite frame、重复/failed/metadata/count报告拒绝门经真实反例修复。
+- 实际测试：公开source23passed/29.42s；最终runtime/LINEdrawing/协议91passed/46.836s；冻结新API31passed/311.283s；ordinary166passed/330.902s、原LINE API+协议88passed/238.911s（其中60协议与91重复，不累加）。frontend `npm test`923passed/39files/2.40s、`npm run build`exit0/Vite1.71s；两个file `npx playwright test`3passed/2.4m；实际下载STEP4passed/2.09s。逐字命令/XML/SHA与各轮唯一源码差异见[当前验证](../validation.md)、[完整档案](../archive/validation-p95-curve-projection-20261107.md)和[最终核对](../../.artifacts/p95-curve-projection-20261107/root-final-check.json)；原失败不覆盖，旧LINE540/圆弧1071不拼为新源码全集。
+- 实体证据：API40次、source58次与browser4STEP独立Cylinder/半空间材料比较双向差0，各自另有fresh进程证据；API最大bbox2.843e-14、Vertex6.124e-16、placement1.987e-15mm，browser圆柱600π→864π、半圆柱300π→432πmm³，实际Circle支撑/trim与真实Vertex已核。geometry/report/Datum/导出同版，原历史和有效STEP字节保全。
+- 修改入口：backend domain/service/agent、sketch_projection/sketch_solver与专用source/runtime/API/contract tests；frontend schema/api/topology/App及curve fixture/unit/store/E2E，复用现有Canvas/geometry/CAD/drawing路径。旧circular relations只用共享author包原三点字典补required support，原约束/预期/容差保持；contract/architecture/README及mechanical-product-design技能同步。
+- 尚未完成：倾斜ellipse/elliptical arc、跨Definition/STEP、modified-edge阶段首次绑定、真实交线、其它P9.3来源/消费者联验及P9–P14余项。普通作者输入按原显式采用规则保持，不把显示预览或来源script写好当完成；真实Section仅只读准备，尚无新来源身份或公开合同。
+- 当前运行/环境：全部本轮测试/API/browser进程终态，8000/5173无监听；开发目标仍active。未读正式项目库/模型凭据，无新依赖、迁移、部署、提交或推送。ARM64 P8.1独立卷/P8.5综合验收未完、production_validated=false及两服务器原实测范围保持。
+- 下一条可直接执行动作：按[真实Section准备](../../.artifacts/p95-curve-projection-20261107/backend-core/next-section-scope.md)新增`backend/tests/test_sketch_section_sources.py`的单circle公开Sketch→solver→native Prism内平行plane Datum z2来源桥，真实调用BRepAlgoAPI_Section，先记录Generated/ancestor/period/seam，证明一个新完整Circle来自unique侧壁并验独立1mm薄片材料/STEP。用`sh scripts/test-backend.sh backend/tests/test_sketch_section_sources.py ...`隔离实跑、保XML/SHA和失败；不能借原rim key、mesh或nearest坐标授予身份。桥就绪后再冻结专用关联合同，四LINE新Vertex角色桥另行跟进；不等待P9.3-B。

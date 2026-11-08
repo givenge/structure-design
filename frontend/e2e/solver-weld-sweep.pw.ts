@@ -106,8 +106,8 @@ async function click(control: Locator) {
   await expect(control).toBeVisible(); await expect(control).toBeEnabled(); await control.click();
 }
 
-async function pick(page: Page, project: Project, reference: BrepReference, preset: "top" | "right") {
-  await click(page.getByRole("button", { name: preset === "top" ? "顶" : "右", exact: true }));
+async function pick(page: Page, project: Project, reference: BrepReference, preset: "iso" | "top" | "right") {
+  await click(page.getByRole("button", { name: preset === "iso" ? "等轴" : preset === "top" ? "顶" : "右", exact: true }));
   const toggle = page.getByRole("button", { name: "切换 B-rep 面边顶点定位" });
   if (await toggle.getAttribute("aria-pressed") !== "true") await toggle.click();
   const collapse = page.getByRole("button", { name: "收起定位详情", exact: true }); if (await collapse.isVisible()) await collapse.click();
@@ -117,7 +117,8 @@ async function pick(page: Page, project: Project, reference: BrepReference, pres
   const center = new THREE.Vector3(...bounds.min).add(new THREE.Vector3(...bounds.max)).multiplyScalar(0.5);
   const span = Math.max(...bounds.max.map((value, axis) => value - bounds.min[axis]), 40), aspect = rect.width / rect.height;
   const camera = new THREE.OrthographicCamera(-span * 0.84 * aspect, span * 0.84 * aspect, span * 0.84, -span * 0.84, 0.1, 10000);
-  camera.up.set(0, 0, 1); camera.position.copy(center).add(new THREE.Vector3(...(preset === "top" ? [0.001, -0.001, 1] : [1, 0, 0.001])).normalize().multiplyScalar(span * 2.3));
+  const direction = preset === "iso" ? [1, -1.35, 1.1] : preset === "top" ? [0.001, -0.001, 1] : [1, 0, 0.001];
+  camera.up.set(0, 0, 1); camera.position.copy(center).add(new THREE.Vector3(...direction).normalize().multiplyScalar(span * 2.3));
   camera.lookAt(center); camera.updateMatrixWorld();
   let samples: number[][] = [reference.point_mm];
   if (reference.kind === "edge") {
@@ -294,7 +295,7 @@ test("solver welded sweep follows real UI sources, revisions, JSON and downloads
   await expect(page.locator(".topology-selection-panel")).toContainText("来源不唯一");
   for (const index of [1, 2]) await expect(page.getByRole("button", { name: "派生端点 " + index, exact: true })).toBeDisabled();
   await page.locator(".viewport-panel").screenshot({ path: test.info().outputPath("solver-weld-sweep-joint-ambiguous.png") });
-  await pick(page, original, endCap, "right"); await ctx.open(catalogue.profile.sketch_id);
+  await pick(page, original, endCap, "iso"); await ctx.open(catalogue.profile.sketch_id);
   const sketchDialog = page.getByRole("dialog", { name: "参数化草图", exact: true });
   await click(sketchDialog.getByRole("button", { name: "从选中面建立基准", exact: true }));
   await click(sketchDialog.getByLabel("关闭", { exact: true }));
@@ -314,7 +315,7 @@ test("solver welded sweep follows real UI sources, revisions, JSON and downloads
   await click(sketchDialog.getByRole("button", { name: "暂存草图修改", exact: true }));
   const withSketch = await ctx.save(5, ["create_sketch"]), circle = withSketch.sketches.find((item) => item.name === "扫掠端盖关联圆")!;
   const currentCap = withSketch.geometry!.parts[0].topology_refs.find((item) => item.kind === "face" && item.source_keys?.includes(capKey))!;
-  await pick(page, withSketch, currentCap, "right");
+  await pick(page, withSketch, currentCap, "iso");
   await click(page.locator(".viewport-panel").getByRole("button", { name: "标注选中的 B-rep 面、边或顶点", exact: true }));
   const annotationDialog = page.getByRole("dialog", { name: "图纸公差与 GD&T", exact: true });
   await annotationDialog.getByRole("combobox", { name: "标注类型", exact: true }).selectOption("linear");

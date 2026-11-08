@@ -327,9 +327,12 @@ def test_native_sheet_rejects_other_parametric_roots_and_preserves_old_step(root
     assert (tmp_path / "model.step").read_bytes() == exported
 
 
-@pytest.mark.parametrize("guard", ["isValid", "Area"])
+@pytest.mark.parametrize("guard", ["isValid", "area"])
 def test_flange_retains_cross_section_face_validity_and_area_guards(monkeypatch, guard):
-    monkeypatch.setattr(cq.Face, guard, lambda self: False if guard == "isValid" else EPS)
+    if guard == "isValid":
+        monkeypatch.setattr(cq.Face, guard, lambda self: False)
+    else:
+        monkeypatch.setattr(topology, guard, lambda face: EPS)
     with pytest.raises(GeometryFailure, match="invalid_flange_profile"):
         direct_flange(flange_project())
 
@@ -342,7 +345,7 @@ def test_flange_tip_plane_recovery_drives_real_primitive_shallow_hole_and_curves
     key = flange_key(project, "Tip")
     face = source_face(original, key)
     center, normal = face.Center(), face.normalAt()
-    datum = {"datum_id": "tip", "pose": {"translation_mm": list(center.toTuple()),
+    datum = {"datum_id": "tip", "kind": "plane", "pose": {"translation_mm": list(center.toTuple()),
                 "rotation_xyzw": [0, 0, 0, 1] if direction == "up" else [1, 0, 0, 0]},
              "topology_source": {"source_key": key, "part_id": "blank", "source_plane": {
                  "normal": list(normal.toTuple()), "offset_mm": center.dot(normal)}}}

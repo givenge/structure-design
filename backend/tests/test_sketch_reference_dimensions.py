@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import copy
 import math
 
@@ -65,8 +66,8 @@ def test_point_references_measure_zero_signed_values_without_moving_or_constrain
 def test_reference_only_curve_keeps_the_original_solver_result_and_physical_dofs(kind):
     item = ({"entity_id": "a", "type": "line", "start": [0, 0], "end": [3, 4]}
             if kind == "line" else {"entity_id": "a", "type": "circle", "center": [2, 3], "radius": 5}
-            if kind == "circle" else {"entity_id": "a", "type": "arc", "start": [5, 0],
-                                      "through": [0, 5 if kind == "arc-upper" else -5], "end": [-5, 0]})
+            if kind == "circle" else authored_arc({"entity_id": "a", "type": "arc", "start": [5, 0],
+                                      "through": [0, 5 if kind == "arc-upper" else -5], "end": [-5, 0]}))
     sketch = sketch_with([item])
     plain, plain_wires, plain_shapes = solve_sketch(sketch, return_entity_edges=True)
     sketch["constraints"] = [reference("length", ["a"], "length")]
@@ -119,8 +120,8 @@ def test_driven_rectangle_reference_values_follow_actual_solution_and_preserve_m
 
 @pytest.mark.parametrize("upper", [False, True])
 def test_arc_references_measure_actual_supporting_circle_length_and_cq_sweep_after_driven_change(upper):
-    sketch = sketch_with([{"entity_id": "arc", "type": "arc", "start": [5, 0],
-        "through": [0, 5 if upper else -5], "end": [-5, 0], "construction": True}], [
+    sketch = sketch_with([authored_arc({"entity_id": "arc", "type": "arc", "start": [5, 0],
+        "through": [0, 5 if upper else -5], "end": [-5, 0], "construction": True})], [
         {"kind": "fixed_point", "entity_ids": ["arc"], "value": 0},
         {"kind": "radius", "entity_ids": ["arc"], "value": 7},
         {"kind": "arc_angle", "entity_ids": ["arc"], "value": -120 if upper else 120},
@@ -160,8 +161,8 @@ def test_reference_orientation_has_a_signed_principal_value(degrees):
 
 @pytest.mark.parametrize("end_y,sweep", [(5, 270), (-5, -270)])
 def test_reference_arc_angle_preserves_major_arc_instead_of_the_short_arc(end_y, sweep):
-    sketch = sketch_with([{"entity_id": "a", "type": "arc", "start": [5, 0], "through": [-5, 0],
-                           "end": [0, end_y], "construction": True}],
+    sketch = sketch_with([authored_arc({"entity_id": "a", "type": "arc", "start": [5, 0], "through": [-5, 0],
+                           "end": [0, end_y], "construction": True})],
                          [{"kind": "fixed", "entity_ids": ["a"]}, reference("arc_angle", ["a"], "sweep"),
                           reference("length", ["a"], "length")])
     result = preview_sketch({"sketch": sketch, "source_version": 2})
@@ -174,7 +175,7 @@ def test_reference_arc_angle_preserves_major_arc_instead_of_the_short_arc(end_y,
 def test_arc_parameter_distance_and_ordered_tangent_angle_use_actual_edges(upper, reverse):
     ids = ["line", "arc"] if reverse else ["arc", "line"]
     sketch = sketch_with([
-        {"entity_id": "arc", "type": "arc", "start": [5, 0], "through": [0, 5 if upper else -5], "end": [-5, 0], "construction": True},
+        authored_arc({"entity_id": "arc", "type": "arc", "start": [5, 0], "through": [0, 5 if upper else -5], "end": [-5, 0], "construction": True}),
         {"entity_id": "line", "type": "line", "start": [2, 3], "end": [6, 7], "construction": True}], [
         {"kind": "fixed", "entity_ids": ["arc"]}, {"kind": "fixed", "entity_ids": ["line"]},
         reference("distance", ids, "distance", positions=[0.75, 0.25] if reverse else [0.25, 0.75]),

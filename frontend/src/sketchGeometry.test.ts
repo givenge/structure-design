@@ -1,10 +1,13 @@
+import { authorSketchArc } from "./sketchGeometry";
 import { describe, expect, it } from "vitest";
 import type { SketchEntity } from "./schema";
 import { arcGeometry, entityHandles, entityPath, entityPoint, fitSketch, moveEntity, moveHandle, projectPointToLine, sketchPointAt, snapSketchPoint } from "./sketchGeometry";
 
 const line: SketchEntity = { entity_id: "line", type: "line", start: [1, 2], end: [11, 2], construction: false };
 const circle: SketchEntity = { entity_id: "circle", type: "circle", center: [20, 10], radius: 5, construction: false };
-const arc: Extract<SketchEntity, { type: "arc" }> = { entity_id: "arc", type: "arc", start: [5, 0], through: [0, 5], end: [-5, 0], construction: false };
+const ellipse: SketchEntity = { entity_id: "ellipse", type: "ellipse", center: [2, 3], major_radius: 10, minor_radius: 5, rotation_degrees: 30, construction: false };
+const spline: SketchEntity = { entity_id: "spline", type: "spline", control_points: [[10, 0], [0, 10], [-10, 0], [0, -10]], construction: false };
+const arc: Extract<SketchEntity, { type: "arc" }> = authorSketchArc({ entity_id: "arc", type: "arc", start: [5, 0], through: [0, 5], end: [-5, 0], construction: false });
 const referencePoint: SketchEntity = { entity_id: "reference", type: "point", position: [30, -10], construction: true };
 
 describe("sketch screen and geometry", () => {
@@ -17,7 +20,7 @@ describe("sketch screen and geometry", () => {
     expect(projectPointToLine(diagonal, [NaN, 2])).toBeNull();
   });
   it("uses half the actual major arc sweep, including clockwise arcs, for midpoint labels", () => {
-    const major: Extract<SketchEntity, { type: "arc" }> = { ...arc, start: [10, 0], through: [0, 10], end: [0, -10] };
+    const major: Extract<SketchEntity, { type: "arc" }> = authorSketchArc({ ...arc, start: [10, 0], through: [0, 10], end: [0, -10] });
     const ccw = entityPoint(major, 0.5);
     expect(ccw[0]).toBeCloseTo(-Math.sqrt(50), 8); expect(ccw[1]).toBeCloseTo(Math.sqrt(50), 8);
     expect(ccw).not.toEqual(major.through); expect(ccw).not.toEqual([5, -5]);
@@ -69,8 +72,31 @@ describe("sketch screen and geometry", () => {
     expect(moveEntity(arc, [3, -1])).toMatchObject({ start: [8, -1], through: [3, 4], end: [-2, -1] });
     expect(arc.start).toEqual([5, 0]); expect(circle.center).toEqual([20, 10]);
   });
+  it("draws, samples and moves a rotated ellipse using its major/minor axes", () => {
+    const point = entityPoint(ellipse, 0);
+    expect(point[0]).toBeCloseTo(2 + 10 * Math.cos(Math.PI / 6), 8);
+    expect(point[1]).toBeCloseTo(3 + 10 * Math.sin(Math.PI / 6), 8);
+    expect(entityPoint(ellipse, 0.25)[0]).toBeCloseTo(-0.5, 8);
+    expect(entityPoint(ellipse, 0.25)[1]).toBeCloseTo(7.3301270189, 8);
+    expect(entityPath(ellipse)).toContain("A 10 5 -30 0 0");
+    expect((entityPath(ellipse).match(/ A /g) ?? []).length).toBe(4);
+    expect(entityHandles(ellipse)).toEqual([{ key: "center", point: [2, 3] }]);
+    expect(moveEntity(ellipse, [3, -2])).toMatchObject({ center: [5, 1], major_radius: 10, minor_radius: 5 });
+    expect(moveHandle(ellipse, "center", [4, 8])).toMatchObject({ center: [4, 8] });
+    fitSketch([ellipse], 800, 400).center.forEach((value, index) => expect(value).toBeCloseTo([2, 3][index], 8));
+  });
+  it("renders a closed periodic spline and moves all interpolation points together", () => {
+    expect(entityPoint(spline, 0)).toEqual([10, 0]);
+    expect(entityPoint(spline, 0.25)).toEqual([0, 10]);
+    expect(entityPath(spline)).toMatch(/^M 10 0 C /);
+    expect(entityPath(spline)).toContain(" Z");
+    expect((entityPath(spline).match(/ C /g) ?? []).length).toBe(4);
+    const moved = moveEntity(spline, [2, -3]);
+    expect(moved.type === "spline" ? moved.control_points : []).toEqual([[12, -3], [2, 7], [-8, -3], [2, -13]]);
+    expect(moveHandle(spline, "center", [0, 0])).toBe(spline);
+  });
   it("changes only the selected arc control point", () => {
-    expect(moveHandle(arc, "through", [1, 6])).toEqual({ ...arc, through: [1, 6] });
+    expect(moveHandle(arc, "through", [1, 6])).toEqual(authorSketchArc({ ...arc, through: [1, 6] }));
     expect(moveHandle(line, "through", [1, 6])).toEqual(line);
   });
   it("prioritizes nearest endpoints and centers over the grid", () => {

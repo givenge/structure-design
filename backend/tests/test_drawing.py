@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import math
 import re
 
@@ -419,7 +420,7 @@ def test_tilted_mixedwire_orientation_maps_arc_walls_and_rejects_missing_wall(tm
          "end": [10 * math.cos(math.pi / 6), 5]},
         {"entity_id": "triangle-right", "type": "line", "start": [10 * math.cos(math.pi / 6), 5], "end": [4, 13]},
         {"entity_id": "triangle-slope", "type": "line", "start": [4, 13], "end": [0, 0]},
-        {"entity_id": "arc", "type": "arc", "start": [18, 0], "through": [22, 4], "end": [18, 8]},
+        authored_arc({"entity_id": "arc", "type": "arc", "start": [18, 0], "through": [22, 4], "end": [18, 8]}),
         {"entity_id": "chord", "type": "line", "start": [18, 8], "end": [18, 0]},
         {"entity_id": "circle", "type": "circle", "center": [28, 10], "radius": 2},
     ]
@@ -662,7 +663,7 @@ def test_tilted_mixedwire_distance_and_angle_use_solved_points_and_reject_missin
         {"entity_id": "triangle-right", "type": "line", "start": list(bottom_end), "end": [12, 12]},
         {"entity_id": "triangle-slope", "type": "line", "start": [12, 12], "end": [6, 6]},
         {"entity_id": "circle", "type": "circle", "center": [-7, -6], "radius": 1.5},
-        {"entity_id": "arc", "type": "arc", "start": [18, 6], "through": [20, 8], "end": [18, 10]},
+        authored_arc({"entity_id": "arc", "type": "arc", "start": [18, 6], "through": [20, 8], "end": [18, 10]}),
         {"entity_id": "chord", "type": "line", "start": [18, 10], "end": [18, 6]},
     ]
     line_anchor = {"constraint_id": "triangle-anchor", "kind": fixed_kind,
@@ -875,8 +876,8 @@ def test_tilted_single_arc_chord_profile_maps_final_step_radius_angle_and_depth(
     half_chord = 3 * math.cos(math.pi / 6)
     sketch = {"sketch_id": "d-profile", "name": "圆弧加弦", "plane": "XY", "origin": [0, 0, 0],
               "entities": [
-                  {"entity_id": "arc", "type": "arc", "start": [half_chord, 1.5],
-                   "through": [0, 3], "end": [-half_chord, 1.5]},
+                  authored_arc({"entity_id": "arc", "type": "arc", "start": [half_chord, 1.5],
+                   "through": [0, 3], "end": [-half_chord, 1.5]}),
                   {"entity_id": "chord", "type": "line", "start": [-half_chord, 1.5],
                    "end": [half_chord, 1.5]},
               ], "constraints": [
@@ -961,6 +962,11 @@ def test_tilted_single_arc_chord_profile_maps_final_step_radius_angle_and_depth(
         for key in ("start", "through", "end"):
             if key in item:
                 duplicate[key] = [item[key][0] - 10, item[key][1]]
+        if item["type"] == "arc":
+            duplicate["support_circle"] = {
+                "center_mm": [item["support_circle"]["center_mm"][0] - 10, item["support_circle"]["center_mm"][1]],
+                "radius_mm": item["support_circle"]["radius_mm"],
+            }
         duplicate_entities.append(duplicate)
     duplicate_sketch = {
         **sketch, "sketch_id": "d-profile-copy", "name": "圆弧加弦副本", "origin": [10, 0, 0],
@@ -1274,8 +1280,8 @@ def test_overlapping_curve_profiles_do_not_double_claim_step_walls(tmp_path):
     arc_sketch = {
         "sketch_id": "arc-chord", "name": "圆弧加弦切削", "plane": "XY", "origin": [0, 0, 0],
         "entities": [
-            {"entity_id": "arc", "type": "arc", "start": [half_chord, 1.5],
-             "through": [0, 3], "end": [-half_chord, 1.5]},
+            authored_arc({"entity_id": "arc", "type": "arc", "start": [half_chord, 1.5],
+             "through": [0, 3], "end": [-half_chord, 1.5]}),
             {"entity_id": "chord", "type": "line", "start": [-half_chord, 1.5],
              "end": [half_chord, 1.5]},
         ],
@@ -1374,10 +1380,10 @@ def test_overlapping_curve_profiles_do_not_double_claim_step_walls(tmp_path):
     arc_start_point, arc_middle, arc_end_point = point_at(0), point_at(0.5), point_at(1)
     inner_apex = point_at(0.5, arc_radius - 0.5)
     split_entities = [
-        {"entity_id": "arc-a", "type": "arc", "start": arc_start_point,
-         "through": point_at(0.25), "end": arc_middle},
-        {"entity_id": "arc-b", "type": "arc", "start": arc_middle,
-         "through": point_at(0.75), "end": arc_end_point},
+        authored_arc({"entity_id": "arc-a", "type": "arc", "start": arc_start_point,
+         "through": point_at(0.25), "end": arc_middle}),
+        authored_arc({"entity_id": "arc-b", "type": "arc", "start": arc_middle,
+         "through": point_at(0.75), "end": arc_end_point}),
         {"entity_id": "leg-a", "type": "line", "start": arc_end_point, "end": inner_apex},
         {"entity_id": "leg-b", "type": "line", "start": inner_apex, "end": arc_start_point},
     ]
@@ -1462,10 +1468,10 @@ def test_partially_shared_arc_profiles_map_only_the_unique_step_arc(
             quarter_a, quarter_b = point(start_degrees + 30), point(start_degrees + 90)
             arc_ids = (f"{prefix}-arc-a", f"{prefix}-arc-b")
             entities = [
-                {"entity_id": arc_ids[0], "type": "arc", "start": start,
-                 "through": quarter_a, "end": middle},
-                {"entity_id": arc_ids[1], "type": "arc", "start": middle,
-                 "through": quarter_b, "end": end},
+                authored_arc({"entity_id": arc_ids[0], "type": "arc", "start": start,
+                 "through": quarter_a, "end": middle}),
+                authored_arc({"entity_id": arc_ids[1], "type": "arc", "start": middle,
+                 "through": quarter_b, "end": end}),
                 {"entity_id": f"{prefix}-chord", "type": "line", "start": end, "end": start},
             ]
             constraints = [{"constraint_id": f"{prefix}-fixed-{entity['entity_id']}", "kind": "fixed",
@@ -1473,8 +1479,8 @@ def test_partially_shared_arc_profiles_map_only_the_unique_step_arc(
         else:
             arc_ids = (f"{prefix}-arc",)
             entities = [
-                {"entity_id": arc_ids[0], "type": "arc", "start": start,
-                 "through": middle, "end": end},
+                authored_arc({"entity_id": arc_ids[0], "type": "arc", "start": start,
+                 "through": middle, "end": end}),
                 {"entity_id": f"{prefix}-chord", "type": "line", "start": end, "end": start},
             ]
             constraints = [
@@ -1615,8 +1621,8 @@ def test_non_xy_duplicate_arc_profiles_do_not_double_claim_step_walls(tmp_path, 
         sketch = {
             "sketch_id": sketch_id, "name": f"{prefix} 圆弧加弦", "plane": plane, "origin": origin,
             "entities": [
-                {"entity_id": f"{prefix}-arc", "type": "arc", "start": start,
-                 "through": middle, "end": end},
+                authored_arc({"entity_id": f"{prefix}-arc", "type": "arc", "start": start,
+                 "through": middle, "end": end}),
                 {"entity_id": f"{prefix}-chord", "type": "line", "start": end, "end": start},
             ],
             "constraints": [
@@ -1849,10 +1855,10 @@ def test_multiwire_segmented_arc_faces_map_when_step_keeps_the_split(tmp_path, p
         return [radius * math.cos(angle), radius * math.sin(angle)]
 
     entities = [
-        {"entity_id": "arc-first", "type": "arc", "start": point(30),
-         "through": point(60), "end": point(90)},
-        {"entity_id": "arc-second", "type": "arc", "start": point(90),
-         "through": point(120), "end": point(150)},
+        authored_arc({"entity_id": "arc-first", "type": "arc", "start": point(30),
+         "through": point(60), "end": point(90)}),
+        authored_arc({"entity_id": "arc-second", "type": "arc", "start": point(90),
+         "through": point(120), "end": point(150)}),
         {"entity_id": "chord", "type": "line", "start": point(150), "end": point(30)},
         {"entity_id": "circle", "type": "circle", "center": [0, -4], "radius": 1},
     ]
@@ -1948,12 +1954,12 @@ def test_multiwire_circle_and_arc_shared_trim_stay_source_only(
 
     entities = [
         {"entity_id": "circle", "type": "circle", "center": [0, 0], "radius": 3},
-        {"entity_id": "sector-outer", "type": "arc", "start": point(start_degrees, 5),
-         "through": point(start_degrees + 30, 5), "end": point(start_degrees + 60, 5)},
+        authored_arc({"entity_id": "sector-outer", "type": "arc", "start": point(start_degrees, 5),
+         "through": point(start_degrees + 30, 5), "end": point(start_degrees + 60, 5)}),
         {"entity_id": "sector-end", "type": "line", "start": point(start_degrees + 60, 5),
          "end": point(start_degrees + 60, trim_radius)},
-        {"entity_id": "sector-inner", "type": "arc", "start": point(start_degrees + 60, trim_radius),
-         "through": point(start_degrees + 30, trim_radius), "end": point(start_degrees, trim_radius)},
+        authored_arc({"entity_id": "sector-inner", "type": "arc", "start": point(start_degrees + 60, trim_radius),
+         "through": point(start_degrees + 30, trim_radius), "end": point(start_degrees, trim_radius)}),
         {"entity_id": "sector-start", "type": "line", "start": point(start_degrees, trim_radius),
          "end": point(start_degrees, 5)},
     ]
@@ -2051,8 +2057,8 @@ def test_same_arc_chord_profile_with_different_arc_and_chord_segmentation_is_sou
     single = {
         "sketch_id": "single-arc", "name": "单弧完整弦", "plane": plane, "origin": [0, 0, 0],
         "entities": [
-            {"entity_id": "arc-single", "type": "arc", "start": point(30),
-             "through": point(90), "end": point(150)},
+            authored_arc({"entity_id": "arc-single", "type": "arc", "start": point(30),
+             "through": point(90), "end": point(150)}),
             {"entity_id": "chord-single", "type": "line", "start": point(150), "end": point(30)},
         ],
         "constraints": [
@@ -2080,10 +2086,10 @@ def test_same_arc_chord_profile_with_different_arc_and_chord_segmentation_is_sou
     segmented = {
         "sketch_id": "segmented-arc", "name": "双弧分段弦", "plane": plane, "origin": [0, 0, 0],
         "entities": [
-            {"entity_id": "arc-first", "type": "arc", "start": start,
-             "through": solved_point(0.25), "end": middle},
-            {"entity_id": "arc-second", "type": "arc", "start": middle,
-             "through": solved_point(0.75), "end": end},
+            authored_arc({"entity_id": "arc-first", "type": "arc", "start": start,
+             "through": solved_point(0.25), "end": middle}),
+            authored_arc({"entity_id": "arc-second", "type": "arc", "start": middle,
+             "through": solved_point(0.75), "end": end}),
             {"entity_id": "chord-first", "type": "line", "start": end, "end": chord_middle},
             {"entity_id": "chord-second", "type": "line", "start": chord_middle, "end": start},
         ],
@@ -2187,10 +2193,10 @@ def test_circle_and_two_semicircles_do_not_double_claim_the_same_step_hole(tmp_p
     arcs = {
         "sketch_id": "arc-profile", "name": "双半圆轮廓", "plane": "XY", "origin": [0, 0, 0],
         "entities": [
-            {"entity_id": "arc-top", "type": "arc", "start": [3, 0],
-             "through": [0, 3], "end": [-3, 0]},
-            {"entity_id": "arc-bottom", "type": "arc", "start": [-3, 0],
-             "through": [0, -3], "end": [3, 0]},
+            authored_arc({"entity_id": "arc-top", "type": "arc", "start": [3, 0],
+             "through": [0, 3], "end": [-3, 0]}),
+            authored_arc({"entity_id": "arc-bottom", "type": "arc", "start": [-3, 0],
+             "through": [0, -3], "end": [3, 0]}),
         ],
         "constraints": [],
     }
@@ -2198,14 +2204,14 @@ def test_circle_and_two_semicircles_do_not_double_claim_the_same_step_hole(tmp_p
     quadrant_arcs = {
         "sketch_id": "quadrant-profile", "name": "四象限圆弧轮廓", "plane": "XY", "origin": [0, 0, 0],
         "entities": [
-            {"entity_id": "arc-q1", "type": "arc", "start": [3, 0],
-             "through": [diagonal, diagonal], "end": [0, 3]},
-            {"entity_id": "arc-q2", "type": "arc", "start": [0, 3],
-             "through": [-diagonal, diagonal], "end": [-3, 0]},
-            {"entity_id": "arc-q3", "type": "arc", "start": [-3, 0],
-             "through": [-diagonal, -diagonal], "end": [0, -3]},
-            {"entity_id": "arc-q4", "type": "arc", "start": [0, -3],
-             "through": [diagonal, -diagonal], "end": [3, 0]},
+            authored_arc({"entity_id": "arc-q1", "type": "arc", "start": [3, 0],
+             "through": [diagonal, diagonal], "end": [0, 3]}),
+            authored_arc({"entity_id": "arc-q2", "type": "arc", "start": [0, 3],
+             "through": [-diagonal, diagonal], "end": [-3, 0]}),
+            authored_arc({"entity_id": "arc-q3", "type": "arc", "start": [-3, 0],
+             "through": [-diagonal, -diagonal], "end": [0, -3]}),
+            authored_arc({"entity_id": "arc-q4", "type": "arc", "start": [0, -3],
+             "through": [diagonal, -diagonal], "end": [3, 0]}),
         ],
         "constraints": [],
     }
@@ -2400,8 +2406,8 @@ def test_xz_arc_profile_does_not_claim_nonmatching_step_faces(tmp_path):
                       "target_definition_id": "cnc", "parameters": {"sketch_id": "xz-profile", "length": 5}}],
         "sketches": [{"sketch_id": "xz-profile", "name": "XZ 圆弧加弦", "plane": "XZ",
                        "origin": [0, 5, 0], "entities": [
-                           {"entity_id": "arc", "type": "arc", "start": [half_chord, 1.5],
-                            "through": [0, 3], "end": [-half_chord, 1.5]},
+                           authored_arc({"entity_id": "arc", "type": "arc", "start": [half_chord, 1.5],
+                            "through": [0, 3], "end": [-half_chord, 1.5]}),
                            {"entity_id": "chord", "type": "line", "start": [-half_chord, 1.5],
                             "end": [half_chord, 1.5]},
                        ], "constraints": [
@@ -2445,7 +2451,7 @@ def test_xz_arc_profile_does_not_claim_nonmatching_step_faces(tmp_path):
 
 def test_sketch_arc_dimensions_require_one_arc_chord_and_two_endpoint_joins():
     sketch = {"sketch_id": "arc-profile", "name": "圆弧轮廓", "plane": "XY", "entities": [
-        {"entity_id": "arc", "type": "arc", "start": [2, 0], "through": [0, 2], "end": [-2, 0]},
+        authored_arc({"entity_id": "arc", "type": "arc", "start": [2, 0], "through": [0, 2], "end": [-2, 0]}),
         {"entity_id": "chord", "type": "line", "start": [-2, 0], "end": [2, 0]},
     ], "constraints": [
         {"constraint_id": "radius", "kind": "radius", "entity_ids": ["arc"], "value": 3},
@@ -2682,9 +2688,11 @@ def test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf(tmp_pa
                    for part_id, references in version_three_refs.items())
         assert project["drawing_annotations"] == [
             {**annotation, "sketch_id": None, "constraint_id": None,
-             "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None, "brep_source_key": None},
+             "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None, "brep_source_key": None,
+             "brep_point_role": None, "brep_endpoint_source_key": None, "topology_origin": None},
             {**floor_annotation, "sketch_id": None, "constraint_id": None,
-             "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None, "brep_source_key": None},
+             "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None, "brep_source_key": None,
+             "brep_point_role": None, "brep_endpoint_source_key": None, "topology_origin": None},
         ]
         store = client.app.state.service.store
         step_path = store.artifact_dir(project["id"], 3) / "model.step"
@@ -2750,7 +2758,10 @@ def test_source_tracked_drawing_annotation_is_versioned_and_listed_in_pdf(tmp_pa
                                                              "brep_part_id": None,
                                                              "brep_reference_id": None,
                                                              "brep_design_version": None,
-                                                             "brep_source_key": None}]
+                                                             "brep_source_key": None,
+                                                             "brep_point_role": None,
+                                                             "brep_endpoint_source_key": None,
+                                                             "topology_origin": None}]
         assert response.json()["current_version"] == 4
 
 
@@ -4988,8 +4999,8 @@ def test_reversed_arc_chord_profiles_do_not_double_claim_step_walls(tmp_path, sp
     first_sketch = {
         "sketch_id": "arc-a", "name": "圆弧孔 a", "plane": "XY", "origin": [0, 0, -10],
         "entities": [
-            {"entity_id": "arc-a", "type": "arc", "start": point(30),
-             "through": point(90), "end": point(150)},
+            authored_arc({"entity_id": "arc-a", "type": "arc", "start": point(30),
+             "through": point(90), "end": point(150)}),
             {"entity_id": "chord-a", "type": "line", "start": point(150), "end": point(30)},
         ],
         "constraints": [
@@ -5009,14 +5020,14 @@ def test_reversed_arc_chord_profiles_do_not_double_claim_step_walls(tmp_path, sp
         return [cx + solved_radius * math.cos(angle), cy + solved_radius * math.sin(angle)]
 
     second_entities = ([
-        {"entity_id": "arc-b-1", "type": "arc", "start": solved_point(0),
-         "through": solved_point(0.25), "end": solved_point(0.5)},
-        {"entity_id": "arc-b-2", "type": "arc", "start": solved_point(0.5),
-         "through": solved_point(0.75), "end": solved_point(1)},
+        authored_arc({"entity_id": "arc-b-1", "type": "arc", "start": solved_point(0),
+         "through": solved_point(0.25), "end": solved_point(0.5)}),
+        authored_arc({"entity_id": "arc-b-2", "type": "arc", "start": solved_point(0.5),
+         "through": solved_point(0.75), "end": solved_point(1)}),
         {"entity_id": "chord-b", "type": "line", "start": solved_point(1), "end": solved_point(0)},
     ] if split_second_arc else [
-        {"entity_id": "arc-b", "type": "arc", "start": solved_point(0),
-         "through": solved_point(0.5), "end": solved_point(1)},
+        authored_arc({"entity_id": "arc-b", "type": "arc", "start": solved_point(0),
+         "through": solved_point(0.5), "end": solved_point(1)}),
         {"entity_id": "chord-b", "type": "line", "start": solved_point(1), "end": solved_point(0)},
     ])
     second_constraints = ([{"constraint_id": f"fixed-{entity['entity_id']}", "kind": "fixed",
@@ -5391,8 +5402,8 @@ def test_mixed_arc_chord_cut_depth_maps_when_chord_segments_merge_in_step(tmp_pa
     sketch = {
         "sketch_id": "mixed-segmented", "name": "分段弦混合轮廓", "plane": "XY", "origin": [0, 0, 0],
         "entities": [
-            {"entity_id": "arc", "type": "arc", "start": list(start),
-             "through": [0, center_y + radius], "end": list(end)},
+            authored_arc({"entity_id": "arc", "type": "arc", "start": list(start),
+             "through": [0, center_y + radius], "end": list(end)}),
             {"entity_id": "chord-a", "type": "line", "start": list(end), "end": list(middle)},
             {"entity_id": "chord-b", "type": "line", "start": list(middle), "end": list(start)},
             {"entity_id": "hole", "type": "circle", "center": [12, 5], "radius": 1},
@@ -5743,9 +5754,9 @@ def test_capsule_sketch_cut_maps_unique_step_faces_and_rejects_duplicate_profile
     solid = shape.Solids()[0]
     entities = [
         {"entity_id": "top", "type": "line", "start": [-6, 3], "end": [6, 3]},
-        {"entity_id": "right", "type": "arc", "start": [6, 3], "through": [9, 0], "end": [6, -3]},
+        authored_arc({"entity_id": "right", "type": "arc", "start": [6, 3], "through": [9, 0], "end": [6, -3]}),
         {"entity_id": "bottom", "type": "line", "start": [6, -3], "end": [-6, -3]},
-        {"entity_id": "left", "type": "arc", "start": [-6, -3], "through": [-9, 0], "end": [-6, 3]},
+        authored_arc({"entity_id": "left", "type": "arc", "start": [-6, -3], "through": [-9, 0], "end": [-6, 3]}),
     ]
     features = [{"feature_id": "capsule-cut", "name": "胶囊槽", "type": "cut",
                  "target_definition_id": "cnc-definition",

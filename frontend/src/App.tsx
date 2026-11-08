@@ -58,19 +58,27 @@ import type { TopologySelection, ViewOptions } from "./Viewport";
 import { useDesign } from "./store";
 import { loadMaterialCatalog, loadProcessCatalog, previewSketch, request } from "./api";
 import SketchCanvas from "./SketchCanvas";
-import { arcGeometry, entityPoint } from "./sketchGeometry";
+import { arcGeometry, authorSketchArc, entityPoint, resizeCircularSketchPattern, resizeLinearSketchPattern, resizeRectangularSketchPattern } from "./sketchGeometry";
 import { sheetMetalBendDataSchema, type MaterialSnapshot, type ProcessCatalogEntry } from "./materials";
 import { compareProjects, type Difference } from "./compare";
-import { faceFrameInDefinition, quaternionForNormal, vertexPointInDefinition, derivedPointInDefinition } from "./topology";
+import { faceFrameInDefinition, modelProjectionSelection, modelSectionSelection, modelEllipseSectionSelection, modelLineSectionSelection, type LineSectionSelection, quaternionForNormal, vertexPointInDefinition, derivedPointInDefinition } from "./topology";
 import {
   configSchema,
   parseProject,
   sketchSchema,
+  sketchProjectionDraftSchema,
+  isProjectedEntity,
+  isModelDerivedConstraint,
+  projectionGeometryUnchanged,
+  removeSketchEntities,
+  projectionLockedMessage,
   referenceDimensionKinds,
   type Feature,
   type Sketch,
   type SketchEntity,
   type SketchPreview,
+  type SketchProjectionRequest,
+  type SketchSectionRequest,
   type Check,
   type Candidate,
   type Datum,
@@ -100,27 +108,36 @@ const sketchConstraintNames: Record<SketchConstraintKind, string> = {
   fixed: "固定", fixed_point: "固定点", coincident: "重合", angle: "夹角",
   length: "长度", distance: "间距", horizontal_distance: "水平距离 ΔX", vertical_distance: "竖直距离 ΔY", radius: "半径", orientation: "方向角", arc_angle: "圆弧角",
   horizontal: "水平", vertical: "竖直", parallel: "平行", perpendicular: "垂直", equal: "等长 / 等半径",
-  tangent: "端点相切", midpoint: "中点", point_on_line: "点在线上", concentric: "同心", diameter: "直径", symmetry: "两锚点对称",
+  tangent: "相切", midpoint: "中点", point_on_line: "点在线上", concentric: "同心", diameter: "直径", symmetry: "两锚点对称", offset: "偏移", linear_pattern: "线性阵列", circular_pattern: "圆周阵列", rectangular_pattern: "矩形阵列", model_projection: "模型投影", model_section: "模型交线",
 };
-const twoEntityConstraints = new Set<SketchConstraintKind>(["coincident", "angle", "distance", "horizontal_distance", "vertical_distance", "parallel", "perpendicular", "equal", "tangent", "midpoint", "point_on_line", "concentric"]);
+const twoEntityConstraints = new Set<SketchConstraintKind>(["coincident", "angle", "distance", "horizontal_distance", "vertical_distance", "parallel", "perpendicular", "equal", "tangent", "midpoint", "point_on_line", "concentric", "offset"]);
 const distanceConstraints = new Set<SketchConstraintKind>(["distance", "horizontal_distance", "vertical_distance"]);
 const constraintEntityCount = (kind: SketchConstraintKind) => kind === "symmetry" ? 3 : twoEntityConstraints.has(kind) ? 2 : 1;
 const pointCurveConstraints = new Set<SketchConstraintKind>(["midpoint", "point_on_line"]);
 const valueConstraints = new Set<SketchConstraintKind>([
-  "fixed_point", "angle", "length", "distance", "horizontal_distance", "vertical_distance", "radius", "diameter", "orientation", "arc_angle",
+  "fixed_point", "angle", "length", "distance", "horizontal_distance", "vertical_distance", "radius", "diameter", "orientation", "arc_angle", "offset",
 ]);
 const referenceConstraints = new Set<SketchConstraintKind>(referenceDimensionKinds);
 function constraintEntityTypes(kind: SketchConstraintKind, slot = 0): SketchEntity["type"][] {
   if (kind === "symmetry") return slot === 2 ? ["point", "line"] : ["point", "line", "arc", "circle"];
-  if (kind === "fixed") return ["line", "arc", "circle", "point"];
+  if (kind === "fixed") return ["line", "arc", "circle", "ellipse", "spline", "point"];
   if (kind === "coincident" || distanceConstraints.has(kind)) return ["line", "arc", "point"];
   if (kind === "midpoint") return ["point", "line", "arc"];
   if (kind === "point_on_line") return ["point", "line"];
-  if (["fixed_point", "angle", "tangent"].includes(kind)) return ["line", "arc"];
+  if (kind === "tangent") return ["line", "arc", "circle"];
+  if (["fixed_point", "angle"].includes(kind)) return ["line", "arc"];
   if (["orientation", "horizontal", "vertical", "parallel", "perpendicular"].includes(kind)) return ["line"];
   if (kind === "arc_angle") return ["arc"];
   if (["radius", "diameter", "concentric"].includes(kind)) return ["arc", "circle"];
   return ["line", "arc", "circle"];
+}
+function tangentPairSupported(types: SketchEntity["type"][]) {
+  return types.length === 2 && (types.includes("circle")
+    ? types.every((type) => type === "circle" || type === "arc")
+    : types.every((type) => type === "line" || type === "arc") && types.includes("arc"));
+}
+function hasTangentPair(entities: SketchEntity[]) {
+  return entities.some((first, index) => entities.slice(index + 1).some((second) => tangentPairSupported([first.type, second.type])));
 }
 function makeSketch(): Sketch {
   const id = crypto.randomUUID().replaceAll("-", ""), timestamp = new Date().toISOString();
@@ -136,7 +153,7 @@ function moveSketchPoint(entity: SketchEntity, key: "start" | "through" | "end" 
     const position: [number, number] = [...entity.position]; position[axis] = value;
     return { ...entity, position };
   }
-  if (entity.type === "circle" && key === "center") {
+  if ((entity.type === "circle" || entity.type === "ellipse") && key === "center") {
     const center: [number, number] = [...entity.center]; center[axis] = value;
     return { ...entity, center };
   }
@@ -146,7 +163,7 @@ function moveSketchPoint(entity: SketchEntity, key: "start" | "through" | "end" 
   }
   if (entity.type === "arc" && (key === "start" || key === "through" || key === "end")) {
     const point: [number, number] = [...entity[key]]; point[axis] = value;
-    return { ...entity, [key]: point };
+    return authorSketchArc({ ...entity, [key]: point });
   }
   return entity;
 }
@@ -238,6 +255,27 @@ function SketchNumberField({ label, value, disabled, min, max, onChange }: {
     min={min} max={max} disabled={disabled} value={Number.isFinite(value) ? value : ""}
     onChange={(event) => onChange(event.currentTarget.value === "" ? Number.NaN : event.currentTarget.valueAsNumber)} /></label>;
 }
+function SketchPatternFields({ constraint, label, disabled, onApply }: {
+  constraint: SketchConstraint; label: string; disabled: boolean; onApply: (count: number, point: [number, number], angle: number, rows: number) => void;
+}) {
+  const pattern = constraint.pattern!, circular = "center_mm" in pattern, rectangular = "column_count" in pattern, sourceCount = pattern.source_count;
+  const groups = constraint.entity_ids.length / sourceCount, columns = rectangular ? pattern.column_count : groups;
+  const [count, setCount] = useState(columns), [rows, setRows] = useState(groups / columns);
+  const [point, setPoint] = useState<[number, number]>(circular ? pattern.center_mm : pattern.step_mm);
+  const [angle, setAngle] = useState(circular ? pattern.step_degrees : 90);
+  const reset = () => { setCount(columns); setRows(groups / columns);
+    setPoint(circular ? pattern.center_mm : pattern.step_mm); setAngle(circular ? pattern.step_degrees : 90); };
+  useEffect(reset, [constraint]);
+  return <div onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); reset(); } }}>
+    <SketchNumberField label={`${label} ${rectangular ? "列数" : "数量"}（含原件）`} value={count} min={rectangular ? 1 : 2} max={Math.floor(64 / sourceCount)} disabled={disabled} onChange={setCount} />
+    {rectangular && <SketchNumberField label={`${label} 行数（含原件）`} value={rows} min={1} max={Math.floor(64 / sourceCount)} disabled={disabled} onChange={setRows} />}
+    <div className="sketch-origin-fields">{([0, 1] as const).map((axis) => <SketchNumberField key={axis}
+      label={`${label} ${circular ? "圆心" : "步距"} ${axis ? "Y" : "X"}（mm）`} value={point[axis]} min={-10000} max={10000} disabled={disabled}
+      onChange={(value) => setPoint((current) => axis ? [current[0], value] : [value, current[1]])} />)}</div>
+    {circular && <SketchNumberField label={`${label} 角步距（°）`} value={angle} min={-360} max={360} disabled={disabled} onChange={setAngle} />}
+    <button type="button" className="secondary" aria-label={`${label} 更新阵列`} disabled={disabled} onClick={() => onApply(count, point, angle, rows)}>更新阵列</button>
+  </div>;
+}
 function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
   onClose: () => void; topologySelection: TopologySelection | null; onPickFace: () => void;
 }) {
@@ -319,8 +357,11 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
     setStale(false);
   }, [project.current_version, project.sketches, state.pendingChanges.length]);
   const editable = !!draft && canWrite && !state.busy && !pendingForDraft && !stale && !solving;
-  const updateDraft = (change: (sketch: Sketch) => Sketch) => {
-    setDraft((current) => current ? change(current) : current);
+  const updateDraft = (change: (sketch: Sketch) => Sketch, resolved = false) => {
+    if (!draft) return;
+    const next = change(draft);
+    if (!resolved && !projectionGeometryUnchanged(draft, next)) { setLocalError(projectionLockedMessage); return; }
+    setDraft(next);
     setDirty(true);
     setLocalError("");
   };
@@ -379,16 +420,20 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
       : type === "line"
       ? { entity_id: id, type, start: [0, 0], end: [10, 0], construction: false }
       : type === "arc"
-        ? { entity_id: id, type, start: [0, 0], through: [5, 5], end: [10, 0], construction: false }
-        : { entity_id: id, type, center: [0, 0], radius: 5, construction: false };
+        ? authorSketchArc({ entity_id: id, type, start: [0, 0], through: [5, 5], end: [10, 0], construction: false })
+        : type === "circle" ? { entity_id: id, type, center: [0, 0], radius: 5, construction: false }
+          : type === "ellipse" ? { entity_id: id, type, center: [0, 0], major_radius: 10, minor_radius: 5, rotation_degrees: 0, construction: false }
+            : { entity_id: id, type, control_points: [[8, 0], [0, 8], [-8, 0], [0, -8]], construction: false };
     updateDraft((sketch) => ({ ...sketch, entities: [...sketch.entities, entity] }));
   };
   const removeEntity = (entityId: string) => {
     if (!draft) return;
-    const linked = draft.constraints.filter((item) => item.entity_ids.includes(entityId)).length;
-    if (linked && !window.confirm(`删除实体会同时移除 ${linked} 个引用它的约束。继续？`)) return;
-    updateDraft((sketch) => ({ ...sketch, entities: sketch.entities.filter((item) => item.entity_id !== entityId),
-      constraints: sketch.constraints.filter((item) => !item.entity_ids.includes(entityId)) }));
+    const next = removeSketchEntities(draft, [entityId]);
+    const linked = draft.constraints.filter((item) => !next.constraints.includes(item)).length;
+    const removedCount = draft.entities.length - next.entities.length;
+    if (linked && !window.confirm(removedCount > 1 ? `删除 ${removedCount} 个实体，并移除 ${linked} 个约束？`
+      : `删除实体会同时移除 ${linked} 个引用它的约束。继续？`)) return;
+    updateDraft(() => next); setSelectedEntities([]); setSelectedConstraint(null);
   };
   const addConstraint = () => {
     if (!draft || !draft.entities.length || draft.constraints.length >= 128) return;
@@ -402,9 +447,12 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
     if (!draft || !editable || draft.constraints.length >= 128) return;
     const entities = selectedEntities.map((id) => draft.entities.find((entity) => entity.entity_id === id)!).filter(Boolean);
     if (entities.length !== constraintEntityCount(quickKind)
-      || entities.some((entity, slot) => !constraintEntityTypes(quickKind, slot).includes(entity.type))) {
+      || entities.some((entity, slot) => !constraintEntityTypes(quickKind, slot).includes(entity.type))
+      || quickKind === "offset" && entities[0]?.type !== entities[1]?.type
+      || quickKind === "tangent" && !tangentPairSupported(entities.map((entity) => entity.type))) {
       setLocalError(quickKind === "symmetry" ? "请依次选择 A、B 两个锚点，再选择参考点中心或直线轴。"
-        : `请在画布选择 ${twoEntityConstraints.has(quickKind) ? "两个" : "一个"}适用于“${sketchConstraintNames[quickKind]}”的实体。`); return;
+        : quickKind === "tangent" ? "相切需要线/弧端点配对，或圆与圆/弧配对。"
+          : `请在画布选择 ${twoEntityConstraints.has(quickKind) ? "两个" : "一个"}适用于“${sketchConstraintNames[quickKind]}”的实体。`); return;
     }
     const first = entities[0];
     const radius = first.type === "circle" ? first.radius : first.type === "arc" ? arcGeometry(first)?.radius : undefined;
@@ -414,7 +462,7 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
       radius: radius ?? 5, diameter: radius === undefined ? 10 : 2 * radius,
       distance: Math.hypot(to[0] - from[0], to[1] - from[1]),
       horizontal_distance: to[0] - from[0], vertical_distance: to[1] - from[1],
-      angle: 90, orientation: 0, arc_angle: 90, fixed_point: 0.5,
+      angle: 90, orientation: 0, arc_angle: 90, fixed_point: 0.5, offset: 1,
     };
     const driving = !referenceConstraints.has(quickKind) || quickDriving;
     const constraint: SketchConstraint = { constraint_id: `constraint_${crypto.randomUUID().replaceAll("-", "")}`,
@@ -425,14 +473,27 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
     if (!parsed.success) { setLocalError(parsed.error.issues[0]?.message ?? "约束不适用"); return; }
     updateDraft(() => next); setSelectedConstraint(constraint.constraint_id);
   };
-  const solveDraft = async () => {
+  const selectedProjection = draft ? modelProjectionSelection(project, topologySelection, draft) : null;
+  const selectedSection = draft ? modelSectionSelection(project, topologySelection, draft) : null;
+  const selectedEllipseSection = draft ? modelEllipseSectionSelection(project, topologySelection, draft) : null;
+  const [lineSection, setLineSection] = useState<{ draft: Sketch; selection: TopologySelection; project: typeof project; value: LineSectionSelection } | null>(null);
+  useEffect(() => {
+    let active = true;
+    setLineSection(null);
+    if (draft && topologySelection) void modelLineSectionSelection(project, topologySelection, draft).then((value) => {
+      if (active && value) setLineSection({ draft, selection: topologySelection, project, value });
+    }).catch(() => { if (active) setLineSection(null); });
+    return () => { active = false; };
+  }, [project, draft, topologySelection]);
+  const selectedLineSection = lineSection?.draft === draft && lineSection.selection === topologySelection && lineSection.project === project ? lineSection.value : null;
+  const solveDraft = async (projection?: SketchProjectionRequest, section?: SketchSectionRequest) => {
     if (!draft || !editable) return;
-    const parsed = sketchSchema.safeParse(draft);
+    const parsed = (projection || section ? sketchProjectionDraftSchema : sketchSchema).safeParse(draft);
     if (!parsed.success) { setLocalError(parsed.error.issues[0]?.message ?? "草图参数无效"); return; }
     const controller = new AbortController(); previewRequest.current = controller;
     setSolving(true); setLocalError(""); setPreview(null);
     try {
-      const value = await previewSketch(project.id, baseVersion, parsed.data, controller.signal);
+      const value = await previewSketch(project.id, baseVersion, parsed.data, controller.signal, projection, section);
       if (!controller.signal.aborted) setPreview({ draft, value });
     } catch (error) {
       if (!controller.signal.aborted) setLocalError(error instanceof Error ? error.message : "草图求解失败");
@@ -457,10 +518,12 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
     compatible = [...preferred, ...compatible.filter((entity) => !sourceIds.includes(entity.entity_id))];
     if (kind === "equal" && compatible.length) compatible = compatible.filter((entity) =>
       (entity.type === "line") === (compatible[0].type === "line"));
-    if (kind === "tangent" && compatible.length >= 2 && !compatible.slice(0, 2).some((entity) => entity.type === "arc")) {
-      const arc = compatible.find((entity) => entity.type === "arc");
-      if (!arc) return;
-      compatible = [compatible[0], arc, ...compatible.filter((entity) => entity !== compatible[0] && entity !== arc)];
+    if (kind === "offset" && compatible.length) compatible = compatible.filter((entity) => entity.type === compatible[0].type);
+    if (kind === "tangent") {
+      const pair = compatible.flatMap((first, index) => compatible.slice(index + 1).map((second) => [first, second] as const))
+        .find(([first, second]) => tangentPairSupported([first.type, second.type]));
+      if (!pair) return;
+      compatible = [...pair, ...compatible.filter((entity) => !pair.includes(entity))];
     }
     if (pointCurveConstraints.has(kind)) {
       const point = compatible.find((entity) => entity.type === "point"), curve = compatible.find((entity) => entity.type !== "point");
@@ -478,7 +541,7 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
     const defaults: Partial<Record<SketchConstraintKind, number>> = {
       fixed_point: 0.5, angle: 90, length: 10, distance: Math.hypot(to[0] - from[0], to[1] - from[1]), radius: radius ?? 5,
       horizontal_distance: to[0] - from[0], vertical_distance: to[1] - from[1],
-      diameter: radius === undefined ? 10 : 2 * radius, orientation: 0, arc_angle: 90,
+      diameter: radius === undefined ? 10 : 2 * radius, orientation: 0, arc_angle: 90, offset: 1,
     };
     const driving = constraint.driving || !referenceConstraints.has(kind);
     const value = !driving ? null : distanceConstraints.has(kind) && kind !== constraint.kind ? defaults[kind]!
@@ -513,7 +576,7 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
   };
   const pointFields = (entity: SketchEntity, entityLabel: string, key: "start" | "through" | "end" | "center" | "position", point: [number, number], label: string) =>
     [0, 1].map((axis) => <SketchNumberField key={`${key}-${axis}`} label={`${entityLabel} ${label} ${axis ? "Y" : "X"}`}
-      value={point[axis]} disabled={!editable} onChange={(value) => updateEntity(entity.entity_id,
+      value={point[axis]} disabled={!editable || !!draft && isProjectedEntity(draft, entity.entity_id)} onChange={(value) => updateEntity(entity.entity_id,
         (current) => moveSketchPoint(current, key, axis as 0 | 1, value))} />);
   const coordinates = (entity: SketchEntity, label: string) => entity.type === "point"
     ? <>{pointFields(entity, label, "position", entity.position, "位置")}</>
@@ -521,8 +584,25 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
     ? <>{pointFields(entity, label, "start", entity.start, "起点")}{pointFields(entity, label, "end", entity.end, "终点")}</>
     : entity.type === "arc"
       ? <>{pointFields(entity, label, "start", entity.start, "起点")}{pointFields(entity, label, "through", entity.through, "经过点")}{pointFields(entity, label, "end", entity.end, "终点")}</>
+      : entity.type === "ellipse"
+      ? <>{pointFields(entity, label, "center", entity.center, "中心")}<SketchNumberField label={`${label} 长半轴`} value={entity.major_radius}
+        min={0.000001} disabled={!editable || !!draft && isProjectedEntity(draft, entity.entity_id)} onChange={(major_radius) => updateEntity(entity.entity_id,
+          (current) => current.type === "ellipse" ? { ...current, major_radius } : current)} />
+        <SketchNumberField label={`${label} 短半轴`} value={entity.minor_radius} min={0.000001} disabled={!editable || !!draft && isProjectedEntity(draft, entity.entity_id)}
+          onChange={(minor_radius) => updateEntity(entity.entity_id, (current) => current.type === "ellipse" ? { ...current, minor_radius } : current)} />
+        <SketchNumberField label={`${label} 旋转角`} value={entity.rotation_degrees} min={-360} max={360} disabled={!editable || !!draft && isProjectedEntity(draft, entity.entity_id)}
+          onChange={(rotation_degrees) => updateEntity(entity.entity_id, (current) => current.type === "ellipse" ? { ...current, rotation_degrees } : current)} /></>
+      : entity.type === "spline"
+      ? <>{entity.control_points.map((point, index) => [0, 1].map((axis) => <SketchNumberField key={`${index}-${axis}`}
+        label={`${label} 控制点 ${index + 1} ${axis ? "Y" : "X"}`} value={point[axis]} disabled={!editable}
+        onChange={(value) => updateEntity(entity.entity_id, (current) => {
+          if (current.type !== "spline") return current;
+          const control_points = current.control_points.map((item) => [...item] as [number, number]);
+          control_points[index][axis] = value;
+          return { ...current, control_points };
+        })} />))}</>
       : <>{pointFields(entity, label, "center", entity.center, "圆心")}<SketchNumberField label={`${label} 半径`} value={entity.radius}
-        min={0.000001} disabled={!editable} onChange={(radius) => updateEntity(entity.entity_id,
+        min={0.000001} disabled={!editable || !!draft && isProjectedEntity(draft, entity.entity_id)} onChange={(radius) => updateEntity(entity.entity_id,
           (current) => current.type === "circle" ? { ...current, radius } : current)} /></>;
   const report = currentPreview?.report ?? (!dirty && !isNew && project.geometry?.design_version === project.current_version
     ? project.geometry.sketch_reports.find((item) => item.sketch_id === selectedId) : undefined);
@@ -553,7 +633,7 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
           <div className="sketch-quick-constraints">
             <label className="stacked-label">选中实体的约束<select aria-label="选中实体的约束" disabled={!editable}
               value={quickKind} onChange={(event) => setQuickKind(event.target.value as SketchConstraintKind)}>
-              {Object.entries(sketchConstraintNames).map(([kind, name]) => <option key={kind} value={kind}>{name}</option>)}
+              {Object.entries(sketchConstraintNames).filter(([kind]) => kind !== "model_projection" && kind !== "model_section" && kind !== "linear_pattern" && kind !== "circular_pattern" && kind !== "rectangular_pattern").map(([kind, name]) => <option key={kind} value={kind}>{name}</option>)}
             </select></label>
             {referenceConstraints.has(quickKind) && <label className="stacked-label">新尺寸模式<select aria-label="新尺寸模式" disabled={!editable}
               value={quickDriving ? "driving" : "reference"} onChange={(event) => setQuickDriving(event.target.value === "driving")}>
@@ -565,11 +645,11 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
             {solving && <button type="button" className="secondary" onClick={() => { previewRequest.current?.abort(); setSolving(false); }}>取消求解</button>}
             {currentPreview && !["contradictory", "invalid_geometry"].includes(currentPreview.report.status) && <button
               type="button" className="secondary" disabled={!editable} onClick={() => {
-                const next = { ...draft, entities: currentPreview.entities };
-                updateDraft(() => next); setPreview({ draft: next, value: currentPreview });
+                const next = currentPreview.sketch ?? { ...draft, entities: currentPreview.entities };
+                updateDraft(() => next, true); setPreview({ draft: next, value: currentPreview });
               }}>采用求解位置</button>}
             <span className="muted small">{solving ? "正在求解草稿…" : `${selectedEntities.length} 个实体已选 · Shift 多选`}</span>
-            {quickKind === "tangent" && <span className="muted small">第一实体终点 → 第二实体起点，位置重合且方向连续；至少选择一条圆弧。</span>}
+            {quickKind === "tangent" && <span className="muted small">线/弧在指定端点相切；圆与圆/弧按当前摆放选择内切或外切，接触点须落在弧段内。</span>}
             {quickKind === "midpoint" && <span className="muted small">一个参考点与一条直线或圆弧；圆弧中点取扫角的一半，不是弦中点。</span>}
             {quickKind === "point_on_line" && <span className="muted small">一个参考点位于直线的无限支撑线上，允许延长线；沿线位置仍可移动。</span>}
             {quickKind === "concentric" && <span className="muted small">两个圆或圆弧的圆心重合；半径可不同。</span>}
@@ -596,12 +676,31 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
                 · {topologySelection.reference.geometry_type} · v{topologySelection.designVersion}</p>
                 : <p>选择视口中的唯一平面面，建立随来源引用检查的局部基准。</p>}
               <div className="sketch-add-buttons">
-                <button type="button" className="secondary" disabled={!canWrite || !!state.busy} onClick={pickFace}>在视口选择平面面</button>
+                <button type="button" className="secondary" disabled={!canWrite || !!state.busy} onClick={pickFace}>在视口选择面</button>
                 <button type="button" className="secondary" disabled={!editable || !selectedFaceFrame || !selectedDefinition
                   || !!state.pendingChanges.length || topologySelection?.designVersion !== project.current_version}
                   onClick={() => void createDatumFromFace()}>从选中面建立基准</button>
+                <button type="button" className="secondary" disabled={!editable || !selectedProjection || !!state.pendingChanges.length
+                  || draft.entities.length >= 64 || draft.constraints.length >= 128}
+                  onClick={() => selectedProjection && void solveDraft({ ...selectedProjection,
+                    entity_id: `projection_${crypto.randomUUID().replaceAll("-", "")}`,
+                    constraint_id: `constraint_${crypto.randomUUID().replaceAll("-", "")}` })}>投影选中边</button>
+                <button type="button" className="secondary" disabled={!editable || (!selectedSection && !selectedLineSection) || !!state.pendingChanges.length
+                  || draft.entities.length + (selectedLineSection ? 4 : 1) > 64 || draft.constraints.length >= 128}
+                  onClick={() => {
+                    const constraint_id = `constraint_${crypto.randomUUID().replaceAll("-", "")}`;
+                    if (selectedLineSection) void solveDraft(undefined, { ...selectedLineSection, constraint_id,
+                      face_references: selectedLineSection.face_references.map((item) => ({ ...item, entity_id: `section_${crypto.randomUUID().replaceAll("-", "")}` })) });
+                    else if (selectedSection) void solveDraft(undefined, { ...selectedSection, constraint_id,
+                      entity_id: `section_${crypto.randomUUID().replaceAll("-", "")}` });
+                  }}>模型交线</button>
+                <button type="button" className="secondary" disabled={!editable || !selectedEllipseSection || !!state.pendingChanges.length
+                  || draft.entities.length >= 64 || draft.constraints.length >= 128}
+                  onClick={() => selectedEllipseSection && void solveDraft(undefined, { ...selectedEllipseSection,
+                    constraint_id: `constraint_${crypto.randomUUID().replaceAll("-", "")}`,
+                    entity_id: `section_${crypto.randomUUID().replaceAll("-", "")}` })}>椭圆交线</button>
               </div>
-              {topologySelection && !selectedFaceFrame && <p className="warning-text">仅接受当前修订中唯一、可选的平面面；边、曲面和过期引用不能创建草图基准。</p>}
+              {topologySelection && !selectedFaceFrame && !selectedSection && !selectedLineSection && <p className="warning-text">仅接受当前修订中唯一、可选的平面面；边、曲面和过期引用不能创建草图基准。</p>}
               {selectedDefinition?.kind === "reference" && <p className="warning-text">参考包络没有可编辑的制造零件局部坐标。</p>}
             </div>
             <label className="stacked-label">局部基准面
@@ -635,14 +734,16 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
               <button type="button" className="secondary" disabled={!editable || draft.entities.length >= 64} onClick={() => addEntity("line")}>添加直线</button>
               <button type="button" className="secondary" disabled={!editable || draft.entities.length >= 64} onClick={() => addEntity("arc")}>添加圆弧</button>
               <button type="button" className="secondary" disabled={!editable || draft.entities.length >= 64} onClick={() => addEntity("circle")}>添加圆</button>
+              <button type="button" className="secondary" disabled={!editable || draft.entities.length >= 64} onClick={() => addEntity("ellipse")}>添加椭圆</button>
+              <button type="button" className="secondary" disabled={!editable || draft.entities.length >= 64} onClick={() => addEntity("spline")}>添加周期样条</button>
             </div>
             <div className="sketch-entity-list">{draft.entities.map((entity, index) => {
-              const label = `${entity.type === "point" ? "参考点" : entity.type === "line" ? "直线" : entity.type === "arc" ? "圆弧" : "圆"} ${index + 1}`;
+              const label = `${entity.type === "point" ? "参考点" : entity.type === "line" ? "直线" : entity.type === "arc" ? "圆弧" : entity.type === "ellipse" ? "椭圆" : entity.type === "spline" ? "周期样条" : "圆"} ${index + 1}`;
               return <article className={`sketch-item${selectedEntities.includes(entity.entity_id) ? " selected" : ""}`} key={entity.entity_id}>
                 <header><button type="button" className="text-button" aria-pressed={selectedEntities.includes(entity.entity_id)}
                   onClick={() => setSelectedEntities([entity.entity_id])}>{label}</button><button type="button" className="text-button" aria-label={`删除${label}`}
                   disabled={!editable} onClick={() => removeEntity(entity.entity_id)}>删除</button></header>
-                <div className="sketch-coordinate-grid">{coordinates(entity, label)}</div>
+                <div className="sketch-coordinate-grid" title={isProjectedEntity(draft, entity.entity_id) ? projectionLockedMessage : undefined}>{coordinates(entity, label)}</div>
                 <label className="check-label"><input type="checkbox" aria-label={`${label} 构造几何`} disabled={!editable || entity.type === "point"}
                   checked={entity.construction} onChange={(event) => updateEntity(entity.entity_id,
                     (current) => current.type === "point" ? current : ({ ...current, construction: event.target.checked }))} />{entity.type === "point" ? "参考点不生成轮廓" : "构造几何"}</label>
@@ -652,13 +753,31 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
           <section className="sketch-editor-section">
             <div className="sketch-editor-section-title"><strong>几何与尺寸约束</strong><span>{draft.constraints.length} / 128</span></div>
             <div className="sketch-constraint-list" ref={constraintList}>{draft.constraints.map((constraint, index) => {
+              if (isModelDerivedConstraint(constraint)) return null;
               const label = `约束 ${index + 1}`;
-              const supportedKinds = (Object.keys(sketchConstraintNames) as SketchConstraintKind[]).filter((kind) => kind === "symmetry"
+              if ((constraint.kind === "linear_pattern" || constraint.kind === "circular_pattern" || constraint.kind === "rectangular_pattern") && constraint.pattern) return <article
+                className={`sketch-item${selectedConstraint === constraint.constraint_id ? " selected" : ""}`} key={constraint.constraint_id} data-constraint-id={constraint.constraint_id}>
+                <header><strong>{label} · {sketchConstraintNames[constraint.kind]}</strong><button type="button" className="text-button" aria-label={`删除${label}`} disabled={!editable}
+                  onClick={() => updateDraft((sketch) => ({ ...sketch, constraints: sketch.constraints.filter((item) => item.constraint_id !== constraint.constraint_id) }))}>删除</button></header>
+                <button type="button" className="text-button" onClick={() => { setSelectedEntities(constraint.entity_ids.slice(0, constraint.pattern!.source_count)); setSelectedConstraint(constraint.constraint_id); }}>选择源实体</button>
+                <SketchPatternFields constraint={constraint} label={label} disabled={!editable} onApply={(count, point, angle, rows) => {
+                  const result = constraint.kind === "circular_pattern" ? resizeCircularSketchPattern(draft, constraint.constraint_id, count, point, angle)
+                    : constraint.kind === "rectangular_pattern" ? resizeRectangularSketchPattern(draft, constraint.constraint_id, count, rows, point)
+                    : resizeLinearSketchPattern(draft, constraint.constraint_id, count, point);
+                  if ("error" in result) { setLocalError(result.error); return; }
+                  if (result.removedEntityIds.length && !window.confirm(`减少数量会删除 ${result.removedEntityIds.length} 个副本，并移除 ${result.removedConstraintIds.length} 个关联约束。继续？`)) return;
+                  updateDraft(() => result.sketch); setSelectedEntities(result.copiedIds); setSelectedConstraint(constraint.constraint_id);
+                }} />
+              </article>;
+              const supportedKinds = (Object.keys(sketchConstraintNames) as SketchConstraintKind[]).filter((kind) => kind !== "model_projection" && kind !== "model_section" && kind !== "linear_pattern" && kind !== "circular_pattern" && kind !== "rectangular_pattern").filter((kind) => kind === "symmetry"
                 ? draft.entities.some((basis) => ["point", "line"].includes(basis.type)
                   && (draft.entities.filter((entity) => entity !== basis).length >= 2
                     || draft.entities.some((entity) => entity !== basis && ["line", "arc"].includes(entity.type))))
+                : kind === "tangent" ? hasTangentPair(draft.entities)
+                : kind === "offset" ? draft.entities.some((entity) => ["line", "arc", "circle"].includes(entity.type)
+                  && draft.entities.some((other) => other !== entity && other.type === entity.type))
                 : draft.entities.filter((entity) => constraintEntityTypes(kind).includes(entity.type)).length
-                  >= constraintEntityCount(kind) && (kind !== "tangent" || draft.entities.some((entity) => entity.type === "arc"))
+                  >= constraintEntityCount(kind)
                   && (!pointCurveConstraints.has(kind) || (draft.entities.some((entity) => entity.type === "point")
                     && draft.entities.some((entity) => entity.type !== "point" && constraintEntityTypes(kind).includes(entity.type)))));
               return <article className={`sketch-item${selectedConstraint === constraint.constraint_id ? " selected" : ""}`} key={constraint.constraint_id}
@@ -691,7 +810,8 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
                       ? slot === 2 ? !constraint.entity_ids.slice(0, 2).includes(entity.entity_id)
                         : entity.entity_id !== constraint.entity_ids[2] && (entity.entity_id !== otherId || ["line", "arc"].includes(entity.type))
                       : !constraint.entity_ids.some((id, index) => index !== slot && id === entity.entity_id))
-                    && (constraint.kind !== "tangent" || other?.type !== "line" || entity.type === "arc")
+                    && (constraint.kind !== "tangent" || !other || tangentPairSupported([entity.type, other.type]))
+                    && (constraint.kind !== "offset" || !other || entity.type === other.type)
                     && (!pointCurveConstraints.has(constraint.kind) || (entity.type === "point") !== (other?.type === "point")));
                   const role = constraint.kind === "symmetry" ? ["A 锚点", "B 锚点", "对称中心 / 轴"][slot] : `实体 ${slot + 1}`;
                   return <label className="stacked-label" key={slot}>{label} {role}<select aria-label={`${label} ${role}`}
@@ -729,7 +849,7 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
               onClick={addConstraint}>添加约束</button>
 
           </section>
-        </div> : <p className="muted small">项目还没有草图，点击“新建草图”开始创建。</p>}
+        </div> : null}
         {localError && <p className="warning-text" role="alert">{localError}</p>}
         {!canWrite && <p className="muted small">当前项目权限为只读。</p>}
       </div>
@@ -1367,8 +1487,7 @@ function BriefDialog({ onClose }: { onClose: () => void }) {
         <div className="modal-content">
           <label className="stacked-label">
             原始设计需求
-            <textarea rows={5} maxLength={12000} value={requestText} onChange={(event) => setRequestText(event.target.value)}
-              placeholder="按原话记录用途、尺寸、接口、材料、工艺或载荷要求。" />
+            <textarea rows={5} maxLength={12000} value={requestText} onChange={(event) => setRequestText(event.target.value)} />
           </label>
           {brief ? <>
             <section className="assumptions">
@@ -3529,7 +3648,7 @@ function AuthGate({
       }}>
         <span className="brand-mark"><Box size={25} strokeWidth={1.6} /></span>
         <strong>{setupRequired ? "创建项目管理员" : "登录结构设计平台"}</strong>
-        <p>{setupRequired ? "首次启动先创建管理员账户。密码至少 12 位。" : "使用管理员分配的账户登录。"}</p>
+        {setupRequired && <p>首次启动先创建管理员账户。密码至少 12 位。</p>}
         <label className="stacked-label">
           用户名
           <input required minLength={3} maxLength={32} autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value)} />
@@ -3693,7 +3812,7 @@ function ProjectManagementPage({ onPage, onOpenProject }: {
   return <div className="management-shell">
     <ManagementHeader page="projects" onPage={onPage} />
     <main className="management-content">
-      <div className="management-title"><div><span>WORKSPACE / PROJECTS</span><h1>项目管理</h1><p>管理项目成员、归档状态和项目数据。</p></div></div>
+      <div className="management-title"><h1>项目管理</h1></div>
       {error && <p className="warning-text management-error" role="alert">{error}</p>}
       <div className="project-management-layout">
         <section className="management-panel management-project-list">
@@ -3793,7 +3912,7 @@ function UserManagementPage({ onPage }: { onPage: (page: ManagementPageName) => 
   return <div className="management-shell">
     <ManagementHeader page="users" onPage={onPage} />
     <main className="management-content users-management-content">
-      <div className="management-title"><div><span>ADMINISTRATION / ACCOUNTS</span><h1>用户管理</h1><p>创建登录账户；项目访问权限在项目管理中分配。</p></div></div>
+      <div className="management-title"><h1>用户管理</h1></div>
       {error && <p className="warning-text management-error" role="alert">{error}</p>}
       {notice && <p className="notice" role="status">{notice}</p>}
       <div className="users-management-layout">
@@ -4706,7 +4825,6 @@ export default function App() {
               <span className="material-swatch" />
               <div>
                 <strong>{project?.spec.material.name || "ABS"}</strong>
-                <small>注塑塑料 / 参数化实体</small>
               </div>
             </div>
             <div className="project-measures">
@@ -4924,11 +5042,7 @@ export default function App() {
               ) : (
                 <div className="inspector-empty">
                   <SlidersHorizontal size={24} />
-                  <p>
-                    在视口或特征树中选择结构
-                    <br />
-                    查看并编辑参数
-                  </p>
+                  <p>选择结构</p>
                 </div>
               )
             ) : (
@@ -5046,38 +5160,19 @@ export default function App() {
                   : "远程工具调用模型"}
                 <Settings2 size={12} />
               </button>
-            ) : dock === "logs" ? (
-              <span className="dock-meta">含服务端持久操作记录</span>
-            ) : (
+            ) : dock === "logs" ? null : (
               <span className="dock-meta">AI 设置由管理员管理</span>
             )}
           </div>
           {dock === "assistant" ? (
             <div className="assistant-body">
               <div className="conversation" aria-live="polite">
-                {state.chat.length ? (
-                  state.chat.map((c, i) => (
-                    <div className={`chat-line ${c.role}`} key={i}>
-                      <span>{c.role === "user" ? "你" : "构形"}</span>
-                      <p>{c.text}</p>
-                    </div>
-                  ))
-                ) : (
-                  <div className="assistant-welcome">
-                    <span className="assistant-spark">
-                      <Sparkles size={16} />
-                    </span>
-                    <div>
-                      <strong>把设计意图变成可追踪的结构修改。</strong>
-                      <p>
-                        输入明确的参数修改，助手将调用建模工具并检查结果。
-                        <button onClick={() => setMessage("壁厚改为 2.4 mm")}>
-                          试试：壁厚改为 2.4 mm <ChevronRight size={11} />
-                        </button>
-                      </p>
-                    </div>
+                {state.chat.map((c, i) => (
+                  <div className={`chat-line ${c.role}`} key={i}>
+                    <span>{c.role === "user" ? "你" : "构形"}</span>
+                    <p>{c.text}</p>
                   </div>
-                )}
+                ))}
               </div>
               {activeTaskHere && (
                 <div className="task-banner" role="status" aria-live="polite">
@@ -5156,11 +5251,7 @@ export default function App() {
                 </button>
                 <input
                   aria-label="设计助手指令"
-                  placeholder={
-                    project
-                      ? "描述参数修改，例如：壁厚改为 2.4 mm"
-                      : "请先创建或加载设计项目"
-                  }
+                  placeholder={project ? "例如：壁厚改为 2.4 mm" : undefined}
                   value={message}
                   onChange={(e) => setMessage(e.target.value)}
                   disabled={!project || !!busy || !!state.activeTaskId}
@@ -5220,11 +5311,7 @@ export default function App() {
                     <span>{l.text}</span>
                   </div>
                 ))
-              ) : (
-                <p className="muted small">
-                  执行项目操作后，计算结果将显示在此。
-                </p>
-              )}
+              ) : null}
             </div>
           )}
         </section>
@@ -5273,7 +5360,7 @@ export default function App() {
               <label className="stacked-label">
                 设计需求（可选）
                 <textarea rows={4} maxLength={12000} value={newRequest} onChange={(event) => setNewRequest(event.target.value)}
-                  placeholder="描述用途、外形尺寸、接口、材料或制造工艺；系统只提取明确写出的条件。" />
+                  placeholder="系统只提取明确写出的条件。" />
               </label>
               <p className="muted small">
                 {newTemplate === "blank"

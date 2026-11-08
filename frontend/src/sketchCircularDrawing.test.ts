@@ -1,3 +1,4 @@
+import { authorSketchArc } from "./sketchGeometry";
 import { describe, expect, it } from "vitest";
 import { manufacturingFixture } from "./materials.fixture";
 import { projectFixture } from "./schema.fixture";
@@ -20,7 +21,7 @@ const project = (profile: "circle" | "arc") => {
     entities: profile === "circle" ? [
       { entity_id: "curve", type: "circle", center: [0, 0], radius: 5, construction: false },
     ] : [
-      { entity_id: "curve", type: "arc", start: [5, 0], through: [0, 5], end: [-5, 0], construction: false },
+      authorSketchArc({ entity_id: "curve", type: "arc", start: [5, 0], through: [0, 5], end: [-5, 0], construction: false }),
       { entity_id: "chord", type: "line", start: [-5, 0], end: [5, 0], construction: false },
     ], constraints: [{ constraint_id: "diameter", driving: true, kind: "diameter", entity_ids: ["curve"], value: 10, positions: null },
       ...(profile === "arc" ? [

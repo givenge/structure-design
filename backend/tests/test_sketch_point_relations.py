@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import copy
 import math
 
@@ -46,12 +47,13 @@ def test_point_line_relations_have_their_actual_rank_and_allow_either_order(kind
 @pytest.mark.parametrize("major", [False, True])
 @pytest.mark.parametrize("mirrored", [False, True])
 def test_arc_midpoint_is_the_actual_half_parameter_not_the_chord_midpoint(major, mirrored):
-    arc = {"entity_id": "curve", "type": "arc", "start": [5, 0],
+    arc = authored_arc({"entity_id": "curve", "type": "arc", "start": [5, 0],
            "through": [-5, 0] if major else [5 / math.sqrt(2), 5 / math.sqrt(2)],
-           "end": [0, 5], "construction": True}
+           "end": [0, 5], "construction": True})
     if mirrored:
         for field in ("start", "through", "end"):
             arc[field][1] *= -1
+        arc["support_circle"]["center_mm"][1] *= -1
     expected = cq.Edge.makeThreePointArc(*(cq.Vector(*arc[field], 0) for field in ("start", "through", "end")))
     sketch = line_relation("midpoint", mirrored)
     sketch["entities"][1] = arc
@@ -59,6 +61,10 @@ def test_arc_midpoint_is_the_actual_half_parameter_not_the_chord_midpoint(major,
         scaled = copy.deepcopy(sketch)
         for field in ("start", "through", "end"):
             scaled["entities"][1][field] = [value * radius / 5 for value in arc[field]]
+        scaled["entities"][1]["support_circle"] = {
+            "center_mm": [value * radius / 5 for value in arc["support_circle"]["center_mm"]],
+            "radius_mm": arc["support_circle"]["radius_mm"] * radius / 5,
+        }
         result = preview_sketch({"source_version": 2, "sketch": scaled})
         assert result["report"]["status"] == "fully_constrained", result
         assert result["report"]["degrees_of_freedom"] == 0 and result["report"]["wire_count"] == 0
@@ -97,7 +103,7 @@ def test_point_relation_contract_rejects_unsupported_pairs_or_extra_parameters(k
     sketch = line_relation(kind)
     sketch["entities"] += [
         {"entity_id": "circle", "type": "circle", "center": [0, 0], "radius": 5},
-        {"entity_id": "arc", "type": "arc", "start": [5, 0], "through": [0, 5], "end": [-5, 0]},
+        authored_arc({"entity_id": "arc", "type": "arc", "start": [5, 0], "through": [0, 5], "end": [-5, 0]}),
         {"entity_id": "other-line", "type": "line", "start": [0, 0], "end": [1, 0]},
     ]
     sketch["constraints"] = [{"kind": kind, "entity_ids": ids, **extra}]

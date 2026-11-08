@@ -66,7 +66,7 @@ def trimmed_open_path_sweep(items):
 
 @pytest.mark.parametrize("dimensions", VARIANTS)
 @pytest.mark.parametrize("public_case", ["sweep"], indirect=True)
-def test_trimmed_open_two_line_path_keeps_material_four_joint_edges_and_fourteen_descriptors(public_case, dimensions, tmp_path):
+def test_trimmed_open_two_line_path_keeps_material_and_four_joint_edges(public_case, dimensions, tmp_path):
     _, _, report, evidence = public_case
     items = sweep_items(*dimensions)
     before = raw_state(items)
@@ -74,10 +74,9 @@ def test_trimmed_open_two_line_path_keeps_material_four_joint_edges_and_fourteen
     shape, profile, path, contributors, operation = trimmed_open_path_sweep(items)
     material = material_record(shape, expected, tmp_path)
     restored = cq.importers.importStep(str(tmp_path / "candidate.step")).val()
-    selected = [("face", cq.Shape.cast(operation.FirstShape()), "start-cap"),
-                ("face", cq.Shape.cast(operation.LastShape()), "end-cap")]
     joint = next(vertex for vertex, originals in contributors.items() if len(originals) == 2)
     station = {cq.Shape.cast(item) for item in topology._history_shapes(operation.Generated(joint.wrapped))}
+    joint_edges = 0
     for entity, edge in profile.items():
         faces = {cq.Shape.cast(item) for item in topology._history_shapes(operation.Generated(edge.wrapped))
                  if cq.Shape.cast(item).ShapeType() == "Face"}
@@ -85,17 +84,9 @@ def test_trimmed_open_two_line_path_keeps_material_four_joint_edges_and_fourteen
             matches = faces & {cq.Shape.cast(item) for item in topology._history_shapes(operation.Generated(path_edge.wrapped))
                                if cq.Shape.cast(item).ShapeType() == "Face"}
             assert len(matches) == 1
-            selected.append(("face", next(iter(matches)), f"{entity}/{path_entity}"))
         matches = station & {boundary for face in faces for boundary in face.Edges()} & set(shape.Edges())
         assert len(matches) == 1
-        selected.append(("edge", next(iter(matches)), f"{entity}/joint"))
-    checks = []
-    for kind, item, role in selected:
-        signature = cad._face_topology_signature if kind == "face" else cad._edge_topology_signature
-        descriptor = signature(item)[0]
-        matches = [target for target in (restored.Faces() if kind == "face" else restored.Edges())
-                   if signature(target)[0] == descriptor]
-        checks.append({"role": role, "kind": kind, "native_descriptor": descriptor, "STEP_exact_match_count": len(matches)})
+        joint_edges += 1
     public_differences = None
     if dimensions == VARIANTS[0]:
         public_differences = [differences(restored, cq.importers.importStep(str(evidence / f"{name}.step")).val())
@@ -103,11 +94,10 @@ def test_trimmed_open_two_line_path_keeps_material_four_joint_edges_and_fourteen
     unchanged = inputs_unchanged(items, before)
     (tmp_path / "trim-descriptors.json").write_text(json.dumps({
         **material, "original_public_material": report["material"], "original_public_STEP_differences_mm3": public_differences,
-        "raw_inputs_unchanged": unchanged, "joint_contributors": 2, "actual_joint_station_edges": 4,
-        "descriptor_checks": checks, "actual_closed_false_helper": True,
+        "raw_inputs_unchanged": unchanged, "joint_contributors": 2, "actual_joint_station_edges": joint_edges,
+        "actual_closed_false_helper": True,
     }, indent=2) + "\n")
-    assert unchanged and len(checks) == 14
-    assert all(check["STEP_exact_match_count"] == 1 for check in checks)
+    assert unchanged and joint_edges == 4
     if public_differences is not None:
         assert max(number for pair in public_differences for number in pair) < cad.EPS
 
@@ -147,10 +137,44 @@ def test_actual_original_sweep_canonical_material_methods_and_same_volume_transl
 
 
 def make_sweep(items):
-    return cad._make_feature({"type": "sweep", "feature_id": "weld-sweep"},
+    return cad._make_feature({"type": "sweep", "feature_id": "weld-sweep", "created_at": "feature-stamp"},
                              {"profile_sketch_id": "profile", "path_sketch_id": "path"},
                              {"length": 1, "width": 1, "height": 1, "wall_thickness": 0, "floor_thickness": 0},
                              dict(zip(("profile", "path"), items)), [], [], [])
+
+
+@pytest.mark.parametrize("dimensions", VARIANTS)
+def test_product_open_sweep_line_trim_keeps_all_fourteen_step_sources(dimensions, tmp_path):
+    items = sweep_items(*dimensions)
+    before = raw_state(items)
+    shape = make_sweep(items)
+    assert shape.isValid() and len(shape.Solids()) == 1
+    cq.exporters.export(shape, str(tmp_path / "product.step"))
+    restored = cq.importers.importStep(str(tmp_path / "product.step")).val()
+    expected = cad._sweep_material_reference(legacy(items))
+    assert max(differences(restored, expected)) < cad.EPS
+
+    profile, path = items
+    _, authors = topology._profile_face(profile[4], cad._plane_for_sketch(profile[0], profile[2]).location,
+                                         copy_inputs=True)
+    origin = ["sweep", "weld-sweep", "profile", "path",
+              ["feature-stamp", profile[3]["created_at"], path[3]["created_at"]]]
+    path_ids = sorted(entity["entity_id"] for entity in path[3]["entities"])
+    sources = [("face", topology.source_key(*origin, "cap", role), "unique")
+               for role in ("start", "end")]
+    for entity_id in sorted(authors):
+        sources.extend(("face", topology.source_key(*origin, "entity", entity_id, "path", path_id, "side"), "unique")
+                       for path_id in path_ids)
+        sources.append(("edge", topology.source_key(*origin, "entity", entity_id, "path_vertex", path_ids), "ambiguous"))
+
+    for kind, key, status in sources:
+        members = shape.Faces() if kind == "face" else shape.Edges()
+        matches = [item for item in members if key in topology.entries(shape).get(item, ((), False))[0]]
+        assert len(matches) == 1 and topology.describe(shape, matches[0])["source_status"] == status
+        signature = cad._face_topology_signature if kind == "face" else cad._edge_topology_signature
+        assert sum(signature(item)[0] == signature(matches[0])[0]
+                   for item in (restored.Faces() if kind == "face" else restored.Edges())) == 1
+    assert inputs_unchanged(items, before)
 
 
 def assert_fallback(items, before, expected, tmp_path, evidence):

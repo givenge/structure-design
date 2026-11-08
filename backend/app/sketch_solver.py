@@ -5,6 +5,7 @@ import math
 
 import cadquery as cq
 import numpy as np
+from .arc_geometry import arc_parameters
 from cadquery.occ_impl.sketch_solver import (
     SketchConstraintSolver,
     arc_first,
@@ -28,6 +29,37 @@ def _arc_dof(edge):
     elif middle_sweep < 0 and sweep > 0:
         sweep -= 2 * math.pi
     return (center.x, center.y, edge.radius(), angle, sweep)
+
+
+def _circle_tangent_branch(first, second):
+    distance = float(np.linalg.norm(first[:2] - second[:2]))
+    if distance <= 1e-9:
+        raise ValueError("整圆相切需要初始圆心分离，以确定接触方向")
+    external, internal = first[2] + second[2], abs(first[2] - second[2])
+    # shortcut: choose the nearest initial tangency branch; add explicit branch selection when the UI supports it.
+    return 1.0 if internal <= 1e-9 or abs(distance - external) <= abs(distance - internal) else -1.0
+
+
+def _arc_contains_angle(values, angle):
+    sweep = values[4]
+    delta = (angle - values[3]) % (2 * math.pi) if sweep > 0 else (values[3] - angle) % (2 * math.pi)
+    return delta <= abs(sweep) + 1e-7
+
+
+def _tangent_arc_contains(solved, entity_types, indices, branch):
+    left, right = indices
+    arc_index = next((index for index in indices if entity_types[index] == "arc"), None)
+    if arc_index is None:
+        return True
+    first, second = solved[left], solved[right]
+    center_direction = second[:2] - first[:2]
+    if np.linalg.norm(center_direction) <= 1e-9:
+        return False
+    if branch > 0:
+        direction = center_direction if arc_index == left else -center_direction
+    else:
+        direction = center_direction if first[2] >= second[2] else -center_direction
+    return _arc_contains_angle(solved[arc_index], math.atan2(direction[0], direction[1]))
 
 
 def _point(values, kind, position):
@@ -72,6 +104,40 @@ def _residuals(flat, entities, geoms, constraints, initial):
             result.extend(_point(a, ta, 1.0) - _point(b, tb, 0.0))
         elif kind == "Concentric":
             result.extend(a[:2] - b[:2])
+        elif kind == "Translation":
+            if ta == "LINE":
+                result.extend(b - a - np.tile(value, 2))
+            else:
+                result.extend(b[:2] - a[:2] - value)
+                result.append(b[2] - a[2])
+                if ta != "FULL_CIRCLE":
+                    result.append(_angle_error((math.cos(a[3]), math.sin(a[3])), (math.cos(b[3]), math.sin(b[3])), 0.0))
+                    result.append(b[4] - a[4])
+        elif kind == "Rotation":
+            center, rotation, angle = value
+            if ta == "LINE":
+                result.extend(b - ((a.reshape(2, 2) - center) @ rotation.T + center).reshape(-1))
+            else:
+                result.extend(b[:2] - (rotation @ (a[:2] - center) + center))
+                result.append(b[2] - a[2])
+                if ta != "FULL_CIRCLE":
+                    # CadQuery arc angles increase clockwise from +Y, opposite to local XY rotation.
+                    result.append(_angle_error((math.cos(a[3]), math.sin(a[3])), (math.cos(b[3]), math.sin(b[3])), -angle))
+                    result.append(b[4] - a[4])
+        elif kind == "Offset":
+            if ta == "LINE":
+                direction = a[2:] - a[:2]
+                length = float(np.linalg.norm(direction))
+                if not math.isfinite(length) or length <= 1e-9:
+                    raise ValueError("偏移源直线不能退化")
+                displacement = value * np.array([-direction[1], direction[0]]) / length
+                result.extend(b - a - np.tile(displacement, 2))
+            else:
+                result.extend(b[:2] - a[:2])
+                result.append(b[2] - a[2] - value)
+                if ta != "FULL_CIRCLE":
+                    result.append(_angle_error((math.cos(a[3]), math.sin(a[3])), (math.cos(b[3]), math.sin(b[3])), 0.0))
+                    result.append(b[4] - a[4])
         elif kind == "Symmetry":
             p1, p2 = value
             pa = a[:2] if ta == "FULL_CIRCLE" else _point(a, ta, p1)
@@ -100,8 +166,12 @@ def _residuals(flat, entities, geoms, constraints, initial):
                 offset = point - curve[:2]
                 result.append((direction[0] * offset[1] - direction[1] * offset[0]) / length)
         elif kind == "Tangent":
-            result.extend(_point(a, ta, 1.0) - _point(b, tb, 0.0))
-            result.append(_angle_error(_direction(a, ta, at_end=True), _direction(b, tb), 0.0))
+            if value is not None:
+                target = a[2] + b[2] if value > 0 else abs(a[2] - b[2])
+                result.append(float(np.linalg.norm(a[:2] - b[:2]) - target))
+            else:
+                result.extend(_point(a, ta, 1.0) - _point(b, tb, 0.0))
+                result.append(_angle_error(_direction(a, ta, at_end=True), _direction(b, tb), 0.0))
         elif kind == "Angle":
             result.append(_angle_error(_direction(b, tb), _direction(a, ta, at_end=True), value))
         elif kind == "Length":
@@ -176,6 +246,48 @@ def _symmetry_jacobian(current, geoms, indices, positions, offsets):
     return rows
 
 
+def _offset_jacobian(current, geoms, indices, distance, offsets):
+    left, right = indices
+    if geoms[left] == "LINE":
+        direction = current[left][2:] - current[left][:2]
+        length = float(np.linalg.norm(direction))
+        if not math.isfinite(length) or length <= 1e-9:
+            raise ValueError("偏移源直线不能退化")
+        tangent = direction / length
+        shift = distance * np.array([[0., -1.], [1., 0.]]) @ (np.eye(2) - np.outer(tangent, tangent)) / length
+        source = -np.eye(4) + np.tile(np.hstack((shift, -shift)), (2, 1))
+        target = np.eye(4)
+    else:
+        width = 3 if geoms[left] == "FULL_CIRCLE" else 5
+        source, target = -np.eye(width), np.eye(width)
+    rows = np.zeros((len(source), sum(map(len, current))))
+    rows[:, offsets[left]:offsets[left] + source.shape[1]] = source
+    rows[:, offsets[right]:offsets[right] + target.shape[1]] = target
+    return rows
+
+
+def _translation_jacobian(current, geoms, indices, offsets):
+    left, right = indices
+    width = 4 if geoms[left] == "LINE" else 3 if geoms[left] == "FULL_CIRCLE" else 5
+    rows = np.zeros((width, sum(map(len, current))))
+    rows[:, offsets[left]:offsets[left] + width] = -np.eye(width)
+    rows[:, offsets[right]:offsets[right] + width] = np.eye(width)
+    return rows
+
+
+def _rotation_jacobian(current, geoms, indices, value, offsets):
+    left, right = indices
+    width = 4 if geoms[left] == "LINE" else 3 if geoms[left] == "FULL_CIRCLE" else 5
+    source = -np.eye(width)
+    source[:2, :2] = -value[1]
+    if geoms[left] == "LINE":
+        source[2:, 2:] = -value[1]
+    rows = np.zeros((width, sum(map(len, current))))
+    rows[:, offsets[left]:offsets[left] + width] = source
+    rows[:, offsets[right]:offsets[right] + width] = np.eye(width)
+    return rows
+
+
 def _constraint_rank(entities, geoms, constraints, solved, types):
     geoms = ["FULL_CIRCLE" if kind == "circle" else geom for kind, geom in zip(types, geoms)]
     initial = [np.asarray(entity, dtype=float) for entity in entities]
@@ -195,7 +307,7 @@ def _constraint_rank(entities, geoms, constraints, solved, types):
     free_columns = [column for column in physical_columns if column not in fixed_columns]
     if not residual.size or not free_columns:
         return len(free_columns), max(0, len(residual) - len(fixed_columns))
-    numeric_constraints = [constraint for constraint in constraints if constraint[1] not in ("PointOnLine", "Symmetry")]
+    numeric_constraints = [constraint for constraint in constraints if constraint[1] not in ("PointOnLine", "Symmetry", "Offset", "Translation", "Rotation")]
     numeric_residual = _residuals(flat, entities, geoms, numeric_constraints, initial)
     jacobian = np.empty((len(numeric_residual), len(free_columns)))
     for column_index, column in enumerate(free_columns):
@@ -210,6 +322,14 @@ def _constraint_rank(entities, geoms, constraints, solved, types):
     midpoint_pairs = {frozenset(indices) for indices, kind, _ in constraints if kind == "Midpoint"}
     current = [flat[offset:offset + len(values)] for offset, values in zip(offsets, entities)]
     for indices, kind, value in constraints:
+        if kind in ("Translation", "Rotation"):
+            rows = (_translation_jacobian(current, geoms, indices, offsets) if kind == "Translation" else
+                    _rotation_jacobian(current, geoms, indices, value, offsets))
+            jacobian = np.vstack((jacobian, rows[:, free_columns]))
+            continue
+        if kind == "Offset":
+            jacobian = np.vstack((jacobian, _offset_jacobian(current, geoms, indices, value, offsets)[:, free_columns]))
+            continue
         if kind == "Symmetry":
             jacobian = np.vstack((jacobian, _symmetry_jacobian(current, geoms, indices, value, offsets)[:, free_columns]))
             continue
@@ -239,7 +359,7 @@ def _constraint_rank(entities, geoms, constraints, solved, types):
         length = float(np.linalg.norm(current[axis][2:] - current[axis][:2]))
         # An invertible center/direction basis separates short-axis translation from rotation.
         jacobian[:, columns[:2]], jacobian[:, columns[2:]] = start + end, (end - start) * length / 2
-    if any(kind in ("PointOnLine", "Symmetry") for _, kind, _ in constraints):
+    if any(kind in ("PointOnLine", "Symmetry", "Offset", "Translation", "Rotation") for _, kind, _ in constraints):
         # Balance tiny-line derivatives so independent unit constraints remain visible to SVD.
         norms = np.linalg.norm(jacobian, axis=1, keepdims=True)
         jacobian /= np.where(norms > 0, norms, 1)
@@ -248,6 +368,49 @@ def _constraint_rank(entities, geoms, constraints, solved, types):
     singular_values = np.linalg.svd(jacobian, compute_uv=False)
     rank = len(fixed_columns) + int(np.count_nonzero(singular_values > max(1e-7, (singular_values[0] if len(singular_values) else 0) * 1e-7)))
     return max(0, len(physical_columns) - rank), max(0, len(residual) - rank)
+
+
+def circular_arc_edge(center, radius, start, sweep):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Pnt
+
+    if (not all(math.isfinite(value) for value in (*center, radius, start, sweep))
+            or radius <= 0 or not 0 < abs(sweep) < 2 * math.pi):
+        raise ValueError("圆弧支撑和有向角区间无效")
+    sense = -1 if sweep < 0 else 1
+    # Put the periodic seam at the authored start; reversed shared arcs must retain one connected boundary.
+    axis = gp_Dir(math.cos(start), math.sin(start), 0)
+    circle = gp_Circ(gp_Ax2(gp_Pnt(*center, 0), gp_Dir(0, 0, sense), axis), radius)
+    builder = BRepBuilderAPI_MakeEdge(circle, 0, abs(sweep))
+    if not builder.IsDone():
+        raise ValueError("圆弧的真实 B-rep 创建失败")
+    edge = cq.Edge(builder.Edge())
+    if not edge.isValid():
+        raise ValueError("圆弧的真实 B-rep 无效")
+    return edge
+
+
+def _arc_through_parameter(item):
+    geometry = arc_parameters(item.start, item.through, item.end, item.support_circle.model_dump())
+    if geometry is None:
+        raise ValueError("圆弧的实际支撑和有向见证无效")
+    angle = math.atan2(item.through[1] - geometry["center"][1], item.through[0] - geometry["center"][0])
+    offset = ((angle - geometry["start"]) if geometry["sweep"] > 0 else
+              (geometry["start"] - angle)) % (2 * math.pi)
+    return offset / abs(geometry["sweep"])
+
+
+def _arc_point_at(edge, fraction):
+    curve = edge._geomAdaptor()
+    return cq.Vector(curve.Value(curve.FirstParameter() + fraction * (curve.LastParameter() - curve.FirstParameter())))
+
+
+def _verify_arc_points(edge, expected, through_parameter):
+    actual = (_arc_point_at(edge, 0), _arc_point_at(edge, through_parameter), _arc_point_at(edge, 1),
+              edge.startPoint(), edge.endPoint())
+    if any(not math.isfinite(error := math.dist(point.toTuple(), (*target, 0))) or error > 1e-9
+           for point, target in zip(actual, (*expected, expected[0], expected[2]))):
+        raise ValueError("圆弧的真实内核端点和方向见证精度无法满足 1e-9 mm")
 
 
 def _entity_from_edge(item, edge):
@@ -259,9 +422,20 @@ def _entity_from_edge(item, edge):
     elif item.type == "line":
         data.update(start=xy(edge.startPoint()), end=xy(edge.endPoint()))
     elif item.type == "arc":
-        data.update(start=xy(edge.startPoint()), through=xy(edge.positionAt(0.5)), end=xy(edge.endPoint()))
-    else:
+        through_parameter = _arc_through_parameter(item)
+        data.update(start=xy(edge.startPoint()), through=xy(_arc_point_at(edge, through_parameter)), end=xy(edge.endPoint()),
+                    support_circle={"center_mm": xy(edge.arcCenter()), "radius_mm": float(edge.radius())})
+    elif item.type == "circle":
         data.update(center=xy(edge.arcCenter()), radius=float(edge.radius()))
+    elif item.type == "ellipse":
+        from OCP.BRepAdaptor import BRepAdaptor_Curve
+        ellipse = BRepAdaptor_Curve(edge.wrapped).Ellipse()
+        axis = ellipse.XAxis().Direction()
+        location = ellipse.Location()
+        data.update(center=[float(location.X()), float(location.Y())], major_radius=float(ellipse.MajorRadius()),
+                    minor_radius=float(ellipse.MinorRadius()), rotation_degrees=math.degrees(math.atan2(axis.Y(), axis.X())))
+    elif item.type == "spline":
+        return data
     return type(item).model_validate(data).model_dump()
 
 
@@ -339,13 +513,21 @@ def _reference_dimensions(sketch, edges):
     return result
 
 
-def solve_sketch(sketch, return_wires=False, return_entity_edges=False):
+def solve_sketch(sketch, return_wires=False, return_entity_edges=False, *, resolved_projection_ids=None):
+    if resolved_projection_ids is None:
+        from .sketch_projection import ResolvedProjectionSketch
+        if isinstance(sketch, ResolvedProjectionSketch):
+            resolved_projection_ids = sketch.projection_entity_ids
     if isinstance(sketch, dict):
         from .domain import Sketch
         sketch = Sketch.model_validate(sketch)
     rows = {entity.entity_id: i for i, entity in enumerate(sketch.entities)}
     driving_constraints = [item for item in sketch.constraints if item.driving]
     has_symmetry = any(item.kind == "symmetry" for item in driving_constraints)
+    has_offset = any(item.kind == "offset" for item in driving_constraints)
+    has_pattern = any(item.kind in ("linear_pattern", "circular_pattern", "rectangular_pattern") for item in driving_constraints)
+    projected_ids = {entity_id for item in driving_constraints if item.kind in ("model_projection", "model_section") for entity_id in item.entity_ids}
+    has_projection = bool(projected_ids)
     entities, geoms = [], []
     try:
         for item in sketch.entities:
@@ -354,15 +536,48 @@ def solve_sketch(sketch, return_wires=False, return_entity_edges=False):
             elif item.type == "line":
                 values, geom = (*item.start, *item.end), "LINE"
             elif item.type == "arc":
-                values, geom = _arc_dof(cq.Edge.makeThreePointArc(
-                    cq.Vector(*item.start, 0), cq.Vector(*item.through, 0), cq.Vector(*item.end, 0))), "CIRCLE"
-            else:
+                geometry = arc_parameters(item.start, item.through, item.end, item.support_circle.model_dump())
+                if geometry is None:
+                    raise ValueError("圆弧的实际支撑和有向见证无效")
+                values, geom = (*geometry["center"], geometry["radius"], math.pi / 2 - geometry["start"],
+                                -geometry["sweep"]), "CIRCLE"
+                edge = circular_arc_edge(values[:2], values[2], math.pi / 2 - values[3], -values[4])
+                _verify_arc_points(edge, (item.start, item.through, item.end), _arc_through_parameter(item))
+            elif item.type == "circle":
                 values, geom = (*item.center, item.radius, 0.0, 2 * math.pi), "CIRCLE"
+            else:
+                if item.type == "ellipse":
+                    values, geom = (*item.center, item.major_radius, item.minor_radius,
+                                    math.radians(item.rotation_degrees)), "ELLIPSE"
+                else:
+                    values, geom = np.asarray(item.control_points, dtype=float).reshape(-1), "PERIODIC_SPLINE"
             entities.append(values)
             geoms.append(geom)
 
+        if has_projection and projected_ids != set(resolved_projection_ids or ()):
+            raise ValueError("关联投影尚未从实际上游几何解析")
+
         constraints = []
         for item in driving_constraints:
+            if item.kind in ("model_projection", "model_section"):
+                constraints.extend(((rows[entity_id], None), "Fixed", None) for entity_id in item.entity_ids)
+                continue
+            if item.kind in ("linear_pattern", "circular_pattern", "rectangular_pattern"):
+                count = item.pattern.source_count
+                for group in range(1, len(item.entity_ids) // count):
+                    if item.kind == "linear_pattern":
+                        kind, value = "Translation", np.asarray(item.pattern.step_mm) * group
+                    elif item.kind == "rectangular_pattern":
+                        columns = item.pattern.column_count
+                        kind, value = "Translation", np.asarray((group % columns * item.pattern.step_mm[0],
+                                                                 group // columns * item.pattern.step_mm[1]))
+                    else:
+                        angle = math.radians(group * item.pattern.step_degrees)
+                        rotation = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
+                        kind, value = "Rotation", (np.asarray(item.pattern.center_mm), rotation, angle)
+                    for slot in range(count):
+                        constraints.append(((rows[item.entity_ids[slot]], rows[item.entity_ids[group * count + slot]]), kind, value))
+                continue
             value = item.value
             if item.kind == "angle" or item.kind == "arc_angle":
                 value = math.radians(value)
@@ -378,14 +593,19 @@ def solve_sketch(sketch, return_wires=False, return_entity_edges=False):
             kind = {"fixed_point": "FixedPoint", "coincident": "Coincident", "arc_angle": "ArcAngle",
                     "point_on_line": "PointOnLine", "horizontal_distance": "HorizontalDistance",
                     "vertical_distance": "VerticalDistance"}.get(item.kind, item.kind.title())
+            if item.kind == "tangent" and any(sketch.entities[index].type == "circle" for index in indices):
+                value = _circle_tangent_branch(*(np.asarray(entities[index]) for index in indices))
             if item.kind in ("parallel", "perpendicular"):
                 a, b = (np.asarray(entities[index]) for index in indices)
                 da, db = a[2:] - a[:2], b[2:] - b[:2]
                 value = (0 if np.dot(da, db) >= 0 else math.pi) if item.kind == "parallel" else math.copysign(math.pi / 2, da[0] * db[1] - da[1] * db[0])
             constraints.append((indices, kind, value))
 
-        if any(item.type == "point" for item in sketch.entities) or any(item.kind in ("horizontal", "vertical", "parallel", "perpendicular", "equal", "tangent", "concentric", "diameter",
-                                                                                 "horizontal_distance", "vertical_distance", "symmetry") or
+        has_fixed_geometry = any(item.type in ("ellipse", "spline") for item in sketch.entities)
+        if has_fixed_geometry and not driving_constraints:
+            solved, status = [np.asarray(entity, dtype=float) for entity in entities], {"cost": 0.0, "status": 1}
+        elif has_projection or has_fixed_geometry or any(item.type == "point" for item in sketch.entities) or any(item.kind in ("horizontal", "vertical", "parallel", "perpendicular", "equal", "tangent", "concentric", "diameter",
+                                                                                 "horizontal_distance", "vertical_distance", "symmetry", "offset", "linear_pattern", "circular_pattern", "rectangular_pattern") or
                item.kind == "length" and sketch.entities[rows[item.entity_ids[0]]].type == "circle" for item in driving_constraints):
             from scipy.optimize import least_squares
             initial = [np.asarray(entity, dtype=float) for entity in entities]
@@ -396,9 +616,11 @@ def solve_sketch(sketch, return_wires=False, return_entity_edges=False):
             for offset, item, geom in zip(offsets, sketch.entities, geoms):
                 if geom == "CIRCLE":
                     lower[offset + 2] = 1e-9
+                if item.type == "ellipse":
+                    lower[offset + 2:offset + 4] = 1e-9
                 if item.type == "arc":
                     lower[offset + 4], upper[offset + 4] = -2 * math.pi + 1e-9, 2 * math.pi - 1e-9
-            if has_symmetry:
+            if has_symmetry or has_offset or has_pattern or has_projection:
                 fixed = {indices[0] for indices, kind, _ in constraints if kind == "Fixed"}
                 columns = [column for i, item in enumerate(sketch.entities) if i not in fixed
                            for column in range(offsets[i], offsets[i + 1])
@@ -428,7 +650,7 @@ def solve_sketch(sketch, return_wires=False, return_entity_edges=False):
                 def jacobian(free):
                     current = coordinates(free)
                     values = [current[start:end] for start, end in zip(offsets, offsets[1:])]
-                    other = [constraint for constraint in constraints if constraint[1] != "Symmetry"]
+                    other = [constraint for constraint in constraints if constraint[1] not in ("Symmetry", "Offset", "Translation", "Rotation")]
                     numeric = np.empty((len(_residuals(current, entities, physical_geoms, other, initial)), len(columns)))
                     for column in range(len(columns)):
                         step = 1e-6 * max(1., abs(free[column]))
@@ -439,8 +661,11 @@ def solve_sketch(sketch, return_wires=False, return_entity_edges=False):
                                               - _residuals(coordinates(minus), entities, physical_geoms, other, initial)) / (2 * step)
                     blocks, cursor = [], 0
                     for indices, kind, value in constraints:
-                        if kind == "Symmetry":
-                            rows = _symmetry_jacobian(values, physical_geoms, indices, value, offsets)
+                        if kind in ("Symmetry", "Offset", "Translation", "Rotation"):
+                            rows = (_symmetry_jacobian(values, physical_geoms, indices, value, offsets) if kind == "Symmetry" else
+                                    _offset_jacobian(values, physical_geoms, indices, value, offsets) if kind == "Offset" else
+                                    _translation_jacobian(values, physical_geoms, indices, offsets) if kind == "Translation" else
+                                    _rotation_jacobian(values, physical_geoms, indices, value, offsets))
                             for axis, length in axis_lengths.items():
                                 offset = offsets[axis]
                                 start, end = rows[:, offset:offset + 2].copy(), rows[:, offset + 2:offset + 4].copy()
@@ -471,29 +696,68 @@ def solve_sketch(sketch, return_wires=False, return_entity_edges=False):
             solver = SketchConstraintSolver(entities, constraints, geoms)
             solved, status = solver.solve()
         cost = float(status["cost"])
-        if not math.isfinite(cost) or cost > 1e-8 or status["status"] < 0:
+        tangent_arc_invalid = any(kind == "Tangent" and value is not None
+                                  and not _tangent_arc_contains(solved, [item.type for item in sketch.entities], indices, value)
+                                  for indices, kind, value in constraints)
+        if tangent_arc_invalid or not math.isfinite(cost) or cost > 1e-8 or status["status"] < 0:
             report = {"sketch_id": sketch.sketch_id, "plane": sketch.plane, "origin": sketch.origin,
                       "status": "contradictory", "degrees_of_freedom": 0,
                       "entity_count": len(entities), "constraint_count": len(sketch.constraints), "wire_count": 0,
                       "reference_dimensions": [],
-                      "closed_wire_count": 0, "diagnostics": [f"约束无法同时满足（残差 {cost:.6g}）；请检查尺寸或删除冲突约束。"]}
+                      "closed_wire_count": 0, "diagnostics": ["圆弧范围不包含整圆相切点；请调整圆弧或圆心位置。" if tangent_arc_invalid
+                                                                    else f"约束无法同时满足（残差 {cost:.6g}）；请检查尺寸或删除冲突约束。"]}
             if return_entity_edges:
                 return report, [], {}
             return (report, []) if return_wires else report
+
+        short_line_dimensions = {indices[0] for indices, kind, value in constraints
+                                 if kind == "Length" and geoms[indices[0]] == "LINE" and value <= 1e-9}
+        for indices, kind, value in constraints:
+            if kind in ("Translation", "Rotation") and geoms[indices[0]] == "LINE" and (
+                any(index in short_line_dimensions or np.linalg.norm(solved[index][2:] - solved[index][:2]) <= 1e-9 for index in indices)
+            ):
+                raise ValueError("阵列源直线及副本长度必须大于 1e-9 mm")
+            if kind == "Offset" and geoms[indices[0]] == "CIRCLE" and (
+                solved[indices[0]][2] + value <= 1e-9 or solved[indices[1]][2] <= 1e-9
+            ):
+                raise ValueError("偏移后的半径必须大于 1e-9 mm")
 
         solved_edges, entity_edges = [], {}
         for item, values in zip(sketch.entities, solved):
             if item.type == "point":
                 edge = cq.Vertex.makeVertex(values[0], values[1], 0)
             elif item.type == "line":
-                edge = (_short_line_edge(values) if has_symmetry and np.linalg.norm(values[2:] - values[:2]) < 1e-7 else
+                edge = (_short_line_edge(values) if (has_symmetry or has_offset or has_pattern) and np.linalg.norm(values[2:] - values[:2]) < 1e-7 else
                         cq.Edge.makeLine(cq.Vector(values[0], values[1], 0), cq.Vector(values[2], values[3], 0)))
+                if item.entity_id in projected_ids:
+                    expected = (item.start, item.end)
+                    actual = (edge.startPoint().toTuple()[:2], edge.endPoint().toTuple()[:2])
+                    if any(math.dist(point, target) > 1e-9 for point, target in zip(actual, expected)):
+                        raise ValueError("实际投影直线端点超出 1e-9 mm 精度预算")
             elif item.type == "arc":
                 if not 0 < abs(values[4]) < 2 * math.pi:
                     raise ValueError("三点圆弧不能为零角或达到一周；完整圆请使用圆实体")
-                edge = cq.Edge.makeThreePointArc(cq.Vector(*arc_first(values), 0), cq.Vector(*arc_point(values, 0.5), 0), cq.Vector(*arc_last(values), 0))
-            else:
+                edge = circular_arc_edge(values[:2], values[2], math.pi / 2 - values[3], -values[4])
+                through_parameter = _arc_through_parameter(item)
+                _verify_arc_points(edge, [_point(np.asarray(values), "CIRCLE", parameter)
+                                          for parameter in (0, through_parameter, 1)], through_parameter)
+                if item.entity_id in projected_ids:
+                    _verify_arc_points(edge, [item.start, item.through, item.end], 0.5)
+                    if (math.dist(edge.arcCenter().toTuple(), (*item.support_circle.center_mm, 0)) > 1e-9
+                            or abs(edge.radius() - item.support_circle.radius_mm) > 1e-9):
+                        raise ValueError("实际投影圆弧支撑超出 1e-9 mm 精度预算")
+            elif item.type == "circle":
                 edge = cq.Edge.makeCircle(values[2], cq.Vector(values[0], values[1], 0), cq.Vector(0, 0, 1))
+                if item.entity_id in projected_ids and (not edge.IsClosed()
+                        or abs(edge._geomAdaptor().LastParameter() - edge._geomAdaptor().FirstParameter() - math.tau) > 1e-12
+                        or math.dist(edge.arcCenter().toTuple(), (*item.center, 0)) > 1e-9
+                        or abs(edge.radius() - item.radius) > 1e-9):
+                    raise ValueError("实际投影圆支撑超出 1e-9 mm 精度预算")
+            elif item.type == "ellipse":
+                axis = cq.Vector(math.cos(values[4]), math.sin(values[4]), 0)
+                edge = cq.Edge.makeEllipse(values[2], values[3], cq.Vector(values[0], values[1], 0), cq.Vector(0, 0, 1), axis)
+            else:
+                edge = cq.Edge.makeSpline([cq.Vector(*point, 0) for point in values.reshape(-1, 2)], periodic=True)
             _entity_from_edge(item, edge)
             entity_edges[item.entity_id] = edge
             if not item.construction:
@@ -530,6 +794,12 @@ def solve_sketch(sketch, return_wires=False, return_entity_edges=False):
 
 
 def preview_sketch(payload):
+    if payload.get("project") is not None and (payload.get("projection_request") is not None
+        or payload.get("section_request") is not None or any(
+        item.get("kind") in ("model_projection", "model_section") for item in payload["sketch"].get("constraints", [])
+    )):
+        from .sketch_projection import preview_projected_sketch
+        return preview_projected_sketch(payload)
     from .domain import Sketch, SketchSolveReport
     sketch = Sketch.model_validate(payload["sketch"])
     report, _, edges = solve_sketch(sketch, return_entity_edges=True)
@@ -542,6 +812,12 @@ def preview_sketch(payload):
 
 
 if __name__ == "__main__":
+    import hmac
     import json
     import sys
-    print(json.dumps(preview_sketch(json.load(sys.stdin)), allow_nan=False))
+    payload = json.load(sys.stdin)
+    result = preview_sketch(payload)
+    if payload.get("_response_key") is not None:
+        signed = json.dumps(result, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        result["_response_mac"] = hmac.digest(bytes.fromhex(payload["_response_key"]), signed, "sha256").hex()
+    print(json.dumps(result, allow_nan=False))

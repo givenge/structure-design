@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import math
 
 import cadquery as cq
@@ -144,8 +145,8 @@ def test_point_touching_d_profiles_reject_empty_cut_without_advancing_revision(t
     entities = []
     for index, (start, end) in enumerate(((30, 90), (90, 150))):
         entities.extend([
-            {"entity_id": f"arc-{index}", "type": "arc", "start": point(start),
-             "through": point((start + end) / 2), "end": point(end)},
+            authored_arc({"entity_id": f"arc-{index}", "type": "arc", "start": point(start),
+             "through": point((start + end) / 2), "end": point(end)}),
             {"entity_id": f"chord-{index}", "type": "line", "start": point(end), "end": point(start)},
         ])
     sketch = {"sketch_id": "point-touching-d-profiles", "name": "端点相接的双 D 轮廓",
@@ -153,9 +154,25 @@ def test_point_touching_d_profiles_reject_empty_cut_without_advancing_revision(t
               "constraints": [{"constraint_id": f"fixed-{item['entity_id']}", "kind": "fixed",
                                "entity_ids": [item["entity_id"]]} for item in entities]}
     report, wires = solve_sketch(sketch, return_wires=True)
-    assert report["closed_wire_count"] == len(wires) == 1, report
-    cutter = cq.Solid.extrudeLinear(wires[0], [], cq.Vector(0, 0, -5))
-    assert cutter.Volume() <= 1e-6
+    assert report["closed_wire_count"] == len(wires) == 2, report
+    independent = [cq.Solid.makeCylinder(3, 5, cq.Vector(0, 0, -5)).intersect(
+        cq.Solid.makeBox(20, 40, 5, cq.Vector(3 * math.cos(math.pi / 6), -20, -5)).rotate(
+            (0, 0, 0), (0, 0, 1), angle)) for angle in (60, 120)]
+    expected_volume = 5 * 9 / 2 * (math.pi / 3 - math.sin(math.pi / 3))
+    for reference in independent:
+        assert reference.isValid() and len(reference.Solids()) == 1
+        assert reference.Volume() == pytest.approx(expected_volume, abs=1e-9)
+    matches = set()
+    for wire in wires:
+        assert wire.isValid() and wire.IsClosed()
+        cutter = cq.Solid.extrudeLinear(wire, [], cq.Vector(0, 0, -5))
+        assert cutter.isValid() and len(cutter.Solids()) == 1
+        assert cutter.Volume() == pytest.approx(expected_volume, abs=1e-9)
+        matching = [index for index, reference in enumerate(independent)
+                    if cutter.cut(reference).Volume() < 1e-6 and reference.cut(cutter).Volume() < 1e-6]
+        assert len(matching) == 1
+        matches.update(matching)
+    assert matches == {0, 1}
 
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
@@ -165,7 +182,7 @@ def test_point_touching_d_profiles_reject_empty_cut_without_advancing_revision(t
         assert created_sketch.status_code == 200, created_sketch.text
         project = created_sketch.json()["project"]
         assert project["current_version"] == 2
-        assert project["geometry"]["sketch_reports"][-1]["closed_wire_count"] == 1
+        assert project["geometry"]["sketch_reports"][-1]["closed_wire_count"] == 2
 
         step_path = client.app.state.service.store.artifact_dir(project["id"], 2) / "model.step"
         step_before = step_path.read_bytes()

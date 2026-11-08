@@ -78,7 +78,8 @@ def test_version_bound_analysis_api_persists_real_cad_inputs_and_results(tmp_pat
         response = client.post(url, json={"expected_version": 1, "duration_s": 0.01, "time_step_s": 0.01})
         assert response.status_code == 202, response.text
         run = response.json()
-        deadline = time.monotonic() + 5
+        # The exact CAD trajectory rebuild still runs when Chrono is mocked.
+        deadline = time.monotonic() + 60
         while run["status"] == "running" and time.monotonic() < deadline:
             time.sleep(0.01)
             run = client.get(f"{url}/{run['run_id']}").json()

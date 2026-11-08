@@ -1,3 +1,4 @@
+import { authorSketchArc } from "./sketchGeometry";
 import { describe, expect, it } from "vitest";
 import { sketchSchema } from "./schema";
 import { entityPoint } from "./sketchGeometry";
@@ -10,7 +11,7 @@ const sketch = () => ({
   entities: [
     { entity_id: "point", type: "point", position: [8, 5], construction: true },
     { entity_id: "line", type: "line", start: [1, 2], end: [7, 10], construction: true },
-    { entity_id: "arc", type: "arc", start: [5, 0], through: [0, 5], end: [-5, 0], construction: true },
+    authorSketchArc({ entity_id: "arc", type: "arc", start: [5, 0], through: [0, 5], end: [-5, 0], construction: true }),
     { entity_id: "circle", type: "circle", center: [0, 0], radius: 5, construction: true },
   ], constraints: [], created_at: "2026-11-04T00:00:00Z", modified_at: "2026-11-04T00:00:00Z",
 });

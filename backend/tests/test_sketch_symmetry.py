@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import copy
 import math
 
@@ -74,7 +75,7 @@ def test_axis_symmetry_uses_the_infinite_axis_even_when_short_or_far(translation
 @pytest.mark.parametrize("reverse", [False, True])
 def test_symmetry_uses_actual_line_and_directed_arc_parameters(kind, position, reverse):
     entity = ({"entity_id": "curve", "type": "line", "start": [10, 4], "end": [2, 8]} if kind == "line" else
-              {"entity_id": "curve", "type": "arc", "start": [10, 0], "through": [15 if kind == "upper" else 5, 5], "end": [10, 10]})
+              authored_arc({"entity_id": "curve", "type": "arc", "start": [10, 0], "through": [15 if kind == "upper" else 5, 5], "end": [10, 10]}))
     edge = (cq.Edge.makeLine(cq.Vector(*entity["start"], 0), cq.Vector(*entity["end"], 0)) if kind == "line" else
             cq.Edge.makeThreePointArc(*[cq.Vector(*entity[key], 0) for key in ("start", "through", "end")]))
     ids, positions = (["p", "curve", "c"], [.91, position]) if reverse else (["curve", "p", "c"], [position, .91])
@@ -115,7 +116,7 @@ def test_two_anchors_on_one_curve_share_physical_dofs(curve_type, positions, bas
         entity = {"entity_id": "curve", "type": "line", "start": [-5, 0], "end": [5, 0], "construction": True}
         center = [0, 0]
     else:
-        entity = {"entity_id": "curve", "type": "arc", "start": [-5, 0], "through": [0, 5], "end": [5, 0], "construction": True}
+        entity = authored_arc({"entity_id": "curve", "type": "arc", "start": [-5, 0], "through": [0, 5], "end": [5, 0], "construction": True})
         center = [0, 0 if positions == (0, 1) else 5 / math.sqrt(2)]
     basis = ({"entity_id": "basis", "type": "point", "position": center} if basis_type == "point" else
              {"entity_id": "basis", "type": "line", "start": [0, -2], "end": [0, 8], "construction": True})
@@ -274,7 +275,7 @@ def test_symmetry_rejects_illegal_roles_values_and_parameter_payloads(arguments)
 def test_third_symmetry_role_cannot_be_a_circular_entity(kind):
     sketch = center_points()
     sketch["entities"][1] = ({"entity_id": "c", "type": "circle", "center": [1, 2], "radius": 5} if kind == "circle" else
-                              {"entity_id": "c", "type": "arc", "start": [1, 0], "through": [6, 5], "end": [1, 10]})
+                              authored_arc({"entity_id": "c", "type": "arc", "start": [1, 0], "through": [6, 5], "end": [1, 10]}))
     with pytest.raises(ValidationError):
         Sketch.model_validate(sketch)
 

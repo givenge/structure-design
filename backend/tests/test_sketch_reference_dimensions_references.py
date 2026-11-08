@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import copy
 import json
 import math
@@ -87,8 +88,8 @@ def test_all_nine_reference_kinds_use_actual_line_arc_and_circle_geometry(tmp_pa
         login(client)
         project, url = blank_project(client)
         line = {"entity_id": "line", "type": "line", "start": [0, 0], "end": [3, 4], "construction": True}
-        arc = {"entity_id": "arc", "type": "arc", "start": [5, 0], "through": [0, 5 * direction],
-               "end": [-5, 0], "construction": True}
+        arc = authored_arc({"entity_id": "arc", "type": "arc", "start": [5, 0], "through": [0, 5 * direction],
+               "end": [-5, 0], "construction": True})
         circle = {"entity_id": "circle", "type": "circle", "center": [12, 8], "radius": 3, "construction": True}
         vertical = {"entity_id": "vertical", "type": "line", "start": [-2, 3], "end": [-2, 9], "construction": True}
         sketch = {"sketch_id": "actual-reference-primitives", "name": "同版真实几何量测",

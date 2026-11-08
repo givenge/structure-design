@@ -1,3 +1,4 @@
+import { authorSketchArc } from "../src/sketchGeometry";
 import { expect, test, type Page } from "@playwright/test";
 import { readFile, writeFile } from "node:fs/promises";
 import { parseProject, sketchPreviewSchema, type Project, type SketchPreview } from "../src/schema";
@@ -248,9 +249,9 @@ test("arc symmetry moves the actual tangent stadium with independent radii and k
   const ctx = await begin(page, "P9.5 对称相切槽形验收");
   const sketch = { sketch_id: "symmetry-stadium", name: "中心对称相切槽形", plane: "XY", origin: [0, 0, 0], entities: [
     { entity_id: "bottom", type: "line", start: [-10, -5], end: [10, -5], construction: false },
-    { entity_id: "right", type: "arc", start: [10, -5], through: [15, 0], end: [10, 5], construction: false },
+    authorSketchArc({ entity_id: "right", type: "arc", start: [10, -5], through: [15, 0], end: [10, 5], construction: false }),
     { entity_id: "top", type: "line", start: [10, 5], end: [-10, 5], construction: false },
-    { entity_id: "left", type: "arc", start: [-10, 5], through: [-15, 0], end: [-10, -5], construction: false },
+    authorSketchArc({ entity_id: "left", type: "arc", start: [-10, 5], through: [-15, 0], end: [-10, -5], construction: false }),
     { entity_id: "center", type: "point", position: [0, 0], construction: true },
   ], constraints: [
     { constraint_id: "fixed-center", kind: "fixed", entity_ids: ["center"], value: null, positions: null },

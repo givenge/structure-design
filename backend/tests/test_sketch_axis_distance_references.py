@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import copy
 import cadquery as cq
 import pytest
@@ -129,8 +130,8 @@ def test_line_arc_signed_endpoints_and_directed_internal_parameters(tmp_path, di
         store = client.app.state.service.store
         snapshot, versions = store.load_raw(project["id"]), store.versions(project["id"])
         for positions in ((0.25, 0.5), (1, 0), (0, 1)):
-            entities = [{"entity_id": "arc", "type": "arc", "start": [9, 3],
-                         "through": [4, 3 + direction * 5], "end": [-1, 3], "construction": True},
+            entities = [authored_arc({"entity_id": "arc", "type": "arc", "start": [9, 3],
+                         "through": [4, 3 + direction * 5], "end": [-1, 3], "construction": True}),
                         {"entity_id": "line", "type": "line", "start": [2, -3], "end": [10, 5], "construction": True}]
             a, b = actual_point(entities[1], positions[0]), actual_point(entities[0], positions[1])
             if positions == (0.25, 0.5):

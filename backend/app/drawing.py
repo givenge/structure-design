@@ -12,6 +12,8 @@ from io import BytesIO
 from pathlib import Path
 
 import cadquery as cq
+from . import topology
+from .topology import precise_planar_ellipses
 import matplotlib
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
 
@@ -50,7 +52,7 @@ SKETCH_DIMENSION_LABELS = {
     "length": "线长", "distance": "间距", "radius": "半径", "angle": "夹角",
     "horizontal_distance": "水平距离 ΔX", "vertical_distance": "竖直距离 ΔY",
     "orientation": "方向角", "arc_angle": "圆弧角", "diameter": "直径", "concentric": "同心",
-    "symmetry": "两锚点对称",
+    "symmetry": "两锚点对称", "model_projection": "关联模型投影", "model_section": "关联模型交线",
 }
 
 
@@ -337,6 +339,9 @@ def _drawing_schedules(project):
                     else "曲线参数" if kind == "fixed_point" else "mm")
             label = f"{sketch_names[sketch['sketch_id']]} · {SKETCH_DIMENSION_LABELS.get(kind, kind)} · {','.join(constraint['entity_ids'])}"
             displayed = f"{value:g} {unit}" if value is not None else "关系约束"
+            if kind in ("model_projection", "model_section"):
+                source = constraint.get("projection_source") or constraint["section_source"]
+                displayed = f"根特征输出 · {source['source_feature_id']}"
             if not constraint.get("driving", True):
                 measured = [item for item in measurements if item.get("constraint_id") == constraint["constraint_id"]]
                 value = measured[0].get("value") if len(measured) == 1 and measured[0].get("kind") == kind else None
@@ -779,7 +784,7 @@ _STEP_SPAN_PARAMETERS = {
 
 def _step_solid_matches_part(solid, part):
     if part.get("solid_count") != 1 or not math.isclose(
-            solid.Volume(), part.get("volume_mm3", -1), rel_tol=1e-7, abs_tol=1e-4):
+            topology.volume(solid), part.get("volume_mm3", -1), rel_tol=1e-7, abs_tol=1e-4):
         return False
     box = solid.BoundingBox()
     actual = {"min": (box.xmin, box.ymin, box.zmin), "max": (box.xmax, box.ymax, box.zmax)}
@@ -831,7 +836,7 @@ def _pocket_bottom_face(solid, expected, parameters):
         if (box.zmax - box.zmin <= 1e-4
                 and all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
                         for a, b in zip(actual, expected))
-                and math.isclose(face.Area(), expected_area, rel_tol=1e-7, abs_tol=1e-4)):
+                and math.isclose(topology.area(face), expected_area, rel_tol=1e-7, abs_tol=1e-4)):
             matches.append(face)
     return matches[0] if len(matches) == 1 else None
 
@@ -863,7 +868,7 @@ def _pocket_corner_faces(solid, local_bbox, parameters, transform):
                         or abs(abs(axis.Direction().Z()) - 1) > 1e-7
                         or not math.isclose(location.X(), world_x, rel_tol=0, abs_tol=1e-4)
                         or not math.isclose(location.Y(), world_y, rel_tol=0, abs_tol=1e-4)
-                        or not math.isclose(face.Area(), math.pi * radius * parameters["depth"] / 2,
+                        or not math.isclose(topology.area(face), math.pi * radius * parameters["depth"] / 2,
                                             rel_tol=1e-7, abs_tol=1e-4)):
                     continue
             except Exception:
@@ -924,7 +929,7 @@ def _counterbore_cylinder_face(solid, local_bbox, parameters, parameter, transfo
         actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
         if (all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
                 for a, b in zip(actual, expected))
-                and math.isclose(face.Area(), 2 * math.pi * radius * height,
+                and math.isclose(topology.area(face), 2 * math.pi * radius * height,
                                  rel_tol=1e-7, abs_tol=1e-4)):
             matches.append(face)
     return matches[0] if len(matches) == 1 else None
@@ -948,7 +953,7 @@ def _sheet_cutout_faces(solid, parameters, thickness):
                         or not math.isclose(location.Y(), y, rel_tol=0, abs_tol=1e-4)
                         or not math.isclose(box.zmin, 0, rel_tol=0, abs_tol=1e-4)
                         or not math.isclose(box.zmax, thickness, rel_tol=1e-7, abs_tol=1e-4)
-                        or not math.isclose(face.Area(), 2 * math.pi * radius * thickness,
+                        or not math.isclose(topology.area(face), 2 * math.pi * radius * thickness,
                                             rel_tol=1e-7, abs_tol=1e-4)):
                     continue
             except Exception:
@@ -984,7 +989,7 @@ def _sheet_cutout_faces(solid, parameters, thickness):
                 box = face.BoundingBox()
                 actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
                 if (abs(abs(normal[normal_axis]) - 1) > 1e-7
-                        or not math.isclose(face.Area(), area, rel_tol=1e-7, abs_tol=1e-4)
+                        or not math.isclose(topology.area(face), area, rel_tol=1e-7, abs_tol=1e-4)
                         or not all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
                                    for a, b in zip(actual, expected))):
                     continue
@@ -1020,7 +1025,7 @@ def _sheet_cutout_faces(solid, parameters, thickness):
                             or not math.isclose(location.Y(), center_y, rel_tol=0, abs_tol=1e-4)
                             or not math.isclose(box.zmin, 0, rel_tol=0, abs_tol=1e-4)
                             or not math.isclose(box.zmax, thickness, rel_tol=1e-7, abs_tol=1e-4)
-                            or not math.isclose(face.Area(), math.pi * radius * thickness / 2,
+                            or not math.isclose(topology.area(face), math.pi * radius * thickness / 2,
                                                 rel_tol=1e-7, abs_tol=1e-4)
                             or not all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
                                        for a, b in zip(actual, bounds))):
@@ -1061,7 +1066,7 @@ def _boss_diameter_cylinder_face(solid, parameters, shell, parameter):
                     or abs(abs(axis.Direction().Z()) - 1) > 1e-7
                     or not math.isclose(location.X(), parameters["x"], rel_tol=0, abs_tol=1e-4)
                     or not math.isclose(location.Y(), parameters["y"], rel_tol=0, abs_tol=1e-4)
-                    or not math.isclose(face.Area(), 2 * math.pi * radius * parameters["height"],
+                    or not math.isclose(topology.area(face), 2 * math.pi * radius * parameters["height"],
                                         rel_tol=1e-7, abs_tol=1e-4)):
                 continue
         except Exception:
@@ -1089,7 +1094,7 @@ def _rib_dimension_side_faces(solid, parameters, shell, parameter):
             try:
                 normal = face.normalAt().toTuple()
                 if abs(abs(normal[2]) - 1) > 1e-7 or not math.isclose(
-                        face.Area(), length * thickness, rel_tol=1e-7, abs_tol=1e-4):
+                        topology.area(face), length * thickness, rel_tol=1e-7, abs_tol=1e-4):
                     continue
             except Exception:
                 continue
@@ -1116,7 +1121,7 @@ def _rib_dimension_side_faces(solid, parameters, shell, parameter):
             try:
                 normal = face.normalAt().toTuple()
                 if abs(abs(normal[normal_axis]) - 1) > 1e-7 or not math.isclose(
-                        face.Area(), length * height, rel_tol=1e-7, abs_tol=1e-4):
+                        topology.area(face), length * height, rel_tol=1e-7, abs_tol=1e-4):
                     continue
             except Exception:
                 continue
@@ -1160,7 +1165,7 @@ def _opening_dimension_side_faces(solid, parameters, shell):
             try:
                 normal = face.normalAt().toTuple()
                 if abs(abs(normal[normal_axis]) - 1) > 1e-7 or not math.isclose(
-                        face.Area(), area, rel_tol=1e-7, abs_tol=1e-4):
+                        topology.area(face), area, rel_tol=1e-7, abs_tol=1e-4):
                     continue
             except Exception:
                 continue
@@ -1360,7 +1365,7 @@ def _shell_corner_radius_faces(solid, parameters):
                         or abs(abs(axis.Direction().Z()) - 1) > 1e-7
                         or not math.isclose(location.X(), center_x, rel_tol=0, abs_tol=1e-4)
                         or not math.isclose(location.Y(), center_y, rel_tol=0, abs_tol=1e-4)
-                        or not math.isclose(face.Area(), math.pi * radius * height / 2,
+                        or not math.isclose(topology.area(face), math.pi * radius * height / 2,
                                             rel_tol=1e-7, abs_tol=1e-4)):
                     continue
             except Exception:
@@ -1441,7 +1446,7 @@ def _sketch_hole_face(solid, feature, sketch, instance, instances):
             axis_direction = cylinder_axis.Direction().Coord()
             if (not math.isclose(cylinder.Radius(), radius, rel_tol=1e-7, abs_tol=1e-4)
                     or abs(abs(sum(a * b for a, b in zip(axis, axis_direction))) - 1) > 1e-7
-                    or not math.isclose(face.Area(), 2 * math.pi * radius * feature["parameters"]["length"],
+                    or not math.isclose(topology.area(face), 2 * math.pi * radius * feature["parameters"]["length"],
                                         rel_tol=1e-7, abs_tol=1e-4)):
                 continue
             offset = tuple(cylinder_axis.Location().Coord()[index] - center[index] for index in range(3))
@@ -1605,7 +1610,7 @@ def _sketch_arc_step_face(solid, feature, sketch, transform, geometry):
             location = axis.Location().Coord()
             if (not math.isclose(cylinder.Radius(), radius, rel_tol=1e-7, abs_tol=1e-4)
                     or abs(abs(sum(a * b for a, b in zip(world_axes[2], direction))) - 1) > 1e-7
-                    or not math.isclose(face.Area(), radius * abs(sweep) * feature["parameters"]["length"],
+                    or not math.isclose(topology.area(face), radius * abs(sweep) * feature["parameters"]["length"],
                                         rel_tol=1e-7, abs_tol=1e-4)):
                 continue
             offset = tuple(location[index] - center[index] for index in range(3))
@@ -1687,7 +1692,7 @@ def _sketch_multiwire_circle_radius_face(solid, feature, sketch, instance, insta
             axis_location = cylinder_axis.Location()
             if (not math.isclose(cylinder.Radius(), geometry[2], rel_tol=1e-7, abs_tol=1e-4)
                     or abs(sum(a * b for a, b in zip(axis_tuple, axis_direction))) < 1 - 1e-7
-                    or not math.isclose(face.Area(), 2 * math.pi * geometry[2] * abs(signed_length),
+                    or not math.isclose(topology.area(face), 2 * math.pi * geometry[2] * abs(signed_length),
                                         rel_tol=1e-7, abs_tol=1e-4)):
                 continue
             offset = (axis_location.X() - center.X(), axis_location.Y() - center.Y(),
@@ -1776,7 +1781,7 @@ def _sketch_arc_chord_side_faces(solid, feature, sketch, instance, instances):
         actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
         if (all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
                 for a, b in zip(actual, expected))
-                and math.isclose(face.Area(), chord_length * feature["parameters"]["length"],
+                and math.isclose(topology.area(face), chord_length * feature["parameters"]["length"],
                                  rel_tol=1e-7, abs_tol=1e-4)):
             faces.append(face)
     if len(faces) != 1:
@@ -2069,7 +2074,7 @@ def _sketch_profile_faces(solid, feature, sketch, transform, profile_edges):
             actual = (box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax)
             if (all(math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
                     for a, b in zip(actual, expected))
-                    and math.isclose(face.Area(), edge_length * feature["parameters"]["length"],
+                    and math.isclose(topology.area(face), edge_length * feature["parameters"]["length"],
                                      rel_tol=1e-7, abs_tol=1e-4)):
                 matches.append(face)
         if len(matches) != 1:
@@ -2201,7 +2206,7 @@ def _sketch_tilted_multiwire_line_face(solid, feature, sketch, instance, instanc
     expected_area = edge.Length() * abs(signed_length)
     matches = []
     for face in solid.Faces():
-        if face.geomType() != "PLANE" or not math.isclose(face.Area(), expected_area,
+        if face.geomType() != "PLANE" or not math.isclose(topology.area(face), expected_area,
                                                             rel_tol=1e-7, abs_tol=1e-4):
             continue
         try:
@@ -2260,7 +2265,7 @@ def _sketch_tilted_multiwire_curve_face(solid, feature, sketch, instance, instan
             axis_location = cylinder_axis.Location()
             if (not math.isclose(cylinder.Radius(), radius, rel_tol=1e-7, abs_tol=1e-4)
                     or abs(sum(a * b for a, b in zip(direction, axis_direction))) < 1 - 1e-7
-                    or not math.isclose(face.Area(), radius * abs(sweep * signed_length),
+                    or not math.isclose(topology.area(face), radius * abs(sweep * signed_length),
                                         rel_tol=1e-7, abs_tol=1e-4)):
                 continue
             offset = (axis_location.X() - center.X(), axis_location.Y() - center.Y(),
@@ -2720,20 +2725,16 @@ def _merge_cocircular_arc_edges(first, second):
     second_start, second_end = second.startPoint(), second.endPoint()
     if math.dist(first_end.toTuple(), second_start.toTuple()) <= 1e-6:
         arc_start, arc_sweep = start, sweep + other_sweep
-        endpoints = first_start.toTuple(), second_end.toTuple()
     elif math.dist(second_end.toTuple(), first_start.toTuple()) <= 1e-6:
         arc_start, arc_sweep = other_start, other_sweep + sweep
-        endpoints = second_start.toTuple(), first_end.toTuple()
     else:
         return None
     if abs(arc_sweep) > 2 * math.pi + 1e-5:
         return None
     if math.isclose(abs(arc_sweep), 2 * math.pi, rel_tol=0, abs_tol=1e-5):
         return cq.Edge.makeCircle(radius, cq.Vector(cx, cy, 0))
-    middle_angle = arc_start + arc_sweep / 2
-    through = cq.Vector(cx + radius * math.cos(middle_angle),
-                        cy + radius * math.sin(middle_angle), 0)
-    return cq.Edge.makeThreePointArc(cq.Vector(*endpoints[0]), through, cq.Vector(*endpoints[1]))
+    from .sketch_solver import circular_arc_edge
+    return circular_arc_edge((cx, cy), radius, arc_start, arc_sweep)
 
 
 def _sketch_wire_edges_with_merged_profile_curves(wire):
@@ -4702,6 +4703,7 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
     if not geometry.get("exact", {}).get("valid") or not bounds:
         raise ValueError("当前修订没有有效的精确 CAD 边界，无法生成工程图")
     shape = cq.importers.importStep(str(step_path)).val()
+    shape, _ = precise_planar_ellipses(shape)
     if shape.isNull() or not shape.isValid():
         raise ValueError("当前修订的 STEP 无法作为有效工程图来源")
     exact = geometry["exact"]
@@ -4709,10 +4711,12 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
     actual_bounds = {"min": (box.xmin, box.ymin, box.zmin),
                      "max": (box.xmax, box.ymax, box.zmax)}
     if (len(shape.Solids()) != exact.get("solid_count")
-            or not math.isclose(shape.Volume(), exact.get("volume_mm3", -1), rel_tol=1e-7, abs_tol=1e-4)
+            or not math.isclose(topology.volume(shape), exact.get("volume_mm3", -1), rel_tol=1e-7, abs_tol=1e-4)
             or any(not math.isclose(actual, expected, rel_tol=1e-7, abs_tol=1e-4)
                    for side in ("min", "max") for actual, expected in zip(actual_bounds[side], bounds[side]))):
         raise ValueError("当前修订的 STEP 与保存的实体数量、体积或边界不一致")
+    from .sketch_projection import resolve_drawing_projections
+    project = resolve_drawing_projections(project)
     font = _font()
     plt.rcParams["pdf.fonttype"] = 42
     min_xyz, max_xyz = bounds["min"], bounds["max"]

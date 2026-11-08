@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import copy
 import math
 
@@ -164,8 +165,8 @@ def test_mixed_anchors_use_actual_directed_parameters_and_circle_centers(tmp_pat
         store = client.app.state.service.store
         snapshot, versions = store.load_raw(project["id"]), store.versions(project["id"])
         shapes = [{"entity_id": "shape", "type": "line", "start": [2, -3], "end": [10, 5], "construction": True},
-                  *[{"entity_id": "shape", "type": "arc", "start": [9, 3], "through": [4, 3 + direction * 5],
-                     "end": [-1, 3], "construction": True} for direction in (1, -1)],
+                  *[authored_arc({"entity_id": "shape", "type": "arc", "start": [9, 3], "through": [4, 3 + direction * 5],
+                     "end": [-1, 3], "construction": True}) for direction in (1, -1)],
                   {"entity_id": "shape", "type": "circle", "center": [4, 3], "radius": 5, "construction": True}]
         for shape in shapes:
             for position in (0, 0.25, 0.5, 1):
@@ -195,8 +196,8 @@ def test_same_curve_two_distinct_parameters_keep_three_ordered_references_throug
         login(client)
         project, url = blank_project(client)
         shapes = [{"entity_id": "curve", "type": "line", "start": [-5, 0], "end": [5, 0], "construction": True},
-                  *[{"entity_id": "curve", "type": "arc", "start": [5, 0], "through": [0, direction * 5],
-                     "end": [-5, 0], "construction": True} for direction in (1, -1)]]
+                  *[authored_arc({"entity_id": "curve", "type": "arc", "start": [5, 0], "through": [0, direction * 5],
+                     "end": [-5, 0], "construction": True}) for direction in (1, -1)]]
         for shape in shapes:
             for positions in ((0, 1), (0.25, 0.75)):
                 a, b = [actual_point(shape, parameter) for parameter in positions]
@@ -266,6 +267,9 @@ def symmetric_profile(kind, length=20, size=10, center=(0, 0), reverse=False):
         for key in ("start", "through", "end"):
             if key in entity:
                 entity[key] = [entity[key][i] + offset[i] + center[i] for i in (0, 1)]
+        if entity["type"] == "arc":
+            entity["support_circle"]["center_mm"] = [
+                entity["support_circle"]["center_mm"][i] + offset[i] + center[i] for i in (0, 1)]
     sketch["entities"].append(point("center", center))
     sketch["constraints"].extend([fixed("center"), symmetry("profile-symmetry", (*pair, "center"), (0.5, 0.5), reverse)])
     return sketch

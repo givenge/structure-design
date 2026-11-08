@@ -7,14 +7,15 @@ from pydantic import ValidationError
 
 from app.domain import Sketch
 from app.sketch_solver import preview_sketch, solve_sketch
+from sketch_fixtures import authored_arc
 
 
 def circular_entity(entity_id, kind, center, radius, clockwise=False):
     if kind == "circle":
         return {"entity_id": entity_id, "type": kind, "center": center, "radius": radius, "construction": True}
     x, y = center
-    return {"entity_id": entity_id, "type": kind, "start": [x + radius, y],
-            "through": [x, y + (-radius if clockwise else radius)], "end": [x - radius, y], "construction": True}
+    return authored_arc({"entity_id": entity_id, "type": kind, "start": [x + radius, y],
+            "through": [x, y + (-radius if clockwise else radius)], "end": [x - radius, y], "construction": True})
 
 
 def circular_relation(reference="circle", target="circle", reverse=False, clockwise=False):

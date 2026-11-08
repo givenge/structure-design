@@ -1,3 +1,4 @@
+import { authorSketchArc } from "./sketchGeometry";
 import { describe, expect, it } from "vitest";
 import { sketchSchema, type Sketch } from "./schema";
 
@@ -6,7 +7,7 @@ const sketch = (): Sketch => sketchSchema.parse({
   entities: [
     { entity_id: "reference", type: "point", position: [0, 5], construction: true },
     { entity_id: "line", type: "line", start: [0, 5], end: [20, 5], construction: false },
-    { entity_id: "arc", type: "arc", start: [20, 5], through: [25, 0], end: [20, -5], construction: false },
+    authorSketchArc({ entity_id: "arc", type: "arc", start: [20, 5], through: [25, 0], end: [20, -5], construction: false }),
   ],
   constraints: [
     { constraint_id: "anchor", driving: true, kind: "fixed", entity_ids: ["reference"], value: null, positions: null },
@@ -16,7 +17,7 @@ const sketch = (): Sketch => sketchSchema.parse({
   created_at: "2026-11-04T00:00:00Z", modified_at: "2026-11-04T00:00:00Z",
 });
 
-describe("reference point and endpoint tangent contract", () => {
+describe("reference point and tangent contract", () => {
   it("preserves construction points, directed entity order and point distance parameters", () => {
     const input = sketch();
     input.constraints.push({ constraint_id: "spacing", driving: true, kind: "distance", entity_ids: ["reference", "arc"], value: 20, positions: [0.75, 0] });
@@ -50,6 +51,17 @@ describe("reference point and endpoint tangent contract", () => {
     if (failure === "value") tangent.value = 0;
     if (failure === "positions") tangent.positions = [1, 0];
     expect(sketchSchema.safeParse(input).success).toBe(false);
+  });
+  it("accepts circle-circle and circle-arc tangency", () => {
+    const input = sketch();
+    input.entities.push(
+      { entity_id: "circle", type: "circle", center: [30, 0], radius: 5, construction: false },
+      { entity_id: "other", type: "circle", center: [42, 0], radius: 2, construction: false },
+    );
+    input.constraints[2].entity_ids = ["circle", "arc"];
+    expect(sketchSchema.safeParse(input).success).toBe(true);
+    input.constraints[2].entity_ids = ["circle", "other"];
+    expect(sketchSchema.safeParse(input).success).toBe(true);
   });
   it.each([10000.001, Infinity, NaN])("rejects out-of-range point coordinate %s", (coordinate) => {
     const input = sketch();

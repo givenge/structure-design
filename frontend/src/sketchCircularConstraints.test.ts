@@ -1,3 +1,4 @@
+import { authorSketchArc } from "./sketchGeometry";
 import { describe, expect, it } from "vitest";
 import { sketchSchema } from "./schema";
 import { arcGeometry } from "./sketchGeometry";
@@ -7,8 +8,8 @@ const sketch = () => sketchSchema.parse({
   entities: [
     { entity_id: "ref", type: "circle", center: [10, 8], radius: 2, construction: true },
     { entity_id: "circle", type: "circle", center: [1, 1], radius: 5, construction: false },
-    { entity_id: "arc", type: "arc", start: [15, 8], through: [13, 12], end: [10, 13], construction: false },
-    { entity_id: "other_arc", type: "arc", start: [3, 0], through: [0, -3], end: [-3, 0], construction: true },
+    authorSketchArc({ entity_id: "arc", type: "arc", start: [15, 8], through: [13, 12], end: [10, 13], construction: false }),
+    authorSketchArc({ entity_id: "other_arc", type: "arc", start: [3, 0], through: [0, -3], end: [-3, 0], construction: true }),
     { entity_id: "line", type: "line", start: [0, 0], end: [4, 0], construction: true },
     { entity_id: "point", type: "point", position: [0, 0], construction: true },
   ], constraints: [], created_at: "2026-11-04T00:00:00Z", modified_at: "2026-11-04T00:00:00Z",
@@ -37,7 +38,7 @@ describe("circular constraints contract", () => {
     const dimension = { constraint_id: "d", driving: true, kind: "diameter", entity_ids: ["large"], value: 20000, positions: null };
     expect(sketchSchema.parse({ ...input, entities: [circle], constraints: [dimension] }).constraints[0].value).toBe(20000);
     expect(sketchSchema.safeParse({ ...input, entities: [{ ...circle, radius: 10000.01 }], constraints: [dimension] }).success).toBe(false);
-    const arc = { entity_id: "large", type: "arc", start: [-1, 0], through: [0, 0.00001], end: [1, 0], construction: true };
+    const arc = authorSketchArc({ entity_id: "large", type: "arc", start: [-1, 0], through: [0, 0.00001], end: [1, 0], construction: true });
     expect(sketchSchema.parse({ ...input, entities: [arc], constraints: [{ ...dimension, value: 100000 }] }).constraints[0].value).toBe(100000);
   });
   it.each(["concentric", "diameter"])("rejects %s incompatible, duplicated, missing and wrong-count references", (kind) => {

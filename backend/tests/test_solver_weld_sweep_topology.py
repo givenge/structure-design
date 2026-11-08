@@ -206,7 +206,7 @@ def test_weld_sweep_candidate_rejection_preserves_actual_recipe_and_raw_inputs(d
         return shifted
 
     monkeypatch.setattr(topology, "sweep", damaged)
-    shape = cad._make_feature({"type": "sweep", "feature_id": "weld-sweep"},
+    shape = cad._make_feature({"type": "sweep", "feature_id": "weld-sweep", "created_at": "feature-stamp"},
                               {"profile_sketch_id": "profile", "path_sketch_id": "path"}, SHELL,
                               dict(zip(("profile", "path"), items)), [], [], [])
     assert shape.isValid() and len(shape.Solids()) == 1 and not topology.entries(shape)

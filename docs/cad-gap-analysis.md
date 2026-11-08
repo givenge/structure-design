@@ -2,9 +2,25 @@
 
 复核日期：2026-11-02。实施状态以 [开发计划](development-plan.md) 的复选框及 [验证记录](validation.md) 为准。本次只调整文档，没有实现表内的待办能力。
 
+草图范围更新：2026-11-06。下方草图行同步当前实现；其余对照仍保留原差距复核范围，已验收子阶段以开发计划为准。
+
 后续实施说明：该对照表保留差距复核当时的快照。随后已开始 P9.3 来源恢复和 P9.12 草稿历史/持久恢复，两项尚未全量验收；单轮廓旋转、扫掠/放样来源和归一化边采样已完成定向回归，选面及自动顶面抽壳的内底面/下游跟随也已有阶段回归，stock/sheet_blank 与 shell 根体模板来源已通过阶段验收，独立盖板/配孔/密封槽/销与卡扣已有真实 STEP、基准/图纸阶段回归，孔柱自身内外体来源已扩展并通过真实STEP低层阶段回归，平面基准附件仍保留面内坐标且不支持曲壁切平面，筋肋与下壳定位配合孔自身来源已有真实STEP、基准/图纸与JSON阶段回归；拔模筋肋侧面为BSPLINE，平面Datum会失效且退回平面后需重选，前/后壁opening的原截面Prism来源也已通过真实STEP四壁、基准/浅孔/图纸/JSON/PDF与失败保护阶段回归，side切换仍保留基准面内坐标；法兰自身的原截面Prism来源也已通过原生/导入板STEP、基准/草图/图纸/JSON/PDF及失效保护阶段回归，低层primitive浅孔不代表公开板件API已支持Datum孔消费者；CNC口袋/沉孔也已接入实际stock或校验后的STEP源身份与工具角色，缓存随源身份失效，真实STEP/消费者验收结果见最新计划；板切孔工具自身也已接入hole/slot和实际blank作者角色及透切历史，工具端盖消失、孔口上下边仍为来源歧义，真实STEP/基准/草图/图纸/JSON/PDF与失效保护证据见最新计划；共享轮廓的拉伸/切除/旋转已接入实际修面历史，只有最终外边保留作者，内部共享边消失；共享扫掠截面已复用修面外边作者，并验真实STEP材料及分类；含内孔修面保留原配方/untracked与STEP失败保护，不丢孔实心化；共享放样已通过仅loft的正式Vertex/ReShape后代、真实solver顺序和纯内部膜面修复建立来源，两/三截面smooth/ruled的STEP材料/目录及API/图纸有阶段验收，内作者missing、合并轨迹ambiguous，变参/作者map顺序、创建身份与缓存及旧STEP字节保持已有实测，未知上下文不推断身份；重合路径、求解器专有焊接、多段修面替换和点引用尚未完整覆盖。内部Vertex的模板/Prism/Revol作者来源及真实修改历史已有定向验收，公开schema/视口、关联点基准及同版STEP线性位置PDF已有阶段验收。实际边端点/解析圆心现沿父edge与Vertex语义key联接，非零支点/旋转、参数/JSON、消失与失败保护已有真实验收；整项仍缺直接单Vertex多后代及投影/多点构造/测量联验。新增实现及剩余边界见开发计划最新接续，不能把表内较早的“缺少”当成后续代码状态。
 
-P9.5 后续子集（2026-11-04）：二维参考点、线/圆弧指定端点 G1 相切、中点、点在线上、同心、直径及水平/竖直距离已接入真实求解、预览、修订保存及变参 STEP 回读；三引用两锚点对称也已通过求解/API/三槽交互、草稿/CAS/历史/失败保护、真实变参STEP及图纸来源索引的阶段验收，具体证据见当前开发计划；非驱动参考尺寸的状态、成功后实测与严格同版报告已实施，完整交互/图纸/真实下载STEP也已通过阶段验收，同版证据见当前计划；点固定为构造几何，不生成轮廓。以下快照表的“缺相切”保留当时状态，当前仍缺完整圆相切、椭圆/样条、其它深化约束、修剪/偏移与关联投影；P9.5 整项未完成。
+P9.5 后续子集（2026-11-04）：二维参考点、线/圆弧指定端点 G1 相切、中点、点在线上、同心、直径及水平/竖直距离已接入真实求解、预览、修订保存及变参 STEP 回读；三引用两锚点对称也已通过求解/API/三槽交互、草稿/CAS/历史/失败保护、真实变参STEP及图纸来源索引的阶段验收，具体证据见当前开发计划；非驱动参考尺寸的状态、成功后实测与严格同版报告已实施，完整交互/图纸/真实下载STEP也已通过阶段验收，同版证据见当前计划；点固定为构造几何，不生成轮廓。整圆-整圆/整圆-圆弧相切、完整椭圆、周期闭合样条和line目标单交点修剪/延伸已于2026-11-05至11-06分别验收；椭圆/样条仅支持fixed，样条显示曲线是近似。arc目标有限line边界修剪/延伸已验收；同一草图line/arc/circle关于line无限支撑轴的关联镜像已验收，保留源与原约束、生成新ID副本并使用普通symmetry/equal关系，源/轴改动后通过真实求解跟随，验收状态见当前计划。圆弧目标的圆/有限圆弧边界与持久实际支撑已接入，原CW链已初轮通过；最终共享STEP/旧求解器与联合browser验收状态见当前计划。圆目标、多段拆分、其它曲线/跨草图镜像、其它深化约束、多曲线偏移自动接角、其它曲线圆角、其它曲线倒角与关联投影仍缺，P9.5整项未完成。
+
+P9.5 圆弧曲线边界实施状态（2026-11-06，未完成验收）：line/arc目标均接受有限line、完整circle与有限arc候选边界；有限arc按实际有向扫角过滤，修剪只取严格内部根，延伸只取所点端点的有向缺失区间根。多根/重复同点拒绝，圆弧目标对同圆/近同圆和数值不确定保守失败，不选最近根。按原支撑圆和方向计算新端点及中点through、保ID/type/construction，输出三点有限且各分量±10000mm；arc显式携带实际support_circle，创建/点编辑使用共享精确规范，修剪/延伸保支撑；原CW链已初轮通过，最终回归和完整子阶段状态见当前计划。普通arc最终CAD/STEP、版本与回滚证据不能替代前端选择和连续链验收；确认删除关联草图约束不自动删除图纸标注，遗留非法引用以422原子拒绝并保当前/历史版本和工件。无新API/数据库字段、制造目标或P9.3来源，具体证据与未完成项见[开发计划](development-plan.md)和[验证记录](validation.md)。
+
+P9.5 两有限直线几何倒角实施（2026-11-06）：同草图两distinct line须有唯一严格共享端点、相同construction；按选择顺序从角向另一端退让，距离/实际移动/残段/connector>1e-9mm、距离小于源线长、单位叉积abs>1e-10。第三line/arc端点或第三有限line内部/数值不确定支路、预算和无效schema拒绝，保源ID/方向/另一端，新增普通connector。确认删除全部linked约束，取消保草稿，图纸遗留非法引用422保版/工件。已通过普通CAD/API、独立矩形788mm³材料及初轮交互，最终联合状态见计划/验证；无driving倒角距离关联或新API/schema/字段/来源/制造目标，不保证任意轮廓倒角减材。其它曲线圆角、其它曲线倒角和关联投影仍未完成，原CW历史失败保留在归档；持久支撑修复的现行状态见计划。
+
+P9.5 单曲线偏移子集（2026-11-06）：同一草图line/arc/circle的关联offset已接入，联合验收状态见当前开发计划。普通driving约束要求两个不同的有序同类型引用 `entity_ids=[source,copy]`、`driving=true`、`positions=null`，距离为有符号非零有限mm且绝对值不超过10000；line沿源有向左单位法向平移对应端点，circle/arc同心径向偏移，正值向外且arc实际起角/有向扫角保持。源ID、type/construction与原约束保留，新ID副本经真实求解跟随，源线长度和偏移半径均须大于1e-9 mm；关系可在现有约束表编辑或删除，无隐式fixed。UI选择单曲线、输入距离并创建，开放线/弧仍须人工补齐闭合轮廓。自动接角、多曲线轮廓偏移、ellipse/spline偏移及其它P9.5待办仍缺；此次实现不扩大制造公差目标、稳定作者来源或多wire的untracked范围。
+
+P9.5 关联线性草图阵列子集（2026-11-06）：line/arc/circle混合源组以一条linear_pattern普通关系平铺源/副本组，新ID副本保留type/construction，源ID与原约束保留。共享局部XY步距可编辑，数量含源由组数得到；增加数量保留已有ID，减少数量确认关联约束删除，旧副本经真实求解跟随源与步距。Translation解析残差/Jacobian保对应端点、圆心/半径与有向弧参数，完整预算/版本/CAS/JSON/失败保护沿用原链。当前验收状态见计划；point/ellipse/spline/跨草图阵列仍缺，多wire作者来源和制造目标不扩展。
+
+P9.5 关联圆周草图阵列子集（2026-11-06）：混合line/arc/circle源组以一条circular_pattern关联明确局部圆心和有符号角步距，数量含源、组角mod360互异；源/原约束和现存副本ID保留，增减数量、参数字段缓冲和删除确认复用线性链。Rotation解析求解保持对应端点、圆心/半径与有向弧参数，正角沿局部XY逆时针。源线及副本求解后长度与显式Length目标须高于1e-9mm，低于门的尺寸不能借残差容差成功。完整交互/API/STEP验收状态见计划；point/ellipse/spline/跨草图阵列仍缺，多wire来源和制造目标不扩。
+
+P9.5 关联矩形草图阵列子集（2026-11-06）：同一草图混合line/arc/circle组以一条rectangular_pattern保存source_count、column_count和局部XY步距，完整格点按row-major引用，源在(0,0)，行数由组数/列数推导。整数行列至少1、至少2组且整组/整个草图不超过64实体；活动轴步距绝对值大于1e-9mm，两分量有限且不超过±10000mm，单行/单列与负步距合法。内部复用Translation解析求解与实际短线/显式Length目标门；源/原约束/construction保留，新cell新ID，行列调整按cell保留交集实体ID/对象，旧副本作者坐标由真实solver跟随源/步距。删cell确认删除全部引用约束，取消不改草稿，其它阵列解除后的剩余几何保留。编辑器/API已接入，最终联合交互与下载STEP材料验收状态见当前计划和验证记录；point/ellipse/spline及跨草图阵列仍缺，无新增制造目标或稳定作者来源，多wire untracked原门保持，P9.3/P9.5整项未完成。
+
+2026-11-07后续状态：单circle真实Section内部来源桥已验收（35source、75正材料、36STEP），单circle公共model_section/preview/精确锁/消费者已接入，最终API/跨端验收状态见计划。共享Datum几何依赖重算已覆盖Sketch及同owner pattern/draft（32变更、102相关回归）；专用首批公开结构和未完成范围见[Section契约](sketch-section-contract.md)与[当前计划](development-plan.md)。此前表格保持原快照，新公共链与内核来源证据按本轮实跑分别记录。
 
 ## 对比范围与结论
 
@@ -22,7 +38,7 @@ P9.5 后续子集（2026-11-04）：二维参考点、线/圆弧指定端点 G1 
 
 | 能力 | 当前实际支持与边界 | 原 P9–P14 覆盖 | 补充/细化后的任务 | 优先级 |
 | --- | --- | --- | --- | --- |
-| 二维约束草图 | P9.1 可绘制/拖动直线、圆弧、圆、矩形/折线；有基础约束/尺寸和真实求解。缺相切、样条、修剪/偏移及关联投影 | P9.1 交互器已完成 | 新 P9.5 承接深入草图，验证关系保持与拓扑编辑后约束目标；不重开 P9.1 | 日常基础 |
+| 二维约束草图 | P9.1交互与基础约束已验收；P9.5已验收参考点、端点相切、整圆相切子集、深化约束、完整椭圆和周期闭合样条（后两者仅fixed），以及line目标单交点修剪/延伸。arc目标有限line边界已验收；同草图line/arc/circle关联镜像已验收。单曲线关联offset已接入line/arc/circle，保留源与原约束、新ID副本使用普通driving关系，开放线/弧由用户补齐闭合；关联线性/圆周/矩形阵列已接入混合line/arc/circle组，数量/行列及共享步距或圆心/角步距可编辑，最终验收状态见当前计划。line/arc的有限line/完整circle/有限arc候选边界已分派，圆弧目标保守拒绝同圆/近同圆与数值不确定，多根/重复同点不自动消歧；持久实际支撑和原冻结CW链已初轮通过，完整联合验收状态见计划。两有限line唯一严格共享角几何倒角已接入，保源ID/方向/另一端、新增普通line，确认删linked约束；无driving倒角关系，支路/预算/退化拒绝，联合验收状态见计划。两有限line共享角普通圆角也已验收，半径输入生成普通小arc，源方向与约束删除保护复用倒角，无driving半径。圆目标、其它曲线/跨草图镜像、偏移自动接角/ellipse/spline扩展、point/ellipse/spline/跨草图阵列、其它曲线圆角、其它曲线倒角和关联投影仍缺 | P9.1 交互器已完成 | 新 P9.5 承接深入草图，验证关系保持与拓扑编辑后约束目标；不重开 P9.1 | 日常基础 |
 | 参数、特征历史 | 有特征 DAG、参数修改和项目修订；没有统一命名表达式、特征抑制/重排/回滚位置编辑 | 配置仅在 P10.1 概括提到 | 新 P9.6 定义带单位表达式与历史行为，P10.1 复用 | 先做 |
 | 几何引用与基准 | 当前修订内唯一 B-rep 面/边/顶点、来源平面/点可用；几何改变仍可能失效，Datum 不是完整关联构造系统 | P9.3 稳定引用 | 细化 P9.3 分裂/合并/阵列/替换及顶点/派生点影响；新 P9.7 建关联平面/轴/点/坐标系 | 引用先做，基准随后 |
 | 常用实体特征 | 已有拉伸/旋转/切除/孔、倒圆/倒角、壳化/拔模、阵列/镜像/布尔、扫掠/放样；参数和目标范围有限 | P9.2 偏重曲面/直接编辑 | 新 P9.8 补终止条件、薄壁/嵌套轮廓、变半径圆角、通用筋、标准孔/螺纹和原生/导入实体混合布尔 | 日常基础 |
@@ -49,12 +65,13 @@ P9.5 后续子集（2026-11-04）：二维参考点、线/圆弧指定端点 G1 
 
 本轮先用 CodeGraph 核对当前实现，再对照计划和既有记录；下列是能力边界的入口，不能仅因类型/接口存在便认定功能通过。
 
-- [domain.py](../backend/app/domain.py)：`SketchEntity` 当前为线/圆弧/圆；`SketchConstraint`、`Datum`、`SketchFeatureParameters`、`EdgeTreatmentParameters`、扫掠/放样参数、`Feature`/`Project` 和 `DrawingAnnotation` 显示当前可表达的范围。现有固定长度/方向等字段不等于终止条件/参数表达式系统，来源标注不等于语义 PMI。
+- [domain.py](../backend/app/domain.py)：`SketchEntity` 当前包含参考点、线、圆弧、圆、完整椭圆和周期闭合样条；`SketchConstraint`、`Datum`、`SketchFeatureParameters`、`EdgeTreatmentParameters`、扫掠/放样参数、`Feature`/`Project` 和 `DrawingAnnotation` 显示当前可表达的范围。现有固定长度/方向等字段不等于终止条件/参数表达式系统，来源标注不等于语义 PMI。
 - [sketch_solver.py](../backend/app/sketch_solver.py)、[SketchCanvas.tsx](../frontend/src/SketchCanvas.tsx)、[草图交互测试](../backend/tests/test_sketch_interaction.py)：P9.1 的真实求解、交互和失败保护；自由度是局部数值秩，不证明全局唯一。
+- [偏移几何入口](../frontend/src/sketchGeometry.ts)、[偏移求解测试](../backend/tests/test_sketch_offset.py)、[偏移前端测试](../frontend/src/sketchOffset.test.ts)：单曲线关联offset、原实体/约束保留、半径/短线边界及既有版本链的实现与检查入口；最终联合验收以当前计划及验证记录为准。
 - [assembly_mates.py](../backend/app/assembly_mates.py)、[bom.py](../backend/app/bom.py)：四类配合及求解上限、按零件定义汇总 BOM；不包含高级传动关系或发布适用性管理。
 - [store.ts](../frontend/src/store.ts)：复核时撤销/重做恢复项目历史修订，草稿暂存与统一保存已存在；随后 P9.12 已补已暂存命令历史及本机恢复，未暂存编辑仍待补齐。
 - [cad.py](../backend/app/cad.py)、[drawing.py](../backend/app/drawing.py)、[接口契约](contract.md) 与 [工程图验收矩阵](drawing-acceptance.md)：实体、STEP、局部引用、工艺特征及评审 PDF 的实际支持边界。
-- [实际验证记录](validation.md)：P4 工艺、P5 机构、P6 静力、P7 候选/JSON/BOM/图纸与 P9.1 的历史实测。已通过的有限路径保留；没有为此次文档审查重新运行 CAD、模型或求解器测试。
+- [当前验证记录](validation.md) 与 [历史索引](archive/README.md)：草图镜像/多轮廓拉伸及 P4 工艺、P5 机构、P6 静力、P7 候选/JSON/BOM/图纸与 P9.1 的历史实测。已通过的有限路径保留；没有为此次文档审查重新运行 CAD、模型或求解器测试。
 
 ## 推荐实施顺序
 
@@ -65,3 +82,15 @@ P9.5 后续子集（2026-11-04）：二维参考点、线/圆弧指定端点 G1 
 CAM 与不同 CAE 物理场各自冻结样件、标准、设备/求解器版本后推进。ECAD/BIM 不需等待全部 CAM/CAE，逆向依赖网格/几何基础，生成式设计依赖实际所用分析链。P14.5 最后做完整整合；P8.1 的 ARM 独立持久卷与 P8.5 首版综合验收仍须完成。x86_64和ARM64两台服务器均已有测试，结果按各自环境/样件记录，不互相否定或外推容量。
 
 复核时的首个动作“拉伸尺寸修改→圆角→面分裂/合并→下游引用”已完成首批实现与回归。当前下一条可直接执行动作以开发计划顶部接续为准；点引用和混合实体布尔已补进原有 P9.3/P9.8 验收，仍保持45项且仅 P9.1 完成。
+
+- [线性草图阵列求解测试](../backend/tests/test_sketch_linear_pattern.py)、[前端几何与契约](../frontend/src/sketchLinearPattern.test.ts)、[真实交互验收](../frontend/e2e/sketch-linear-pattern.pw.ts)：源/步距关联、数量增减与ID保留、版本及STEP材料入口。
+- [圆周草图阵列求解测试](../backend/tests/test_sketch_circular_pattern.py)、[前端几何与契约](../frontend/src/sketchCircularPattern.test.ts)、[真实交互验收](../frontend/e2e/sketch-circular-pattern.pw.ts)：源/圆心/角度关联、方向互异、数量/ID与线长退化保护、版本及STEP材料入口。
+
+P9.5 两有限直线共享角普通几何圆角（2026-11-07）：复用倒角全部源/支路/退化/预算及约束删除保护，以半径和内角生成两切点与普通小圆弧，核重建半径/圆心和端点切向，保源ID/方向/另一端。无driving半径、API/schema新字段、稳定来源或任意轮廓减材保证；三平面/CAS/JSON/失败保护与真实STEP的当前验收见开发计划。其它曲线圆角和投影仍未完成；持久支撑及原CW链的现行验收见计划。
+
+
+P9.5当前状态（2026-11-07）：持久实际圆弧、有限LINE与平行圆/有限圆弧关联投影子阶段已完成，证据和各轮源码时点见[当前验证](validation.md)及[完整原日期档案](archive/validation-p95-curve-projection-20261107.md)。圆/弧仅同native Definition单circle或ARC+chord普通extrude root及平行/反平行plane Datum；倾斜ellipse/elliptical arc、cross Definition/STEP、modified-edge首次绑定、四LINE真实交线及P9.3其它来源仍未完成。单circle Section已接通公共链，严格范围与最终验收见[Section契约](sketch-section-contract.md)；103项主状态不变。原过期接续已归档，原日期与失败保留。
+
+2026-11-08此前公开阶段：同native Definition独立四LINE ordinary extrude root的平行截面公共Section组已完成，四当前侧Face、实际共享新Vertex/父轴边、四私有ID/精确锁、组保护/删除、普通consumer/CAS/JSON/drawing/frontend/downloadSTEP均已验。当时467不同后端、992前端/build、最终四线及单圆各1browser和独立材料证据见[四线档案](archive/validation-p95-public-line-section-20261108.md)。旧2026-11-07段落与本段是各自源码时点，当时下一步是研究仍穿四唯一轴边的Prism斜切来源。
+
+2026-11-08四LINE斜切扩展：真实四固定侧Face的共同轴Edge、每轴有限区间严格内交点、新Edge/Vertex的全history/ancestor及实际共享wire均保留权威，已支持完整横截斜切。512个不同后端节点、前端994项/build、斜切和Circle各1browser及最终汇合/独立审查已通过，实际下载STEP对独立原作者斜面union双向材料差为0；来源schema/API和前端生产代码未改。完整证据见[斜切验收档案](archive/validation-p95-oblique-line-section-20261108.md)，接续见[开发计划](development-plan.md)。Circle斜切ellipse、其它组件、crossDefinition/STEP与modified-stage首次绑定仍缺；cap-clipped、端点touch、rim/common及歧义轴源继续拒绝，P9.3/P9.5不勾选。

@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import json
 import subprocess
 
 import cadquery as cq
@@ -172,6 +173,9 @@ def bind_consumers(client, url, project, directory, holes):
 
 def assert_consumers(project, actual, statuses, keys, directory, label, foreign_origin=None):
     selected = references(project, directory, label, merged_chords=True)
+    original_caps = {item["name"]: item["matches"][0]["point_mm"]
+                     for item in json.loads((directory / "before-bind-source-checks.json").read_text())
+                     if item["name"] in ("start-cap", "end-cap")}
     assert len(project["drawing_annotations"]) == len(statuses) == 10
     for annotation in project["drawing_annotations"]:
         name = annotation["annotation_id"].removesuffix("-position")
@@ -188,7 +192,9 @@ def assert_consumers(project, actual, statuses, keys, directory, label, foreign_
         datum = datums[f"{role}-plane"]
         assert datum["status"] == "valid" and datum["topology_source"]["source_key"] == keys[f"{role}-cap"]
         assert datum["topology_source"]["design_version"] == project["current_version"]
-        assert datum["pose"]["translation_mm"] == pytest.approx(selected[f"{role}-cap"][1]["point_mm"], abs=1e-6)
+        point = selected[f"{role}-cap"][1]["point_mm"]
+        # Keep the authored in-plane origin; source-plane recovery follows only normal offsets.
+        assert datum["pose"]["translation_mm"] == pytest.approx([*original_caps[f"{role}-cap"][:2], point[2]], abs=1e-6)
         report = next(item for item in project["geometry"]["sketch_reports"] if item["sketch_id"] == f"{role}-hole-profile")
         assert report["plane_frame"]["origin_mm"] == pytest.approx(datum["pose"]["translation_mm"], abs=1e-6)
         assert report["plane_frame"]["normal"] == pytest.approx([0, 0, -1] if role == "start" else [0, 0, 1], abs=1e-6)

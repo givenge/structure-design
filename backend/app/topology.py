@@ -8,26 +8,79 @@ from types import SimpleNamespace
 
 import cadquery as cq
 from OCP.BRep import BRep_Builder, BRep_Tool
-from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Curve2d, BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
-from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire, BRepBuilderAPI_Sewing, BRepBuilderAPI_Transform, BRepBuilderAPI_TransitionMode
+from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire, BRepBuilderAPI_NurbsConvert, BRepBuilderAPI_Sewing, BRepBuilderAPI_Transform, BRepBuilderAPI_TransitionMode
+from OCP.BRepGProp import BRepGProp
 from OCP.BRepLib import BRepLib
 from OCP.BRepFilletAPI import BRepFilletAPI_MakeChamfer, BRepFilletAPI_MakeFillet
 from OCP.BRepOffsetAPI import BRepOffsetAPI_MakePipeShell, BRepOffsetAPI_MakeThickSolid, BRepOffsetAPI_ThruSections
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCone, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism, BRepPrimAPI_MakeRevol
 from OCP.BRepTools import BRepTools_ReShape, BRepTools_WireExplorer
 from OCP.ElCLib import ElCLib
-from OCP.GeomAbs import GeomAbs_Arc
+from OCP.GeomAbs import GeomAbs_Arc, GeomAbs_Ellipse
+from OCP.Geom2d import Geom2d_Ellipse
+from OCP.GeomConvert import GeomConvert
+from OCP.GProp import GProp_GProps
 from OCP.ShapeBuild import ShapeBuild_ReShape
 from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds
 from OCP.ShapeFix import ShapeFix_Face, ShapeFix_Shape
 from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
-from OCP.TopAbs import TopAbs_FORWARD
+from OCP.TopAbs import TopAbs_FORWARD, TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX
 from OCP.TopExp import TopExp
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS, TopoDS_Wire
-from OCP.TopTools import TopTools_DataMapOfShapeShape, TopTools_HSequenceOfShape, TopTools_ListOfShape
-from OCP.gp import gp_Ax1, gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf
+from OCP.TopTools import TopTools_DataMapOfShapeShape, TopTools_HSequenceOfShape, TopTools_ListOfShape, TopTools_IndexedMapOfShape
+from OCP.gp import gp_Ax1, gp_Ax2, gp_Ax22d, gp_Dir, gp_Dir2d, gp_Pnt, gp_Pnt2d, gp_Trsf
+
+
+class NativePropertiesError(ValueError):
+    pass
+
+
+def volume_properties(shape):
+    # Fixed Gauss rules mismeasure rational curves; populate volume, centroid and inertia together.
+    try:
+        properties = GProp_GProps()
+        error = BRepGProp.VolumePropertiesGK_s(shape.wrapped, properties, 1e-12, False, True, True, True, False)
+        matrix = properties.MatrixOfInertia()
+        values = (properties.Mass(), *properties.CentreOfMass().Coord(),
+                  *(matrix.Value(row, column) for row in range(1, 4) for column in range(1, 4)))
+    except Exception as exc:
+        raise NativePropertiesError("native volume properties failed") from exc
+    if not math.isfinite(error) or error < 0 or any(not math.isfinite(value) for value in values):
+        raise NativePropertiesError("native volume properties failed")
+    return properties
+
+
+def volume(shape):
+    try:
+        properties = GProp_GProps()
+        error = BRepGProp.VolumePropertiesGK_s(shape.wrapped, properties, 1e-12, False, True, False, False, False)
+        mass = properties.Mass()
+    except Exception as exc:
+        raise NativePropertiesError("native volume properties failed") from exc
+    if not math.isfinite(error) or error < 0 or not math.isfinite(mass):
+        raise NativePropertiesError("native volume properties failed")
+    return mass
+
+
+def surface_properties(shape):
+    try:
+        properties = GProp_GProps()
+        error = BRepGProp.SurfaceProperties_s(shape.wrapped, properties, 1e-12, False)
+        matrix = properties.MatrixOfInertia()
+        values = (properties.Mass(), *properties.CentreOfMass().Coord(),
+                  *(matrix.Value(row, column) for row in range(1, 4) for column in range(1, 4)))
+    except Exception as exc:
+        raise NativePropertiesError("native surface properties failed") from exc
+    if not math.isfinite(error) or error < 0 or any(not math.isfinite(value) for value in values):
+        raise NativePropertiesError("native surface properties failed")
+    return properties
+
+
+def area(shape):
+    return surface_properties(shape).Mass()
 
 
 def source_key(*origin) -> str:
@@ -159,6 +212,146 @@ def copy(shape):
     return history(cq.Shape.cast(operation.Shape()), [shape], operation)
 
 
+def _native_copy_members(shape, kind=None):
+    # CadQuery's Edge enumeration omits degenerate edges; copy proof must include them.
+    members = []
+    for shape_kind in ((kind,) if kind is not None else (TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX)):
+        mapping = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(shape.wrapped, shape_kind, mapping)
+        members.extend(cq.Shape.cast(mapping.FindKey(i)) for i in range(1, mapping.Extent() + 1))
+    return members
+
+
+def _ellipse_pcurve(face, edge):
+    curve = BRepAdaptor_Curve(edge.wrapped)
+    ellipse = curve.Ellipse()
+    a, b = ellipse.MajorRadius(), ellipse.MinorRadius()
+    first, last = curve.FirstParameter(), curve.LastParameter()
+    if (not all(math.isfinite(value) for value in (a, b, first, last)) or not a >= b > 0
+            or not 0 < last - first <= math.tau + 1e-9 / a
+            or not curve.IsPeriodic() or abs(curve.Period() - math.tau) * a > 1e-9
+            or len(edge.Vertices()) != (1 if edge.IsClosed() else 2)):
+        raise ValueError("planar ellipse has invalid support or finite trim")
+    plane = BRepAdaptor_Surface(face.wrapped).Plane()
+    center = cq.Vector(*ellipse.Location().Coord()) - cq.Vector(*plane.Location().Coord())
+    x, y = cq.Vector(*plane.XAxis().Direction().Coord()), cq.Vector(*plane.YAxis().Direction().Coord())
+    normal = cq.Vector(*plane.Axis().Direction().Coord())
+    axis = cq.Vector(*ellipse.Axis().Direction().Coord())
+    if abs(center.dot(normal)) > 1e-9 or axis.cross(normal).Length * a > 1e-9:
+        raise ValueError("ellipse does not lie on its actual planar face")
+    ex, ey = cq.Vector(*ellipse.XAxis().Direction().Coord()), cq.Vector(*ellipse.YAxis().Direction().Coord())
+    uv_center, uv_x, uv_y = (center.dot(x), center.dot(y)), (ex.dot(x), ex.dot(y)), (ey.dot(x), ey.dot(y))
+    if not all(math.isfinite(value) for value in (*uv_center, *uv_x, *uv_y)):
+        raise ValueError("planar ellipse has a nonfinite frame")
+    return Geom2d_Ellipse(gp_Ax22d(gp_Pnt2d(*uv_center), gp_Dir2d(*uv_x), gp_Dir2d(*uv_y)), a, b)
+
+
+def _ellipse_pcurve_matches(face, edge):
+    try:
+        pcurve = BRepAdaptor_Curve2d(edge.wrapped, face.wrapped)
+    except RuntimeError:
+        return False
+    if (pcurve.GetType() != GeomAbs_Ellipse
+            or BRep_Tool.Range_s(edge.wrapped) != (pcurve.FirstParameter(), pcurve.LastParameter())):
+        return False
+    actual, projected = BRepAdaptor_Curve(edge.wrapped).Ellipse(), pcurve.Ellipse()
+    plane = BRepAdaptor_Surface(face.wrapped).Plane()
+    x, y = cq.Vector(*plane.XAxis().Direction().Coord()), cq.Vector(*plane.YAxis().Direction().Coord())
+    u, v = projected.Location().Coord()
+    center = cq.Vector(*plane.Location().Coord()) + x * u + y * v
+    errors = [(center - cq.Vector(*actual.Location().Coord())).Length]
+    for axis3, radius3, axis2, radius2 in (
+            (actual.XAxis(), actual.MajorRadius(), projected.XAxis(), projected.MajorRadius()),
+            (actual.YAxis(), actual.MinorRadius(), projected.YAxis(), projected.MinorRadius())):
+        u, v = axis2.Direction().Coord()
+        errors.append(((x * u + y * v) * radius2 - cq.Vector(*axis3.Direction().Coord()) * radius3).Length)
+    # C + A*cos(t) + B*sin(t): coefficient errors bound the entire curve, including trims.
+    bound = math.fsum(errors)
+    return math.isfinite(bound) and bound <= 1e-9
+
+
+def precise_planar_ellipses(shape):
+    """Restore exact face pcurves on native Copy descendants; return shape and actual member map."""
+    plans = []
+    for face in shape.Faces():
+        if face.geomType() == "PLANE":
+            for edge in face.Edges():
+                if edge.geomType() == "ELLIPSE":
+                    pcurve = _ellipse_pcurve(face, edge)
+                    if not _ellipse_pcurve_matches(face, edge):
+                        plans.append((face, edge, pcurve))
+    if not plans:
+        return shape, {}
+    if not shape.isValid():
+        raise ValueError("cannot restore an invalid ellipse shape")
+    operation = BRepBuilderAPI_Copy(shape.wrapped, False, False)
+    if not operation.IsDone():
+        raise ValueError("ellipse pcurve copy failed")
+    copied = cq.Shape.cast(operation.Shape())
+    originals = _native_copy_members(shape)
+    members = {item: item for item in _native_copy_members(copied)}
+    original_tshapes = {item.wrapped.TShape() for item in originals}
+    if copied.ShapeType() != shape.ShapeType() or len(originals) != len(members):
+        raise ValueError("ellipse pcurve copy changed native members")
+    mapped, seen = {}, set()
+    for parent in originals:
+        modified = [cq.Shape.cast(item) for item in _history_shapes(operation.Modified(parent.wrapped))]
+        if len(modified) != 1 or len(operation.Generated(parent.wrapped)):
+            raise ValueError("ellipse pcurve copy has no unique Modified descendant")
+        if modified[0] not in members:
+            raise ValueError("ellipse pcurve copy descendant is not an actual member")
+        # Modified normalizes orientation; use its actual IsSame member before checking direction.
+        child = members[modified[0]]
+        if (child.ShapeType() != parent.ShapeType() or child in seen
+                or child.wrapped.TShape() in original_tshapes
+                or child.wrapped.Orientation() != parent.wrapped.Orientation()):
+            raise ValueError("ellipse pcurve copy has unsafe or ambiguous native members")
+        old_location, new_location = TopLoc_Location(), TopLoc_Location()
+        if parent.ShapeType() == "Edge":
+            old_curve = BRep_Tool.Curve_s(parent.wrapped, old_location, 0.0, 0.0)
+            new_curve = BRep_Tool.Curve_s(child.wrapped, new_location, 0.0, 0.0)
+            degenerated = BRep_Tool.Degenerated_s(parent.wrapped)
+            same_curve = (old_curve is None and new_curve is None and degenerated
+                          or old_curve is not None and new_curve is not None and old_curve.This() is new_curve.This())
+            same_location = (parent.wrapped.Location().IsEqual(child.wrapped.Location()) if old_curve is None
+                             else old_location.IsEqual(new_location))
+            if (not same_curve or not same_location or degenerated != BRep_Tool.Degenerated_s(child.wrapped)
+                    or BRep_Tool.Range_s(parent.wrapped) != BRep_Tool.Range_s(child.wrapped)):
+                raise ValueError("ellipse pcurve copy changed its 3D edge")
+        elif parent.ShapeType() == "Face":
+            old_surface = BRep_Tool.Surface_s(parent.wrapped, old_location)
+            new_surface = BRep_Tool.Surface_s(child.wrapped, new_location)
+            if old_surface.This() is not new_surface.This() or not old_location.IsEqual(new_location):
+                raise ValueError("ellipse pcurve copy changed its surface")
+        elif parent.Center().toTuple() != child.Center().toTuple():
+            raise ValueError("ellipse pcurve copy changed its vertex")
+        mapped[parent] = child
+        seen.add(child)
+    if seen != set(members):
+        raise ValueError("ellipse pcurve copy has unproven members")
+    for parent, child in mapped.items():
+        if parent.ShapeType() in ("Face", "Edge"):
+            kinds = (TopAbs_EDGE, TopAbs_VERTEX) if parent.ShapeType() == "Face" else (TopAbs_VERTEX,)
+            for kind in kinds:
+                if {mapped[item] for item in _native_copy_members(parent, kind)} != set(_native_copy_members(child, kind)):
+                    raise ValueError("ellipse pcurve copy changed native incidence")
+    builder = BRep_Builder()
+    for face, edge, pcurve in plans:
+        target_face, target_edge = mapped[face], mapped[edge]
+        tolerance, interval = BRep_Tool.Tolerance_s(edge.wrapped), BRep_Tool.Range_s(edge.wrapped)
+        if not math.isfinite(tolerance) or tolerance < 0:
+            raise ValueError("planar ellipse has an invalid native tolerance")
+        builder.UpdateEdge(target_edge.wrapped, pcurve, target_face.wrapped, tolerance)
+        builder.Range(target_edge.wrapped, target_face.wrapped, *interval)
+        if (BRep_Tool.Tolerance_s(target_edge.wrapped) != tolerance
+                or BRep_Tool.Range_s(target_edge.wrapped) != interval
+                or not _ellipse_pcurve_matches(target_face, target_edge)):
+            raise ValueError("restored ellipse pcurve failed exact support validation")
+    if not copied.isValid():
+        raise ValueError("restored ellipse pcurve produced an invalid shape")
+    return history(copied, [shape], operation), mapped
+
+
 def transform(shape, transformation):
     operation = BRepBuilderAPI_Transform(shape.wrapped, transformation, True)
     return history(cq.Shape.cast(operation.Shape()), [shape], operation)
@@ -270,6 +463,13 @@ def _profile_face(entity_edges, location, *, copy_inputs=False, solver_wire=None
             raise ValueError("welded profile has unproven face vertices")
         vertex_contributors.clear()
         vertex_contributors.update(contributors)
+    face, copied_members = precise_planar_ellipses(face)
+    if copied_members:
+        resolved = {entity_id: copied_members[edge] for entity_id, edge in resolved.items()}
+        if vertex_contributors is not None:
+            contributors = {copied_members[vertex]: originals for vertex, originals in vertex_contributors.items()}
+            vertex_contributors.clear()
+            vertex_contributors.update(contributors)
     return face, resolved
 
 
@@ -547,7 +747,27 @@ def sweep(profile_edges, profile_location, path_edges, path_location,
             boundaries = {edge for face in faces for edge in face.Edges()}
             for track in tracks & boundaries:
                 seed(track.wrapped, "vertex", role, "path", path_entity)
-    return attach(shape, sources)
+    shape = attach(shape, sources)
+    if solver_path_wire is None:
+        return shape
+    shape = copy(shape)
+    builder = BRep_Builder()
+    for edge in shape.Edges():
+        if edge.geomType() != "LINE":
+            continue
+        line = BRepAdaptor_Curve(edge.wrapped).Line()
+        endpoints = (TopExp.FirstVertex_s(edge.wrapped), TopExp.LastVertex_s(edge.wrapped))
+        if any(line.Distance(BRep_Tool.Pnt_s(vertex)) > BRep_Tool.Tolerance_s(vertex) for vertex in endpoints):
+            raise ValueError("welded sweep vertex is outside its curve tolerance")
+        parameters = tuple(ElCLib.Parameter_s(line, BRep_Tool.Pnt_s(vertex)) for vertex in endpoints)
+        if not all(math.isfinite(value) for value in parameters) or parameters[0] >= parameters[1]:
+            raise ValueError("welded sweep has invalid curve parameters")
+        if parameters != BRep_Tool.Range_s(edge.wrapped):
+            # STEP must use the final vertex parameters on this isolated result.
+            builder.Range(edge.wrapped, *parameters)
+            for vertex, parameter in zip(endpoints, parameters):
+                builder.UpdateVertex(vertex, parameter, edge.wrapped, BRep_Tool.Tolerance_s(vertex))
+    return shape
 
 
 def _loft_profile_wire(entity_edges, location, *, solver_wire=None, vertex_contributors=None, closed=True):
@@ -737,8 +957,8 @@ def _loft_boundary(shape, membranes, caps):
         fixer.FixOrientation()
         fixer.Perform()
         repaired = cq.Face(fixer.Result())
-        if (not repaired.isValid() or repaired.cut(expected).Area() > 1e-6
-                or expected.cut(repaired).Area() > 1e-6):
+        if (not repaired.isValid() or area(repaired.cut(expected)) > 1e-6
+                or area(expected.cut(repaired)) > 1e-6):
             raise ValueError("loft cap repair changes the authored material")
         if not repaired.isSame(face):
             context.Replace(face.wrapped, repaired.wrapped)
@@ -763,9 +983,76 @@ def _loft_boundary(shape, membranes, caps):
         raise ValueError("loft boundary does not form one shell")
     fixed = cq.Solid.makeSolid(sewn.Shells()[0])
     BRepLib.OrientClosedSolid_s(fixed.wrapped)
-    if not fixed.isValid() or not math.isclose(fixed.Volume(), shape.Volume(), rel_tol=1e-7, abs_tol=1e-6):
+    if not fixed.isValid() or not math.isclose(volume(fixed), volume(shape), rel_tol=1e-7, abs_tol=1e-6):
         raise ValueError("loft boundary repair does not preserve valid material")
     return attach(fixed, entries(sewn))
+
+
+def _full_ellipse_profile(profile):
+    wire, actual = profile
+    if wire.ShapeType() != "Wire" or len(actual) != 1:
+        return False
+    edge = next(iter(actual.values()))
+    if edge.geomType() != "ELLIPSE" or not edge.IsClosed() or len(edge.Vertices()) != 1:
+        return False
+    if set(_native_copy_members(wire)) != {edge, *_native_copy_members(edge, TopAbs_VERTEX)}:
+        return False
+    curve = BRepAdaptor_Curve(edge.wrapped)
+    return (curve.IsPeriodic() and abs(curve.Period() - math.tau) * curve.Ellipse().MajorRadius() <= 1e-9
+            and abs(curve.LastParameter() - curve.FirstParameter() - math.tau) * curve.Ellipse().MajorRadius() <= 1e-9)
+
+
+def _nurbs_loft_profile(wire, actual):
+    if not _full_ellipse_profile((wire, actual)):
+        raise ValueError("exact ellipse loft conversion requires one complete source ellipse")
+    operation = BRepBuilderAPI_NurbsConvert(wire.wrapped, True)
+    if not operation.IsDone():
+        raise ValueError("ellipse loft conversion failed")
+    converted = cq.Shape.cast(operation.Shape())
+    originals = _native_copy_members(wire)
+    members = {item: item for item in _native_copy_members(converted)}
+    original_tshapes = {item.wrapped.TShape() for item in originals}
+    if converted.ShapeType() != "Wire" or not converted.isValid() or len(originals) != len(members):
+        raise ValueError("ellipse loft conversion changed native members")
+    mapped = {}
+    for parent in originals:
+        modified = [cq.Shape.cast(item) for item in _history_shapes(operation.Modified(parent.wrapped))]
+        if len(modified) != 1 or len(operation.Generated(parent.wrapped)) or modified[0] not in members:
+            raise ValueError("ellipse loft conversion has no unique actual Modified descendant")
+        child = members[modified[0]]
+        if (child in mapped.values() or child.ShapeType() != parent.ShapeType()
+                or child.wrapped.TShape() in original_tshapes
+                or child.wrapped.Orientation() != parent.wrapped.Orientation()
+                or not child.wrapped.Location().IsEqual(parent.wrapped.Location())):
+            raise ValueError("ellipse loft conversion has unsafe native descendants")
+        if parent.ShapeType() == "Vertex":
+            if parent.Center().toTuple() != child.Center().toTuple():
+                raise ValueError("ellipse loft conversion changed its source vertex")
+        else:
+            location = TopLoc_Location()
+            original_curve = BRep_Tool.Curve_s(parent.wrapped, location, 0.0, 0.0)
+            reference = GeomConvert.CurveToBSplineCurve_s(original_curve)
+            reference.Transform(location.Transformation())
+            if child.geomType() != "BSPLINE" or BRep_Tool.Range_s(parent.wrapped) != BRep_Tool.Range_s(child.wrapped):
+                raise ValueError("ellipse loft conversion changed its complete curve")
+            curve = BRepAdaptor_Curve(child.wrapped).BSpline()
+            if (curve.Degree() != reference.Degree() or curve.NbPoles() != reference.NbPoles()
+                    or curve.NbKnots() != reference.NbKnots() or curve.IsPeriodic() != reference.IsPeriodic()
+                    or not all(curve.Knot(i) == reference.Knot(i) and curve.Multiplicity(i) == reference.Multiplicity(i)
+                               for i in range(1, curve.NbKnots() + 1))
+                    or not all(curve.Weight(i) == reference.Weight(i) > 0 for i in range(1, curve.NbPoles() + 1))):
+                raise ValueError("ellipse loft conversion changed its exact rational basis")
+            # Equal positive weights and basis bound the entire curve by the largest pole displacement.
+            if not all(math.isfinite(distance) and distance <= 1e-9
+                       for distance in (curve.Pole(i).Distance(reference.Pole(i)) for i in range(1, curve.NbPoles() + 1))):
+                raise ValueError("ellipse loft conversion changed its author support")
+        mapped[parent] = child
+    if set(mapped.values()) != set(members) or any(
+            {mapped[item] for item in _native_copy_members(parent, TopAbs_VERTEX)}
+            != set(_native_copy_members(child, TopAbs_VERTEX))
+            for parent, child in mapped.items() if parent.ShapeType() == "Edge"):
+        raise ValueError("ellipse loft conversion changed native incidence")
+    return history(converted, [wire], operation), {entity_id: mapped[edge] for entity_id, edge in actual.items()}
 
 
 def loft(section_edges, locations, feature_id, section_ids, ruled, generation=None, *, shared_profiles=None,
@@ -796,7 +1083,13 @@ def loft(section_edges, locations, feature_id, section_ids, ruled, generation=No
         else:
             retained.update((section_ids[index], entity_id) for entity_id in edges)
             profiles.append(_profile_wire(edges, location))
+    # ThruSections approximates conics at fixed Confusion tolerance; full ellipses use native rational curves.
+    exact_ellipses = all(_full_ellipse_profile(profile) for profile in profiles)
+    if exact_ellipses:
+        profiles = [_nurbs_loft_profile(*profile) for profile in profiles]
     operation = BRepOffsetAPI_ThruSections(True, ruled)
+    # Immutable mode drops OCCT compatibility vertex history; only exact ellipse curves require it.
+    operation.SetMutableInput(not exact_ellipses)
     for wire, _ in profiles:
         operation.AddWire(wire.wrapped)
     operation.Build()

@@ -1,3 +1,4 @@
+import { authorSketchArc } from "./sketchGeometry";
 import { describe, expect, it } from "vitest";
 import { parseProject, optimizationSchema, featureSchema, jointSchema, specSchema, dynamicsRunSchema, staticAnalysisRunSchema, drawingAnnotationSchema, sketchSchema, sketchSolveReportSchema } from "./schema";
 import { manufacturingSettingsSchema, sheetMetalBendDataSchema } from "./materials";
@@ -25,7 +26,7 @@ describe("parameterized sketch input contract", () => {
       constraints: [{ ...constraint, entity_ids: ids.length === 1 ? ["b"] : ids }] })).toThrow(kind === "equal" ? "相等约束" : "仅适用于直线");
   });
   it("accepts equal radii for an arc and circle and rejects a nonpositive circle", () => {
-    const arc = { entity_id: "arc", type: "arc", start: [0, 0], through: [5, 5], end: [10, 0], construction: false };
+    const arc = authorSketchArc({ entity_id: "arc", type: "arc", start: [0, 0], through: [5, 5], end: [10, 0], construction: false });
     expect(sketchSchema.parse({ ...sketch, entities: [...sketch.entities, arc], constraints: [
       { constraint_id: "equal", driving: true, kind: "equal", entity_ids: ["arc", "circle"], value: null, positions: null },
     ] }).constraints[0].kind).toBe("equal");
@@ -52,7 +53,7 @@ describe("parameterized sketch input contract", () => {
       { entity_id: "line", type: "line", start: [1, 1], end: [1, 1], construction: false },
     ], constraints: [] })).toThrow("端点不能重合");
     expect(() => sketchSchema.parse({ ...sketch, entities: [
-      { entity_id: "arc", type: "arc", start: [0, 0], through: [1, 0], end: [2, 0], construction: false },
+      { entity_id: "arc", type: "arc", start: [0, 0], through: [1, 0], end: [2, 0], construction: false, support_circle: { center_mm: [1, 0], radius_mm: 1 } },
     ], constraints: [] })).toThrow("三个不同且不共线");
   });
 });
@@ -218,7 +219,7 @@ describe("versioned CAD response boundary", () => {
     project.sketches.push({
       sketch_id: "arc-sketch", name: "半圆轮廓", plane: "XY", origin: [0, 0, 0], datum_definition_id: null, datum_id: null,
       entities: [
-        { entity_id: "arc", type: "arc", start: [2, 0], through: [0, 2], end: [-2, 0], construction: false },
+        authorSketchArc({ entity_id: "arc", type: "arc", start: [2, 0], through: [0, 2], end: [-2, 0], construction: false }),
         { entity_id: "chord", type: "line", start: [-2, 0], end: [2, 0], construction: false },
       ],
       constraints: [

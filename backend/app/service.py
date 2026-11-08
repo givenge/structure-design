@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import hmac
 import json
 import math
 import multiprocessing
@@ -22,6 +23,7 @@ from pydantic import Field, ValidationError, model_validator
 
 from .artifact_files import file_record
 from .domain import derived_edge_point
+from .domain import SketchEntity, SketchProjectionSource, SketchSectionSource, SketchSectionLoopSource
 from .dynamics import AnalysisRun, DynamicsRequest, TrajectoryCheck, _rotate, prepare_dynamics, run_chrono
 from .domain import MAX_STEP_IMPORT_BYTES, PARAMETERS, SOLID_ROOT_TYPES, AssemblyMate, Datum, DatumRecovery, DatumSourcePlane, DesignBrief, DrawingAnnotation, ExtractedRequirement, Feature, GeometryResult, Joint, MateSolveReport, ManufacturingRuleSet, ManufacturingSettings, Material, PartDefinition, PartInstance, Pose, Project, SheetMetalBendData, Sketch, SketchSolveReport, Specification, StepImport, StrictModel, TopologyOrigin, analyze_design_brief, brep_reference_id, default_project, invalidated_features, joint_topology, now
 from .materials import material_catalog
@@ -136,6 +138,62 @@ class UpdateSketchArguments(StrictModel):
     sketch: Sketch
 
 
+class SketchProjectionDraft(Sketch):
+    entities: list[SketchEntity] = Field(default_factory=list, max_length=64)
+
+
+class SketchProjectionRequest(StrictModel):
+    source_feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    part_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    reference_id: str = Field(pattern=r"^brep_[a-f0-9]{64}$")
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    design_version: int = Field(ge=1, strict=True)
+    entity_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    constraint_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class SketchSectionRequest(SketchProjectionRequest):
+    definition_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class SketchSectionFaceRequest(StrictModel):
+    entity_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    reference_id: str = Field(pattern=r"^brep_[a-f0-9]{64}$")
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class SketchSectionLoopRequest(StrictModel):
+    definition_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    source_feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    part_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    design_version: int = Field(ge=1, strict=True)
+    constraint_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    face_references: list[SketchSectionFaceRequest] = Field(min_length=4, max_length=4)
+
+    @model_validator(mode="after")
+    def unique_faces(self):
+        if (len({item.entity_id for item in self.face_references}) != 4
+                or len({item.reference_id for item in self.face_references}) != 4
+                or any(item.reference_id != brep_reference_id(self.design_version, self.part_id, "face", item.fingerprint)
+                       for item in self.face_references)):
+            raise ValueError("Section loop requires four distinct entity IDs and version-bound Face selections")
+        return self
+
+
+class PreviewSketchArguments(StrictModel):
+    sketch: Sketch | SketchProjectionDraft
+    projection: SketchProjectionRequest | None = None
+    section: SketchSectionRequest | SketchSectionLoopRequest | None = None
+
+    @model_validator(mode="after")
+    def projection_draft(self):
+        if self.projection is not None and self.section is not None:
+            raise ValueError("Projection and Section requests are mutually exclusive")
+        if not self.sketch.entities and self.projection is None and self.section is None:
+            raise ValueError("An empty preview draft requires a model-derived request")
+        return self
+
+
 class DeleteSketchArguments(StrictModel):
     sketch_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
 
@@ -226,7 +284,7 @@ TOOL_ARGUMENTS = {
     "recompute_model": EmptyArguments, "apply_design_changes": ApplyDesignChangesArguments,
     "set_parameter_locks": SetParameterLocksArguments,
     "list_sketches": EmptyArguments, "create_sketch": CreateSketchArguments,
-    "update_sketch": UpdateSketchArguments, "preview_sketch": CreateSketchArguments, "delete_sketch": DeleteSketchArguments,
+    "update_sketch": UpdateSketchArguments, "preview_sketch": PreviewSketchArguments, "delete_sketch": DeleteSketchArguments,
     "list_assembly": EmptyArguments, "create_part_instance": CreatePartInstanceArguments,
     "update_part_instance_pose": UpdatePartInstancePoseArguments,
     "update_part_manufacturing": UpdatePartManufacturingArguments,
@@ -649,7 +707,12 @@ class DesignService:
             if geometry.get("protocol_version") != "1" or geometry.get("design_version") != project.current_version:
                 raise DesignError("stale_geometry", "CAD 协议或设计版本不一致", 500)
             try:
+                for report in geometry.get("sketch_reports", []):
+                    if any(type(report.get(key)) is not int for key in
+                           ("entity_count", "constraint_count", "degrees_of_freedom", "wire_count", "closed_wire_count")):
+                        raise ValueError("CAD sketch report counts must be integers")
                 geometry = GeometryResult.model_validate(geometry).model_dump(exclude_none=True)
+                self._refresh_projection_sketches(project, geometry.pop("projection_sketches"))
                 reports = geometry["sketch_reports"]
                 for sketch in project.sketches:
                     matching = [report for report in reports if report["sketch_id"] == sketch.sketch_id]
@@ -670,6 +733,10 @@ class DesignService:
             project.geometry = geometry
             self._sync_part_instances(project, geometry, imported_nodes)
             self._rebind_topology_datums(project, datum_recoveries)
+            try:
+                self._validate_projection_reports(project, geometry["sketch_reports"])
+            except ValueError as exc:
+                raise DesignError("invalid_geometry_protocol", "CAD 投影报告未绑定当前草图和平面；已拒绝保存", 500) from exc
             self._rebind_topology_annotations(project)
             for record in imported_files:
                 imported = next((item for item in project.step_imports if item.import_id == record["import_id"]), None)
@@ -836,6 +903,11 @@ class DesignService:
         for annotation in project.drawing_annotations:
             if annotation.brep_reference_id is not None and annotation.topology_origin is None:
                 annotation.topology_origin = TopologyOrigin(project_id=project.id, design_version=project.current_version)
+        for sketch in project.sketches:
+            for constraint in sketch.constraints:
+                source = constraint.projection_source or constraint.section_source
+                if source is not None and source.topology_origin is None:
+                    source.topology_origin = TopologyOrigin(project_id=project.id, design_version=project.current_version)
         project.id, project.current_version, project.created_at = str(uuid4()), 1, now()
         project.ai_paused = True
         for record in project.step_imports:
@@ -1001,6 +1073,27 @@ class DesignService:
             raise
         return project
 
+    @staticmethod
+    def _datum_affects_geometry(project, tool, args):
+        if tool not in ("create_datum", "update_datum", "delete_datum"):
+            return False
+        datum_id = args.datum_id if tool == "delete_datum" else args.datum.datum_id
+        definition = next((item for item in project.part_definitions if item.definition_id == args.definition_id), None)
+        sketches = any(sketch.datum_definition_id == args.definition_id and sketch.datum_id == datum_id
+                       for sketch in project.sketches)
+        features = definition is not None and any(
+            definition.source_part_id in feature.depends_on and (
+                feature.type == "pattern" and feature.parameters.get("datum_id") == datum_id
+                or feature.type == "draft" and datum_id in (
+                    feature.parameters.get("axis_datum_id"), feature.parameters.get("neutral_plane_datum_id")))
+            for feature in project.features)
+        if not sketches and not features:
+            return False
+        if tool != "update_datum":
+            return True
+        existing = next((item for item in definition.datums if item.datum_id == datum_id), None) if definition else None
+        return existing is None or existing.model_dump(exclude={"name"}) != args.datum.model_dump(exclude={"name"})
+
     def _apply_change(self, project, tool, args, actor, ai_authorized_component_deletions=None,
                       reference_instances=None):
         changed = set()
@@ -1043,6 +1136,7 @@ class DesignService:
             if any(sketch.sketch_id == args.sketch.sketch_id for sketch in project.sketches):
                 raise DesignError("sketch_exists", "草图标识已存在", 409)
             self._validate_sketch_datum(project, args.sketch)
+            self._validate_sketch_projections(project, args.sketch)
             project.sketches.append(args.sketch)
         elif tool == "update_sketch":
             index = next((i for i, sketch in enumerate(project.sketches)
@@ -1050,6 +1144,7 @@ class DesignService:
             if index is None:
                 raise DesignError("sketch_not_found", "指定草图不存在", 404)
             self._validate_sketch_datum(project, args.sketch)
+            self._validate_sketch_projections(project, args.sketch, project.sketches[index])
             project.sketches[index] = args.sketch.model_copy(update={
                 "created_at": project.sketches[index].created_at, "modified_at": now()})
         elif tool == "delete_sketch":
@@ -1169,9 +1264,9 @@ class DesignService:
             raise DesignError("stale_sketch_datum", "局部草图平面的 B-rep 来源属于旧修订，请重新选择基准面", 409)
 
     @staticmethod
-    def _validate_reference_dimensions(sketch, report):
+    def _validate_reference_dimensions(sketch, report, additional_constraints=0):
         expected = {item.constraint_id: item.kind for item in sketch.constraints if not item.driving}
-        if expected and report["constraint_count"] != len(sketch.constraints):
+        if expected and report["constraint_count"] != len(sketch.constraints) + additional_constraints:
             raise ValueError("Reference dimension report count must match the current sketch")
         if report["status"] in ("contradictory", "invalid_geometry"):
             expected = {}
@@ -1180,7 +1275,233 @@ class DesignService:
         if len(actual) != len(measured) or actual != expected:
             raise ValueError("Reference dimension results must match the current source IDs and kinds")
 
-    async def _solve_sketch_preview(self, project, sketch):
+    @staticmethod
+    def _validate_projection_report(project, sketch, report):
+        derived_ids = {entity_id for item in sketch.constraints if item.kind in ("model_projection", "model_section") for entity_id in item.entity_ids}
+        if (any(type(report.get(key)) is not int for key in ("entity_count", "constraint_count", "degrees_of_freedom"))
+                or any(report.get(key) != getattr(sketch, key) for key in
+                ("sketch_id", "plane", "origin", "datum_definition_id", "datum_id"))
+                or report["entity_count"] != len(sketch.entities)
+                or report["constraint_count"] != len(sketch.constraints)
+                or report["status"] in ("contradictory", "invalid_geometry")
+                or (report["status"] == "fully_constrained" or derived_ids == {item.entity_id for item in sketch.entities})
+                and report["degrees_of_freedom"] != 0):
+            raise ValueError("Projection report does not match its resolved sketch")
+        datum = next((datum for definition in project.part_definitions
+                      if definition.definition_id == sketch.datum_definition_id
+                      for datum in definition.datums if datum.datum_id == sketch.datum_id), None)
+        frame = report.get("plane_frame")
+        if datum is None or datum.kind != "plane" or datum.status != "valid" or frame is None:
+            raise ValueError("Projection report requires its valid target plane frame")
+        rotation = [value / math.hypot(*datum.pose.rotation_xyzw) for value in datum.pose.rotation_xyzw]
+        x_dir, normal = {"XY": ([1, 0, 0], [0, 0, 1]), "XZ": ([1, 0, 0], [0, -1, 0]),
+                         "YZ": ([0, 1, 0], [1, 0, 0])}[sketch.plane]
+        offset = _rotate(rotation, sketch.origin)
+        expected = {"origin_mm": [datum.pose.translation_mm[i] + offset[i] for i in range(3)],
+                    "x_dir": _rotate(rotation, x_dir), "normal": _rotate(rotation, normal)}
+        if any(not math.isfinite(error := math.dist(frame[key], expected[key])) or error > 1e-9 for key in expected):
+            raise ValueError("Projection report frame differs from the current target datum")
+
+    @classmethod
+    def _validate_projection_reports(cls, project, reports):
+        for sketch in project.sketches:
+            if not any(item.kind in ("model_projection", "model_section") for item in sketch.constraints):
+                continue
+            matching = [item for item in reports if item["sketch_id"] == sketch.sketch_id]
+            if len(matching) != 1:
+                raise ValueError("CAD must report exactly every linked sketch once")
+            cls._validate_projection_report(project, sketch, matching[0])
+
+    @classmethod
+    def _validate_projection_selection(cls, project, selection):
+        loop = isinstance(selection, (SketchSectionLoopRequest, SketchSectionLoopSource))
+        section = loop or isinstance(selection, (SketchSectionRequest, SketchSectionSource))
+        error = "invalid_section_source" if section else "invalid_projection_source"
+        if selection.design_version != project.current_version:
+            raise DesignError("stale_brep_reference", "投影来源属于旧修订，请重新选择", 409)
+        part = next((item for item in (project.geometry or {}).get("parts", [])
+                     if item.get("part_id") == selection.part_id), None)
+        instance = next((item for item in project.instances if item.instance_id == selection.part_id), None)
+        definition = next((item for item in project.part_definitions
+                           if instance and item.definition_id == instance.definition_id), None)
+        producer = next((item for item in project.features if item.feature_id == selection.source_feature_id), None)
+        if (project.geometry is None or project.geometry.get("design_version") != project.current_version
+                or definition is None or definition.import_id is not None
+                or producer is None or producer.type != "extrude" or producer.depends_on
+                or definition.source_part_id != producer.feature_id
+                or section and (selection.definition_id != definition.definition_id or instance.parent_instance_id is not None)):
+            raise DesignError(error, "交线须选择同版原生拉伸根体的唯一侧面" if section else
+                              "投影须选择同版原生拉伸根体的唯一直线、圆或圆弧", 422)
+        if isinstance(selection, (SketchProjectionSource, SketchSectionSource, SketchSectionLoopSource)) and (
+                selection.definition_id != definition.definition_id
+                or producer.created_at != selection.source_feature_created_at):
+            raise DesignError(error, "来源身份与当前选择不一致", 422)
+        members = (selection.components if isinstance(selection, SketchSectionLoopSource) else selection.face_references) if loop else [selection]
+        references, endpoint_sets = [], []
+        for member in members:
+            reference = next((item for item in (part or {}).get("topology_refs", [])
+                              if item.get("reference_id") == member.reference_id), None)
+            endpoints = [item.get("endpoint_source_key") for item in (reference or {}).get("derived_points", [])
+                         if item.get("point_role") == "endpoint" and item.get("source_status") == "unique"]
+            if (reference is None or reference.get("kind") != ("face" if section else "edge")
+                    or reference.get("geometry_type") not in (("PLANE",) if loop else ("CYLINDER",) if section else ("LINE", "CIRCLE"))
+                    or reference.get("design_version") != project.current_version or not reference.get("selectable")
+                    or reference.get("fingerprint") != member.fingerprint or cls._proven_source_key(reference) is None
+                    or member.reference_id != brep_reference_id(selection.design_version, selection.part_id, "face" if section else "edge", member.fingerprint)
+                    or len(endpoints) not in ((0,) if section else (2,) if reference.get("geometry_type") == "LINE" else (0, 2))
+                    or None in endpoints or len(set(endpoints)) != len(endpoints)):
+                raise DesignError(error, "交线须选择同版原生拉伸根体的唯一侧面" if section else
+                                  "投影须选择同版原生拉伸根体的唯一直线、圆或圆弧", 422)
+            if isinstance(selection, SketchSectionLoopSource):
+                if member.source_face_key != cls._proven_source_key(reference):
+                    raise DesignError(error, "来源身份与当前选择不一致", 422)
+            elif isinstance(selection, (SketchProjectionSource, SketchSectionSource)) and (
+                    (selection.source_face_key if section else selection.source_key) != cls._proven_source_key(reference)
+                    or set(selection.endpoint_source_keys) != set(endpoints)):
+                raise DesignError(error, "来源身份与当前选择不一致", 422)
+            references.append(reference)
+            endpoint_sets.append(endpoints)
+        if loop and len({cls._proven_source_key(item) for item in references}) != 4:
+            raise DesignError(error, "交线须选择四个不同的原生侧面", 422)
+        return definition, producer, references if loop else references[0], [] if loop else endpoint_sets[0]
+
+    @classmethod
+    def _validate_sketch_projections(cls, project, sketch, existing=None):
+        previous = {entity_id: item for item in (existing.constraints if existing else [])
+                    if item.kind in ("model_projection", "model_section") for entity_id in item.entity_ids}
+        incoming = {entity_id: item for item in sketch.constraints if item.kind in ("model_projection", "model_section") for entity_id in item.entity_ids}
+        prior_relations = {item.constraint_id: item for item in previous.values()}
+        for constraint in sketch.constraints:
+            if constraint.constraint_id in prior_relations and constraint != prior_relations[constraint.constraint_id]:
+                raise DesignError("projection_locked", "模型关联不能单独解除或换源，请删除完整实体后重新创建", 422)
+        entities = {item.entity_id: item for item in sketch.entities}
+        frame_changed = existing is not None and any(getattr(existing, key) != getattr(sketch, key)
+            for key in ("plane", "origin", "datum_definition_id", "datum_id"))
+        for entity_id, original in previous.items():
+            if entity_id not in entities:
+                continue
+            if entity_id not in incoming or incoming[entity_id] != original:
+                raise DesignError("projection_locked", "模型关联不能单独解除或换源，请删除完整实体后重新创建", 422)
+            old = next(item for item in existing.entities if item.entity_id == entity_id)
+            current = entities[entity_id]
+            if not frame_changed and old.model_dump(exclude={"construction"}) != current.model_dump(exclude={"construction"}):
+                raise DesignError("projection_locked", "关联坐标由模型驱动，不能直接编辑", 422)
+        for constraint in sketch.constraints:
+            if constraint.kind not in ("model_projection", "model_section") or set(constraint.entity_ids) <= previous.keys():
+                continue
+            source = constraint.projection_source or constraint.section_source
+            if source.topology_origin is not None:
+                raise DesignError("invalid_section_source" if constraint.kind == "model_section" else "invalid_projection_source",
+                                  "新增关联必须选择当前项目来源", 422)
+            definition, _, _, _ = cls._validate_projection_selection(project, source)
+            if definition.definition_id != sketch.datum_definition_id:
+                raise DesignError("invalid_section_source" if constraint.kind == "model_section" else "invalid_projection_source",
+                                  "来源身份或目标基准与当前选择不一致", 422)
+
+    async def _validate_new_projection_bindings(self, project, sketch):
+        from .sketch_projection import _projection_geometry_matches
+
+        existing = next((item for item in project.sketches if item.sketch_id == sketch.sketch_id), None)
+        self._validate_sketch_projections(project, sketch, existing)
+        previous = {entity_id for item in (existing.constraints if existing else []) if item.kind in ("model_projection", "model_section") for entity_id in item.entity_ids}
+        added = {entity_id for item in sketch.constraints if item.kind in ("model_projection", "model_section") for entity_id in item.entity_ids} - previous
+        if not added:
+            return
+        resolved = await self._solve_sketch_preview(project, sketch)
+        if resolved["report"]["status"] in ("contradictory", "invalid_geometry"):
+            raise DesignError("geometry_failure", "投影草图求解失败；项目未修改", diagnostics=resolved["report"]["diagnostics"])
+        actual = {item["entity_id"]: item for item in resolved["entities"]}
+        for entity in sketch.entities:
+            if entity.entity_id in added and (entity.entity_id not in actual or not
+                    _projection_geometry_matches(entity.model_dump(), actual[entity.entity_id])):
+                raise DesignError("projection_locked", "关联坐标必须来自真实上游模型，请重新预览", 422)
+
+    @classmethod
+    def _validate_projection_preview(cls, project, requested, resolved, entities, projection, section=None):
+        proposal = section or projection
+        loop = isinstance(section, SketchSectionLoopRequest)
+        added_ids, added_type = [], None
+        excluded = {"entities", "constraints"}
+        if (section and not any(item.sketch_id == requested.sketch_id for item in project.sketches)
+                and not any(item.kind == "model_section" for item in requested.constraints)):
+            excluded.update(("created_at", "modified_at"))
+        if requested.model_dump(exclude=excluded) != resolved.model_dump(exclude=excluded):
+            raise ValueError("Projection preview changed its target sketch metadata")
+        expected = requested.constraints
+        if proposal:
+            if len(resolved.constraints) != len(expected) + 1 or resolved.constraints[:-1] != expected:
+                raise ValueError("Projection proposal changed existing constraints")
+            added = resolved.constraints[-1]
+            if (added.kind != ("model_section" if section else "model_projection") or added.constraint_id != proposal.constraint_id
+                    or set(added.entity_ids) != ({item.entity_id for item in section.face_references} if loop else {proposal.entity_id})):
+                raise ValueError("Projection proposal changed the requested IDs")
+            source = added.projection_source or added.section_source
+            if loop:
+                if not isinstance(source, SketchSectionLoopSource) or {
+                        (item.entity_id, item.reference_id, item.fingerprint) for item in source.components} != {
+                        (item.entity_id, item.reference_id, item.fingerprint) for item in section.face_references}:
+                    raise ValueError("Section proposal changed its entity/Face selection pairs")
+            elif isinstance(source, SketchSectionLoopSource):
+                raise ValueError("Section proposal changed its source type")
+            keys = ("source_feature_id", "part_id", "design_version") + (() if loop else ("reference_id", "fingerprint")) + (("definition_id",) if section else ())
+            if any(getattr(source, key) != getattr(proposal, key) for key in keys):
+                raise ValueError("Projection proposal changed the selected source")
+            definition, _, reference, endpoints = cls._validate_projection_selection(project, source)
+            if source.topology_origin is not None or definition.definition_id != resolved.datum_definition_id:
+                raise ValueError("Projection proposal changed its source context or target definition")
+            added_ids = added.entity_ids
+            added_type = "line" if loop else "circle" if section else "line" if reference["geometry_type"] == "LINE" else "arc" if endpoints else "circle"
+        elif resolved.constraints != expected:
+            raise ValueError("Projection preview changed its immutable source relationships")
+        for constraint in resolved.constraints:
+            if constraint.kind == "model_section":
+                from .sketch_section import _line_loop_key, section_component_key
+                source = constraint.section_source
+                sketch_value, source_value = resolved.model_dump(), source.model_dump()
+                if isinstance(source, SketchSectionLoopSource):
+                    if (any(item.component_source_key != _line_loop_key(sketch_value, source_value, constraint.constraint_id, "edge", item.source_face_key)
+                            for item in source.components)
+                            or any(item.endpoint_source_key != _line_loop_key(sketch_value, source_value, constraint.constraint_id, "vertex", item.source_axial_edge_key)
+                                   for item in source.endpoints)):
+                        raise ValueError("Section preview changed its shared operation or parent/target creation identities")
+                elif source.component_source_key != section_component_key(sketch_value, source_value, constraint.constraint_id):
+                    raise ValueError("Section preview changed its operation or target creation identity")
+        if entities != [item.model_dump() for item in resolved.entities]:
+            raise ValueError("Projection preview entities differ from its resolved sketch")
+        previous = {item.entity_id: item for item in requested.entities}
+        expected_ids = list(previous) + added_ids
+        if [item.entity_id for item in resolved.entities] != expected_ids:
+            raise ValueError("Projection preview changed its entity identities")
+        for entity in resolved.entities:
+            old = previous.get(entity.entity_id)
+            if old is not None and (entity.type != old.type or entity.construction != old.construction):
+                raise ValueError("Projection preview changed entity type or construction")
+            if old is None:
+                if entity.type != added_type or not entity.construction:
+                    raise ValueError("A projection proposal must add construction entities matching its source curves")
+
+    @staticmethod
+    def _refresh_projection_sketches(project, recoveries):
+        expected = {item.sketch_id: item for item in project.sketches
+                    if any(constraint.kind in ("model_projection", "model_section") for constraint in item.constraints)}
+        resolved = {item["sketch_id"]: Sketch.model_validate(item) for item in recoveries}
+        if len(resolved) != len(recoveries) or set(resolved) != set(expected):
+            raise ValueError("CAD must resolve exactly every linked sketch once")
+        for sketch_id, original in expected.items():
+            updated = resolved[sketch_id]
+            if original.model_dump(exclude={"entities"}) != updated.model_dump(exclude={"entities"}):
+                raise ValueError("CAD changed projection identity or authored sketch metadata")
+            projected = {entity_id for item in original.constraints if item.kind in ("model_projection", "model_section") for entity_id in item.entity_ids}
+            if len(original.entities) != len(updated.entities):
+                raise ValueError("CAD changed projection sketch entities")
+            for old, current in zip(original.entities, updated.entities):
+                excluded = {"line": {"start", "end"}, "circle": {"center", "radius"},
+                            "arc": {"start", "through", "end", "support_circle"}}.get(old.type, set()) if old.entity_id in projected else set()
+                if old.model_dump(exclude=excluded) != current.model_dump(exclude=excluded):
+                    raise ValueError("CAD changed ordinary authored geometry or projected entity identity")
+            project.sketches[project.sketches.index(original)] = updated
+
+    async def _solve_sketch_preview(self, project, sketch, projection=None, section=None):
         if self.sketch_preview_slot.locked():
             raise DesignError("sketch_preview_busy", "草图求解正在运行，请稍后重试", 429)
         datum = next((datum for definition in project.part_definitions
@@ -1188,6 +1509,15 @@ class DesignService:
                       for datum in definition.datums if datum.datum_id == sketch.datum_id), None)
         payload = {"sketch": sketch.model_dump(), "source_version": project.current_version,
                    "datum": datum.model_dump() if datum else None}
+        proposal = section or projection
+        added_entity_count = len(section.face_references) if isinstance(section, SketchSectionLoopRequest) else int(proposal is not None)
+        linked = proposal is not None or any(item.kind in ("model_projection", "model_section") for item in sketch.constraints)
+        if linked:
+            payload.update(project=project.model_dump(), projection_request=projection.model_dump() if projection else None)
+            if section:
+                payload["section_request"] = section.model_dump()
+            response_key = os.urandom(32)
+            payload["_response_key"] = response_key.hex()
         async with self.sketch_preview_slot:
             process = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "app.sketch_solver", cwd=Path(__file__).resolve().parents[1],
@@ -1198,12 +1528,32 @@ class DesignService:
                 if process.returncode:
                     raise DesignError("sketch_preview_failed", "草图预览进程失败；项目未修改", 422)
                 result = json.loads(output)
+                if not isinstance(result, dict):
+                    raise ValueError("Sketch preview response must be an object")
+                if linked:
+                    signature = result.pop("_response_mac", None)
+                    signed = json.dumps(result, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+                    if not isinstance(signature, str) or not hmac.compare_digest(signature, hmac.digest(response_key, signed, "sha256").hex()):
+                        raise ValueError("Native sketch preview response integrity check failed")
+                if result.get("error"):
+                    raise DesignError("invalid_section_source" if section or any(item.kind == "model_section" for item in sketch.constraints)
+                                      else "invalid_projection_source", str(result["error"]), 422)
+                if any(type(result["report"].get(key)) is not int for key in
+                       ("entity_count", "constraint_count", "degrees_of_freedom", "wire_count", "closed_wire_count")):
+                    raise ValueError("Sketch preview report counts must be integers")
                 report = SketchSolveReport.model_validate(result["report"]).model_dump()
                 if (type(result.get("source_version")) is not int or result["source_version"] != project.current_version
-                        or report["sketch_id"] != sketch.sketch_id or report["entity_count"] != len(sketch.entities)
-                        or report["constraint_count"] != len(sketch.constraints)):
+                        or report["sketch_id"] != sketch.sketch_id or report["entity_count"] != len(sketch.entities) + added_entity_count
+                        or report["constraint_count"] != len(sketch.constraints) + (proposal is not None)):
                     raise ValueError("Sketch preview does not match its current source")
-                self._validate_reference_dimensions(sketch, report)
+                successful = report["status"] not in ("contradictory", "invalid_geometry")
+                if linked and successful:
+                    resolved = Sketch.model_validate(result["sketch"])
+                    self._validate_projection_preview(project, sketch, resolved, result["entities"], projection, section)
+                    self._validate_projection_report(project, resolved, report)
+                elif linked and (result.get("sketch") is not None or result["entities"]):
+                    raise ValueError("A failed projection preview cannot expose adoptable geometry")
+                self._validate_reference_dimensions(sketch, report, additional_constraints=proposal is not None)
                 result["report"] = report
                 return result
             except asyncio.TimeoutError:
@@ -1718,16 +2068,34 @@ class DesignService:
             if project.current_version != expected_version:
                 raise DesignError("version_conflict", "设计已被其他操作修改，请加载最新版本", 409,
                                   current_version=project.current_version)
+            for change_tool, change_args in parsed:
+                if change_tool not in ("create_sketch", "update_sketch"):
+                    continue
+                incoming = change_args.sketch
+                previous = next((item for item in project.sketches if item.sketch_id == incoming.sketch_id), None)
+                prior_ids = {entity_id for item in (previous.constraints if previous else []) if item.kind in ("model_projection", "model_section") for entity_id in item.entity_ids}
+                added = [item for item in incoming.constraints if item.kind in ("model_projection", "model_section") and not set(item.entity_ids) <= prior_ids]
+                if added:
+                    sources = {(item.projection_source or item.section_source).source_feature_id for item in added}
+                    profiles = {item.parameters["sketch_id"] for item in project.features if item.feature_id in sources}
+                    for other_tool, other_args in parsed:
+                        if (other_tool in ("update_feature_parameters", "delete_feature") and other_args.feature_id in sources
+                                or other_tool == "update_sketch" and other_args.sketch.sketch_id in profiles
+                                or other_tool in ("create_datum", "update_datum")
+                                and other_args.definition_id == incoming.datum_definition_id and other_args.datum.datum_id == incoming.datum_id):
+                            raise DesignError("stale_projection_context", "请先保存上游模型或基准修改，再重新选择投影来源", 409)
+                await self._validate_new_projection_bindings(project, incoming)
             changed = set()
             # Selections belong to the saved geometry, even if an earlier command moves its instance.
             reference_instances = [item.model_copy(deep=True) for item in project.instances]
+            recompute = any(tool not in NO_RECOMPUTE_WRITES or self._datum_affects_geometry(project, tool, change_args)
+                            for tool, change_args in parsed)
             for tool, change_args in parsed:
                 changed.update(self._apply_change(project, tool, change_args, actor,
                                                   ai_authorized_component_deletions,
                                                   reference_instances=reference_instances))
             if actor == "user":
                 project.ai_paused = True
-            recompute = not all(tool in NO_RECOMPUTE_WRITES for tool, _ in parsed)
             if recompute:
                 project.geometry = None
             project = Project.model_validate(project.model_dump())
@@ -2017,10 +2385,27 @@ class DesignService:
                 return read_result([sketch.model_dump() for sketch in project.sketches])
             if tool == "preview_sketch":
                 self._validate_sketch_datum(project, args.sketch)
+                existing = next((item for item in project.sketches if item.sketch_id == args.sketch.sketch_id), None)
+                self._validate_sketch_projections(project, args.sketch, existing)
+                proposal = args.section or args.projection
+                proposal_ids = ([item.entity_id for item in args.section.face_references] if isinstance(args.section, SketchSectionLoopRequest)
+                                else [proposal.entity_id] if proposal else [])
+                if proposal:
+                    definition, _, _, _ = self._validate_projection_selection(project, proposal)
+                    if definition.definition_id != args.sketch.datum_definition_id:
+                        raise DesignError("invalid_section_source" if args.section else "invalid_projection_source",
+                                          "来源与目标草图须属于同一零件定义", 422)
+                    if (set(proposal_ids).intersection(item.entity_id for item in args.sketch.entities)
+                            or proposal.constraint_id in {item.constraint_id for item in args.sketch.constraints}):
+                        raise DesignError("invalid_section_source" if args.section else "invalid_projection_source",
+                                          "关联实体和关系标识必须为新标识", 422)
                 sketches = [item for item in project.sketches if item.sketch_id != args.sketch.sketch_id] + [args.sketch]
-                if len(sketches) > 100 or sum(len(item.entities) for item in sketches) > 512 or sum(len(item.constraints) for item in sketches) > 1024:
+                if (len(sketches) > 100 or sum(len(item.entities) for item in sketches) + len(proposal_ids) > 512
+                        or sum(len(item.constraints) for item in sketches) + (proposal is not None) > 1024
+                        or len(args.sketch.entities) + len(proposal_ids) > 64
+                        or len(args.sketch.constraints) + (proposal is not None) > 128):
                     raise DesignError("sketch_budget", "草图超出项目求解预算", 422)
-                result = await self._solve_sketch_preview(project, args.sketch)
+                result = await self._solve_sketch_preview(project, args.sketch, args.projection, args.section)
                 project = self.store.assert_version(project_id, expected_version)
                 if actor_user_id and not self.store.can_write_project(project_id, actor_user_id):
                     raise DesignError("permission_revoked", "项目写入权限已撤销", 403)
@@ -2075,6 +2460,7 @@ class DesignService:
                     recompute=solved, actor_user_id=actor_user_id, task_context=commit_context)
                 return project, report.model_dump(mode="json")
             if tool in ("create_sketch", "update_sketch"):
+                await self._validate_new_projection_bindings(project, args.sketch)
                 self._apply_change(project, tool, args, actor)
                 project = Project.model_validate(project.model_dump())
                 if actor == "user":
@@ -2085,6 +2471,7 @@ class DesignService:
                                             actor_user_id=actor_user_id, task_context=commit_context)
                 return project, result
             if tool in MECHANISM_WRITES:
+                recompute = self._datum_affects_geometry(project, tool, args)
                 self._apply_mechanism_change(project, tool, args, actor)
                 project = Project.model_validate(project.model_dump())
                 if actor == "user":
@@ -2097,7 +2484,7 @@ class DesignService:
                 result = {"id": entity_id, "version": expected_version + 1}
                 commit_context = None if task_context is None else {**task_context, "result": result}
                 project = await self.commit(project, expected_version, set(), tool, actor, tool.replace("_", " "),
-                                            recompute=False, actor_user_id=actor_user_id,
+                                            recompute=recompute, actor_user_id=actor_user_id,
                                             task_context=commit_context)
                 return project, result
             if tool in ("create_part_instance", "update_part_instance_pose", "delete_part_instance"):

@@ -1,4 +1,5 @@
 """Real STEP edge annotations across the normalized-length sampling correction."""
+from sketch_fixtures import authored_arc
 
 import copy
 import math
@@ -25,8 +26,8 @@ def annotated_arc_project(client):
             {"tool": "create_sketch", "arguments": {"sketch": {
                 "sketch_id": "arc-profile", "name": "半圆截面", "plane": "XY",
                 "entities": [
-                    {"entity_id": "arc", "type": "arc", "start": [10, 0],
-                     "through": [0, 10], "end": [-10, 0]},
+                    authored_arc({"entity_id": "arc", "type": "arc", "start": [10, 0],
+                     "through": [0, 10], "end": [-10, 0]}),
                     {"entity_id": "chord", "type": "line", "start": [-10, 0], "end": [10, 0]},
                 ],
                 "constraints": [{"kind": "fixed", "entity_ids": [entity_id]}

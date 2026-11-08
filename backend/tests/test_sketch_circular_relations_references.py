@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import copy
 import math
 
@@ -17,8 +18,8 @@ def circular_entity(entity_id, kind, center, radius, *, construction=False, dire
     cx, cy = center
     if kind == "circle":
         return {"entity_id": entity_id, "type": "circle", "center": list(center), "radius": radius, "construction": construction}
-    return {"entity_id": entity_id, "type": "arc", "start": [cx + radius, cy],
-            "through": [cx, cy + direction * radius], "end": [cx - radius, cy], "construction": construction}
+    return authored_arc({"entity_id": entity_id, "type": "arc", "start": [cx + radius, cy],
+            "through": [cx, cy + direction * radius], "end": [cx - radius, cy], "construction": construction})
 
 
 def actual_circle(entity):

@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import pytest
 import cadquery as cq
 from fastapi.testclient import TestClient
@@ -14,7 +15,7 @@ def rectangle_with_arc():
         {"entity_id": "right", "type": "line", "start": [20, 0], "end": [20, 10]},
         {"entity_id": "top", "type": "line", "start": [20, 10], "end": [0, 10]},
         {"entity_id": "left", "type": "line", "start": [0, 10], "end": [0, 0]},
-        {"entity_id": "arc", "type": "arc", "start": [24, 0], "through": [25, 1], "end": [26, 0]},
+        authored_arc({"entity_id": "arc", "type": "arc", "start": [24, 0], "through": [25, 1], "end": [26, 0]}),
     ]
     constraints = []
     for index, name in enumerate(("bottom", "right", "top", "left")):

@@ -1,3 +1,4 @@
+import { authorSketchArc } from "./sketchGeometry";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +13,7 @@ const source = () => ({
     { entity_id: "b", type: "point", position: [-4, 3], construction: true },
     { entity_id: "line", type: "line", start: [0, 0], end: [10, 0], construction: true },
     { entity_id: "other", type: "line", start: [0, 0], end: [0, 10], construction: true },
-    { entity_id: "arc", type: "arc", start: [5, 0], through: [0, 5], end: [-5, 0], construction: true },
+    authorSketchArc({ entity_id: "arc", type: "arc", start: [5, 0], through: [0, 5], end: [-5, 0], construction: true }),
     { entity_id: "circle", type: "circle", center: [2, 3], radius: 5, construction: true },
   ], constraints: [], created_at: "2026-11-04T00:00:00Z", modified_at: "2026-11-04T00:00:00Z",
 });
@@ -134,7 +135,7 @@ describe("reference annotations use current solved geometry", () => {
       { entity_id: "a", type: "point", position: [0, 0], construction: true },
       { entity_id: "b", type: "point", position: [0, 0], construction: true },
       { entity_id: "circle", type: "circle", center: [0, 0], radius: 5, construction: true },
-      { entity_id: "arc", type: "arc", start: [6, 20], through: [0, 26], end: [-6, 20], construction: true },
+      authorSketchArc({ entity_id: "arc", type: "arc", start: [6, 20], through: [0, 26], end: [-6, 20], construction: true }),
     ];
     const dimensions = [
       ["distance", ["a", "b"], 0], ["horizontal_distance", ["a", "b"], 0], ["vertical_distance", ["a", "b"], 0],

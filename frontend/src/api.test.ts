@@ -1,3 +1,4 @@
+import { authorSketchArc } from "./sketchGeometry";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { manufacturingFixture } from "./materials.fixture";
 import { bomFixture } from "./bom.fixture";
@@ -228,13 +229,13 @@ describe("version-bound sketch preview", () => {
   it.each(["concentric", "diameter"] as const)("circular preview transports %s and preserves solved curve identity", async (kind) => {
     const source = sketchSchema.parse({ ...sketch, entities: [
       { entity_id: "ref", type: "circle", center: [4, 5], radius: 2, construction: true },
-      { entity_id: "arc", type: "arc", start: [5, 0], through: [0, 5], end: [-5, 0], construction: false },
+      authorSketchArc({ entity_id: "arc", type: "arc", start: [5, 0], through: [0, 5], end: [-5, 0], construction: false }),
     ], constraints: [{ constraint_id: "relation", driving: true, kind, entity_ids: kind === "concentric" ? ["arc", "ref"] : ["arc"],
       value: kind === "diameter" ? 14 : null, positions: null }] });
     const original = structuredClone(source);
     const result = preview();
     result.report.entity_count = 2; result.report.degrees_of_freedom = kind === "concentric" ? 6 : 7;
-    result.entities = [source.entities[0], { entity_id: "arc", type: "arc", start: [11, 5], through: [4, 12], end: [-3, 5], construction: false }];
+    result.entities = [source.entities[0], authorSketchArc({ entity_id: "arc", type: "arc", start: [11, 5], through: [4, 12], end: [-3, 5], construction: false })];
     const fetcher = respond(result);
     const { previewSketch } = await import("./api");
     await expect(previewSketch("project/1", 1, source)).resolves.toEqual(result);

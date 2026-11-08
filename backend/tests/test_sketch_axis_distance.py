@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import copy
 import math
 
@@ -55,8 +56,8 @@ def test_two_axes_fix_the_point_without_reordering_authored_entities(delta):
 @pytest.mark.parametrize("reverse", [False, True])
 def test_axis_distance_uses_actual_curve_parameters_and_swaps_both_parameters_with_reference_order(curve_kind, kind, axis, reverse):
     curve = ({"entity_id": "a", "type": "line", "start": [-2, 4], "end": [6, 12], "construction": True}
-             if curve_kind == "line" else {"entity_id": "a", "type": "arc", "start": [5, 0],
-                                           "through": [0, -5 if curve_kind == "arc-cw" else 5], "end": [-5, 0], "construction": True})
+             if curve_kind == "line" else authored_arc({"entity_id": "a", "type": "arc", "start": [5, 0],
+                                           "through": [0, -5 if curve_kind == "arc-cw" else 5], "end": [-5, 0], "construction": True}))
     expected = (cq.Edge.makeLine(cq.Vector(*curve["start"], 0), cq.Vector(*curve["end"], 0))
                 if curve_kind == "line" else cq.Edge.makeThreePointArc(*(cq.Vector(*curve[field], 0) for field in ("start", "through", "end"))))
     sketch = point_axis(kind, -3, reverse)

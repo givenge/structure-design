@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import math
 
 import cadquery as cq
@@ -20,11 +21,11 @@ def shared_arc_sketch(radius=5, reverse_order=False):
         return [r * math.cos(angle), r * math.sin(angle)]
 
     entities = [
-        {"entity_id": "inner-a", "type": "arc", "start": point(30, 3), "through": point(90, 3), "end": point(150, 3)},
+        authored_arc({"entity_id": "inner-a", "type": "arc", "start": point(30, 3), "through": point(90, 3), "end": point(150, 3)}),
         {"entity_id": "chord-a", "type": "line", "start": point(150, 3), "end": point(30, 3)},
-        {"entity_id": "inner-b", "type": "arc", "start": point(150, 3), "through": point(90, 3), "end": point(30, 3)},
+        authored_arc({"entity_id": "inner-b", "type": "arc", "start": point(150, 3), "through": point(90, 3), "end": point(30, 3)}),
         {"entity_id": "radial-start", "type": "line", "start": point(30, 3), "end": point(30, radius)},
-        {"entity_id": "outer-b", "type": "arc", "start": point(30, radius), "through": point(90, radius), "end": point(150, radius)},
+        authored_arc({"entity_id": "outer-b", "type": "arc", "start": point(30, radius), "through": point(90, radius), "end": point(150, radius)}),
         {"entity_id": "radial-end", "type": "line", "start": point(150, radius), "end": point(150, 3)},
     ]
     if reverse_order:
@@ -224,13 +225,48 @@ def test_reversed_duplicate_line_is_open_and_cannot_become_a_solid():
                       {"profile": item}, [], [], [])
 
 
-def test_raw_shared_entity_reversal_keeps_solver_multiple_wire_rejection():
+def test_raw_shared_entity_reversal_preserves_independent_material_and_authors(tmp_path):
     item = solved(shared_arc_sketch(reverse_order=True))
-    assert len(item[1]) == item[0]["closed_wire_count"] == 2
-    with pytest.raises(GeometryFailure, match="exactly one closed"):
-        _make_feature({"type": "extrude", "feature_id": "shared"},
-                      {"sketch_id": "profile", "length": 5, "reverse": False}, SHELL,
-                      {"profile": item}, [], [], [])
+    assert len(item[1]) == item[0]["closed_wire_count"] == 1
+    assert item[1][0].isValid() and item[1][0].IsClosed()
+    wedge = cq.Wire.makePolygon([
+        cq.Vector(0, 0, 0), cq.Vector(20 * math.cos(math.pi / 6), 10, 0),
+        cq.Vector(-20 * math.cos(math.pi / 6), 10, 0), cq.Vector(0, 0, 0),
+    ])
+    independent = cq.Solid.makeCylinder(5, 5).intersect(
+        cq.Solid.extrudeLinear(wedge, [], cq.Vector(0, 0, 5))).intersect(
+            cq.Solid.makeBox(40, 40, 5, cq.Vector(-20, 1.5, 0)))
+    analytic_volume = 5 * (25 * math.pi / 3 - 9 * math.sqrt(3) / 4)
+    assert independent.Volume() == pytest.approx(analytic_volume, abs=1e-9)
+    shape = _make_feature({"type": "extrude", "feature_id": "shared"},
+                          {"sketch_id": "profile", "length": 5, "reverse": False}, SHELL,
+                          {"profile": item}, [], [], [])
+    assert shape.Volume() == pytest.approx(analytic_volume, abs=1e-9)
+    assert len(shape.Faces()) == 6
+    path = tmp_path / "raw-reversed.step"
+    assert_same_solid(shape, independent, path)
+    restored = cq.importers.importStep(str(path)).val()
+    assert restored.cut(independent).Volume() < 1e-6
+    assert independent.cut(restored).Volume() < 1e-6
+    assert_shared_sources(shape)
+    project = block_project()
+    project["sketches"] = [shared_arc_sketch()]
+    previous_dir = tmp_path / "previous"
+    previous = build_geometry(project, previous_dir)
+    assert previous["status"] == "success", previous["diagnostics"]
+    old_artifacts = {str(path.relative_to(previous_dir)): path.read_bytes() for path in previous_dir.rglob("*") if path.is_file()}
+    assert old_artifacts["model.step"]
+    project["current_version"] += 1
+    project["sketches"] = [shared_arc_sketch(reverse_order=True)]
+    reversed_dir = tmp_path / "reversed"
+    reversed_build = build_geometry(project, reversed_dir)
+    assert reversed_build["status"] == "success", reversed_build["diagnostics"]
+    previous_step = cq.importers.importStep(str(previous_dir / "model.step")).val()
+    reversed_step = cq.importers.importStep(str(reversed_dir / "model.step")).val()
+    assert reversed_step.isValid() and len(reversed_step.Solids()) == 1
+    assert reversed_step.cut(previous_step).Volume() < 1e-6
+    assert previous_step.cut(reversed_step).Volume() < 1e-6
+    assert {str(path.relative_to(previous_dir)): path.read_bytes() for path in previous_dir.rglob("*") if path.is_file()} == old_artifacts
 
 
 @pytest.mark.parametrize("reverse_order", [False, True])
@@ -309,7 +345,23 @@ def test_shared_profiles_keep_real_sweep_loft_recipe_with_only_proved_sources(tm
                                                "entity", author, "boundary")
                 assert topology.resolve(shape, "edge", boundary)[0] == (
                     "unique" if author in SURVIVING else "missing")
-        merged = {side_source(authors) for authors in (("chord-a", "inner-a"), ("inner-b", "radial-start"))}
-        assert len([edge for edge in shape.Edges()
-                    if set(topology.describe(shape, edge)["source_keys"]) == merged]) == 1
+        wedge = cq.Wire.makePolygon([
+            cq.Vector(0, 0, 0), cq.Vector(20 * math.cos(math.pi / 6), 10, 0),
+            cq.Vector(-20 * math.cos(math.pi / 6), 10, 0), cq.Vector(0, 0, 0),
+        ])
+        independent = cq.Solid.makeCone(5, 6, 8).intersect(
+            cq.Solid.extrudeLinear(wedge, [], cq.Vector(0, 0, 8))).intersect(
+                cq.Solid.makeBox(40, 40, 8, cq.Vector(-20, 1.5, 0)))
+        assert independent.isValid() and len(independent.Solids()) == 1
+        assert actual.cut(independent).Volume() < 1e-6
+        assert independent.cut(actual).Volume() < 1e-6
+        tracks = [edge for edge in shape.Edges() if abs(edge.startPoint().z - edge.endPoint().z) > 8 - 1e-6]
+        assert len(shape.Faces()) == 6 and len(tracks) == 4
+        merged = {side_source(authors) for authors in (("chord-a", "inner-b"), ("inner-a", "radial-end"))}
+        merged_tracks = [edge for edge in tracks if set(topology.describe(shape, edge)["source_keys"]) == merged]
+        assert len(merged_tracks) == 1
+        assert topology.describe(shape, merged_tracks[0])["source_status"] == "ambiguous"
+        right_tracks = [edge for edge in tracks if edge.Center().x > 0]
+        assert len(right_tracks) == 2
+        assert all(topology.describe(shape, edge)["source_status"] == "unique" for edge in right_tracks)
         assert all(topology.resolve(shape, "edge", source)[0] == "ambiguous" for source in merged)

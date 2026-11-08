@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import copy
 import math
 
@@ -59,8 +60,8 @@ def test_arc_midpoint_uses_actual_directed_curve_parameter_not_chord_or_input_th
         login(client)
         project, url = blank_project(client)
         sketch = {"sketch_id": "arc-reference", "name": "有向弧中点", "plane": "XY", "entities": [
-            {"entity_id": "arc", "type": "arc", "start": [5, 0],
-             "through": [5 * math.sqrt(3) / 2, direction * 2.5], "end": [-5, 0], "construction": True},
+            authored_arc({"entity_id": "arc", "type": "arc", "start": [5, 0],
+             "through": [5 * math.sqrt(3) / 2, direction * 2.5], "end": [-5, 0], "construction": True}),
             {"entity_id": "p", "type": "point", "position": [1, direction], "construction": True}],
             "constraints": [{"kind": "fixed", "entity_ids": ["arc"]},
                 {"kind": "midpoint", "entity_ids": ["arc", "p"] if reverse else ["p", "arc"]}]}

@@ -466,19 +466,28 @@ export default function Viewport({
       if (topologySelectionMode) {
         const visible = (hit: THREE.Intersection) => !view.clip || plane.distanceToPoint(hit.point) >= 0;
         const rect = renderer.domElement.getBoundingClientRect();
+        const pixelDistance = (point: THREE.Vector3) => {
+          const projected = point.clone().project(camera);
+          return Math.hypot((projected.x - pointer.x) * rect.width / 2, (projected.y - pointer.y) * rect.height / 2);
+        };
+        const edgeHit = raycaster.intersectObjects(topologyEdges, false).filter(visible)
+          .sort((left, right) => pixelDistance(left.point) - pixelDistance(right.point) || left.distance - right.distance)[0];
+        const edgePixels = edgeHit ? pixelDistance(edgeHit.point) : Infinity;
         const pointHit = pickTopologyVertex(topologyPoints, [...meshes, ...sectionCaps], camera, pointer, rect.width, rect.height,
           view.clip ? plane : undefined);
-        if (pointHit) {
-          const part = geometry.parts.find((item) => item.part_id === pointHit.object.userData.partId);
-          const reference = part?.topology_refs[pointHit.referenceIndex];
-          const selection = reference && part ? {
-            designVersion: geometry.design_version, partId: part.part_id, partName: part.name, reference,
-          } : null;
+        const pointPart = pointHit && geometry.parts.find((item) => item.part_id === pointHit.object.userData.partId);
+        const pointReference = pointHit && pointPart?.topology_refs[pointHit.referenceIndex];
+        const pointPixels = pointHit && pointReference
+          ? pixelDistance(new THREE.Vector3(...pointReference.point_mm).applyMatrix4(pointHit.object.matrixWorld))
+          : Infinity;
+        if (pointHit && pointPart && pointReference && pointPixels <= edgePixels) {
+          const selection = {
+            designVersion: geometry.design_version, partId: pointPart.part_id, partName: pointPart.name, reference: pointReference,
+          };
           setSelectedTopology(selection);
           onTopologySelect?.(selection);
           return;
         }
-        const edgeHit = raycaster.intersectObjects(topologyEdges, false).find(visible);
         if (edgeHit) {
           const edgeObject = edgeHit.object as THREE.LineSegments;
           const part = geometry.parts.find((item) => item.part_id === edgeObject.userData.partId);
@@ -632,12 +641,6 @@ export default function Viewport({
           <div className="empty-symbol">
             <Box size={42} />
           </div>
-          <h2>从产品用途开始</h2>
-          <p>
-            描述产品功能与装配关系，
-            <br />
-            再按需求生成参数化结构。
-          </p>
           <button
             className="primary"
             onClick={() =>
@@ -649,7 +652,6 @@ export default function Viewport({
             {connected ? <Plus size={15} /> : <RotateCcw size={15} />}{" "}
             {connected ? "创建结构项目" : "连接本机服务"}
           </button>
-          <small>新项目从空白机械模板开始；需要电子设备外壳时可选择对应模板。</small>
         </div>
       )}
       {failure && (

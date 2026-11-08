@@ -35,13 +35,15 @@ CNC pocket复用显式直线/圆角轮廓Prism的Bottom/Top及各侧壁角色，
 
 放样沿用ThruSections实体化和默认兼容参数；平滑面按所有截面作者边的真实Generated贡献集合命名，直纹结合非末截面GeneratedFace的出站段区分。相同集合的多个分片标ambiguous，缺少出站关系的段保持未证明状态；圆seam不作为作者顶点。首尾端盖及截面边只依赖feature与自身截面创建身份，无关截面作者替换不使它们失效；平滑重建后的端盖边用生成侧面边与对应端盖边的IsSame交集恢复。端面基准/孔/图纸随高度、截面半径及JSON编辑已验收；自身作者替换时保留missing或回滚带几何消费者的修改，历史文件不改写。其它模板工具与完整来源范围仍待扩展。
 
-共享放样仅在face_profile作者门后构建独立_loft_profile_wire：ConnectWires提供真实Vertex map，规范FORWARD的ReShape替换必须产生IsSame/Modified作者后代；本次实际未放置solver wire只提供完整曲线context、trim和location的一对一装配顺序/方向。原solver Wire.combine和作者单边wire重连的遍历不同，三截面smooth曾有真实材料差，现已按实际solver顺序修复并经独立旧STEP双向差验收。各截面_profile_face实际外边作者区分retained/discarded；仅纯discarded贡献的内部Generated膜面Remove，端盖FaceFix须保持双向材料面积，Sewing按正式Modified/ModifiedSubShape传播来源并保留多输入合并歧义。零free/multiple edge、单shell、valid实体和体积有运行时保护，最终实际面/边与STEP一对一由真实产品测试验收。未知/多匹配或mixed贡献的ValueError使CAD保留原loft/untracked；loft构建阶段的其它kernel异常或候选_valid失败仍geometry_failure，原有效项目及工件保持；_authored_edges材料授权门沿用异常时拒授来源并尝试原配方的规则。全局_profile_wire的默认构建路径与solver-only焊接授权门保持。共享作者材料门、截面retained/discarded分类和端盖材料验证使用Copy(copyGeom=False).Modified的唯一Edge副本；副本必须保留Curve.This、完整Range及Location，避免MakeWire原地更新原作者/solver顶点。作者输入按sketch.entities的显式声明顺序读取，字典顺序不影响来源。最终线框还须通过WireExplorer完整成员、实际方向及Vertex端点IsSame连接组验证，Closed/isValid不能单独证明连通。
+共享放样仅在face_profile作者门后构建独立_loft_profile_wire：ConnectWires提供真实Vertex map，规范FORWARD的ReShape替换必须产生IsSame/Modified作者后代；本次实际未放置solver wire只提供完整曲线context、trim和location的一对一装配顺序/方向。原solver Wire.combine和作者单边wire重连的遍历不同，三截面smooth曾有真实材料差，现已按实际solver顺序修复并经独立旧STEP双向差验收。各截面_profile_face实际外边作者区分retained/discarded；仅纯discarded贡献的内部Generated膜面Remove，端盖FaceFix须保持双向材料面积，Sewing按正式Modified/ModifiedSubShape传播来源并保留多输入合并歧义。零free/multiple edge、单shell、valid实体和体积有运行时保护，最终实际面/边与STEP一对一由真实产品测试验收。未知/多匹配或mixed贡献的ValueError只可回退到通过实体有效性及真实自交检查的原loft/untracked；shared raw-loft fallback须通过BRepAlgoAPI_Check的self-intersection门，非法则invalid_solid并原子拒绝，不能以BRepCheck-valid或STEP字节相同伪装成功；loft构建阶段的其它kernel异常或候选_valid失败仍geometry_failure，原有效项目及工件保持；_authored_edges材料授权门沿用异常时拒授来源并尝试原配方的规则。全局_profile_wire的默认构建路径与solver-only焊接授权门保持。共享作者材料门、截面retained/discarded分类和端盖材料验证使用Copy(copyGeom=False).Modified的唯一Edge副本；副本必须保留Curve.This、完整Range及Location，避免MakeWire原地更新原作者/solver顶点。作者输入按sketch.entities的显式声明顺序读取，字典顺序不影响来源。最终线框还须通过WireExplorer完整成员、实际方向及Vertex端点IsSame连接组验证，Closed/isValid不能单独证明连通。
 
 选面和自动顶面抽壳使用真实 MakeThickSolidByJoin 历史及统一面的后续历史，保持现有偏置容差/求交/圆弧接合参数。保留原面沿用其身份，偏置面由 Generated 建新身份；被移除开口面的 Modified 环带用独立角色，不继承旧整面选择。自动顶面仍限正 Z 拉伸，先抽壳其来源实体，再经有历史的切除/融合保留已有加料特征；无其它修改时直接使用抽壳结果。来源包含操作创建身份，内底面基准/孔/图纸可随厚度和拉伸高度变化并经 JSON 导入继续编辑。分裂/合并保持歧义，非作者定义的圆缝及无顶点来源的球面接合保持 untracked；其它模板工具及顶点来源尚未完整覆盖。
 
 拓扑指纹和预览中点的曲线采样使用 CadQuery 的归一化弧长比例，图纸候选方向也沿用正确比例。修正采样会改变旧指纹：具有可独立恢复的原生来源身份时可重建，无可用唯一来源时明确拒绝或降级为图纸来源索引；不重写历史快照、不加旧错误算法适配。STEP 来源 key 本身含文件内几何指纹，旧 key 也可能消失，不能仅因文件摘要相同猜测换绑。旧保存几何在真实重算前保持原快照，元数据保存不冒充采样修复。
 
 基准额外保存定义局部坐标中的来源平面方程 `source_plane`，服务从当前真实面及对应版本实例位姿取得；批量修改保留原实例快照以免混用旧几何与新变换。更新时传递来源平面变化并保留用户的离面距离、倾角和面内旋转，切孔导致面质心改变不会使草图漂移；同次构建各中间态共用初始恢复基线，避免旋转累积。缺少旧来源方程的早期记录明确提示其对齐限制。CAD 的 `datum_recoveries` 是受校验的内部协议结果，服务复核当前真实引用后更新基准，再从公开 geometry 中移除该内部载荷。
+
+共享基准写入按实际依赖条件重算：任何引用该Datum的Sketch（含无实体消费者），以及同owner的pattern.datum_id、draft.axis_datum_id/neutral_plane_datum_id；独立工具和batch共用判断。仅名称或无引用基准保持元数据路径，失败仍原子保版/工件；不得给旧坐标或STEP只重签新版本。
 
 真实 Vertex 的签名使用六位局部预览精度的点位置，kind 与版本参与 reference_id；重复位置不选择，不以坐标近似授予跨版身份。STEP 顶点来源绑定已验证文件摘要、import/node/unit 与文件内指纹。point Datum 的可信 source_point_mm 由服务逆实例变换捕获，CAD 按原始基线的新旧局部点差恢复 translation 并保持用户 rotation，服务再核最终来源；点基准缺 key 或可信旧点位置则明确失效。JSON 初始化保留用户位姿并重新捕获真实点，不采用上传点移动位姿；同绑定编辑仅在原基准 valid 时可保留来源，失效圆缝不能借修改 status 复活。视口真实点遵守像素尺度选择、遮挡/隐藏/爆炸/剖切；图纸只对同版STEP唯一顶点生成 linear 位置标注，采样点不作为Vertex或派生点。
 
@@ -99,6 +101,11 @@ flowchart LR
 - **参数与语义**：FeatureGraph 保存稳定 feature_id、严格参数、依赖和诊断。参数是唯一编辑源；禁止通过顶点数组修改工程模型。坐标/单位见 [contract.md](contract.md)。
 - **装配**：制造件与器件包络分开；绝对坐标和零件语义用于当前规则化装配，不依赖面序号/边序号维持跨版本引用。
 - **精确几何**：OCCT 构建与布尔运算在 worker 中，HTTP 层不直接操作内核。实体合法性、体积、包围盒、实际导出文件属于特定版本。
+
+CAD、STEP回读和drawing共用native准确性质：标量体积由启用BSpline span的Gauss–Kronrod只计算Mass；零件质量属性由同精度、启用span/CG/I的Gauss–Kronrod一次计算体积、质心及惯量，不读取或报告标量积分中未计算的CG/I。两者保留原参考点与Eps=1e-12，面积及面质心由adaptive SurfaceProperties计算。保留空形状/接触的零体积和重复native TShape的计数；原生失败或非有限计算结果必须终止CAD，不能降为来源缺失、端口跳过或候选legacy回退。惯量仍关于质心、单位mm⁵，BOM与SI换算使用同版保存值。
+
+全部截面恰为单条完整ELLIPSE的Loft候选先作native NurbsConvert(copy=True)，沿唯一实际Modified传播Edge/Vertex，再由ThruSections的真实Generated授予来源。完整正权rational basis与pole支撑门保原作者曲线；body边界为BSPLINE，Sketch实体仍Ellipse。全部Loft使用不可变输入；shared/welded范围及旧回退规则继续受各自门控，当前联合验收状态见[开发计划](development-plan.md#当前接续点)。
+
 - **网格**：从实体离散生成，仅供 Three.js 显示。记录来源版本，前端拒绝旧版本或非法网格。
 - **检查**：独立于大模型。区分 geometry、empirical_dfm、simulation，后两者不能替代材料/模流/有限元实验。
 - **项目管理**：owner/管理员在项目管理页分配成员角色、归档/恢复或永久删除；用户账户创建、密码重置与普通账户删除在独立的管理员用户管理页。归档项目从工作区隐藏并拒绝写入；删除前检查活动任务/分析，再清理版本、日志、成员与受限工件。删除用户时保留项目操作审计署名，阻止移除项目所有者或有运行中工作的用户。
@@ -134,7 +141,29 @@ P2.1 在当前 Project 上保存 XY/XZ/YZ 标准基准平面、origin、线/圆�
 
 P9.1 在现有草图对话框中增加局部平面 SVG 视口，支持鼠标绘制/拖动、捕捉、矩形/折线、图形约束和尺寸编辑；Three.js 三维视口仍显示已保存的同版实体。草稿经只读 `preview_sketch` 在隔离子进程求解（20秒、2槽），返回实际求解几何与局部 Jacobian 数值秩诊断；新增水平/竖直/平行/垂直/相等约束走已安装的 SciPy，现有约束沿用 CadQuery 求解。可满足但冗余的约束与冲突分别报告；冲突和无效几何不能保存，草图-only 项目也执行真实求解。前端取消或草稿/版本变化后丢弃旧预览；保存仍走统一批量 CAS 与真实 CAD/STEP 验证。删除草图拒绝悬空特征/图纸引用，没有数据库迁移。
 
-P9.5 当前子集复用该链路增加二维参考 point 和指定端点 tangent。含 point 或 tangent 的草图走现有 SciPy 分支；point 为2DOF、固定构造几何，支持固定/重合/距离/中点/点在线上，以实际 Vertex 返回预览并从实体轮廓排除。tangent 仅连接 line/arc 的第一实体终点到第二实体起点，要求至少一个 arc，使用2个重合分量与1个有向 G1 角差，不额外改变已有弧切向符号。两直线/两圆弧构成的相切槽形已通过真实闭合 wire、变参、材料差及 STEP 回读；JSON/版本/CAS/失败保护使用原服务。所有求解分支重建三点弧前拒绝零角、一周和多周，SciPy 还限制扫角在开区间 `(-2π,2π)`，防止高周数数值解被缩成较短弧。完整圆相切、椭圆/样条、关联投影和其它 P9.5 深化仍需独立实施验收。
+P9.5 当前子集复用该链路增加二维参考point和tangent。含point或tangent的草图走现有SciPy分支；point为2DOF、固定构造几何，支持固定/重合/距离/中点/点在线上，以实际Vertex返回预览并从实体轮廓排除。line/arc端点tangent连接第一实体终点到第二实体起点，要求至少一个arc，使用2个重合分量与1个有向G1角差，不额外改变已有弧切向符号。两直线/两圆弧构成的相切槽形已通过真实闭合wire、变参、材料差及STEP回读。整圆-整圆/整圆-圆弧另支持外切和内切，按初始圆心距选择分支并验证接触点在实际弧段内；已验收求解/API预览与交互，闭合实体STEP往返尚未验收，line-circle仍拒绝。JSON/版本/CAS/失败保护使用原服务。所有求解分支重建显式圆边前拒绝零角、一周和多周，SciPy还限制扫角在开区间 `(-2π,2π)`，防止高周数数值解被缩成较短弧。
+
+椭圆与周期闭合样条继续使用同一SketchEntity契约和隔离CAD worker；椭圆以中心、长短半轴和旋转角构建精确OCCT边，样条由4–32个互异控制点生成周期B-spline，两者当前只接受fixed。真实闭合轮廓、拉伸和STEP回读已经分别验收。画布样条采用Catmull-Rom近似，不将其显示曲线作为制造几何；工程图matcher尚不授予椭圆/样条圆弧语义来源。
+
+草图修剪/延伸在 `sketchGeometry.ts` 修改现有line/arc，`SketchCanvas` 根据SVG路径命中传递目标ID与未捕捉的局部点击坐标；两类目标均分派有限line、完整circle与有限arc候选边界。圆弧目标的 `arcBoundaryIntersections` 复用原 `arcGeometry`，line按有限参数、arc按实际有向扫角过滤；`circleCircleIntersections` 从较小支撑圆计算解析交点，`exactCircleTangency` 仅接受可证明的切点。双根不按接近程度合并，同圆/近同圆或数值不确定直接传播失败，不跳过错误边界或对重复边界同点全局去重后伪装唯一。修剪只接受目标严格内部根，延伸按所点首/尾端的有向缺失角区间过滤；剩余候选必须恰一根，不选最近。
+
+`arcAtParameters` 按持久实际支撑圆/方向及新参数区间生成through中点，保留support_circle、未编辑端点与ID/type/construction，核输出三点有限、各分量±10000mm、扫角合法及三点非退化。`arcGeometry` 读取实际支撑，加载与编辑链不再重新拟合。`sketchArc.ts` 与 `arc_geometry.py` 实施同一精确有理三点创建规范，共享binary64 fixtures；明确点编辑重建实际支撑，刚体/镜像/offset/pattern直接变换它。domain/Zod拒绝缺失或不匹配支撑；solver输入输出沿原5DOF并保留through参数角色，使用显式gp_Circ边。数学精度、真实kernel点求值、共享拓扑STEP和浏览器连续链分别验收，当前实施及回归问题见开发计划。
+
+两有限直线共享角的普通几何圆角由 `filletSketchLines` 计算内角平分线圆心与r/tan(θ/2)退让，复用 `chamferSketchLines` 的严格共享端点、支路、schema/预算、源方向和全部linked约束删除proposal，再以通过半径/圆心/切向及小弧验证的普通arc替换connector。`SketchCanvas` 仅提供半径输入、确认/取消与Esc；无圆角专用约束kind、API、字段或driving半径。真实求解、CAD与版本保护沿既有line/arc路径，不能由局部工具证明任意轮廓减材或稳定拓扑来源。
+
+约束删除确认、取消不改草稿、预览失效及保存复用原 `preview_sketch`/普通arc更新/批量CAS，无新schema/API/数据库字段。确认仅删除引用目标的草图约束，不自动级联删除图纸标注；遗留非法引用由项目校验以422原子拒绝并保当前/历史版本和既有工件。构造圆/弧边界保留且不进入实体轮廓。圆目标、多段拆分、其它曲线圆角、其它曲线倒角及其它模型投影仍缺；LINE及平行圆/有限弧关联正投影按本文件末尾重算路径执行，分轮验收见当前计划。制造标注资格与P9.3来源范围不扩，P9.3/P9.5整项未完成，状态见[开发计划](development-plan.md)。
+
+`chamferSketchLines`为两有限line生成普通坐标proposal，不新增变换或driving倒角关系。它先校验现行Sketch schema、两distinct源ID、相同construction与唯一严格共享端点，再按选择顺序从角向各自另一端计算退让；距离与源线长有限、距离>1e-9mm且小于源线长，单位向量叉积绝对值>1e-10，实际移动/残段/连接线均>1e-9mm。第三line/arc共享端点以及第三有限line内部/数值不确定支路拒绝；输出完整schema/实体预算与±10000mm坐标校验失败时不产生部分草稿，不增加距离硬上限。保源ID/另一端对象、方向/construction及其它几何，追加新ID的普通connector，并返回全部源linked约束ID供SketchCanvas确认；取消/Esc不采用proposal。App沿原preview/暂存/普通update_sketch/CAS链提交；图纸残留引用仍422保护所有版本/工件。源变参不自动维持退让关系，任意轮廓的加减材料效果不由局部helper推断；无新API/schema/数据字段、P9.3作者来源或制造目标，联合验收状态见计划与[当前验证](validation.md)。
+
+`mirrorSketchEntities` 已接入同一草图line/arc/circle关于line无限支撑轴的关联副本，验收状态见当前计划。镜像保留源实体和原约束，副本使用新ID并保持construction；line两端各一条symmetry，arc参数0/0.5/1各一条symmetry，circle圆心symmetry加equal半径，复用现有SciPy残差、实际参数点和版本契约。圆弧反转扫角并保留半径，0.5是实际曲线中点；固定源/轴的三组圆弧关系有1个冗余标量，如实报告可满足的overconstrained。源或轴修改后，旧副本输入通过求解跟随；没有隐式fixed，关系仍为可编辑/删除的普通约束。`SketchCanvas` 先选源，再以点击或Enter选轴，Esc取消不改草稿；空源、源含轴、轴非line或长度<=1e-9、point/ellipse/spline源、坐标越界和草图预算超限由完整草稿校验拒绝，无部分写入。保存继续核全项目预算、版本、真实CAD和STEP，复用批量CAS；没有mirror kind、新API或数据库字段，跨草图与其它曲线镜像仍未实现。
+
+`offsetSketchEntity` 与 `SketchCanvas` 已接入同一草图单条line/arc/circle关联偏移，验收状态见当前计划。选择单条源曲线、输入有符号“偏移距离”mm并创建副本；源ID/type/construction和原约束保留，副本使用新ID并保持type/construction，追加一条普通driving offset，无隐式fixed。domain/Zod统一要求 `entity_ids=[source,copy]` 为两个不同的同类型line/arc/circle、`driving=true`、`positions=null`、有限非零 `abs(value)<=10000`。line沿源有向左单位法向平移两个对应端点，4个mm残差；circle同心且半径差为value，3个mm残差；arc另关联实际CadQuery起角与有向扫角，共5个残差，半径正值向外且不反转扫角。offset显式进入现有SciPy分支，复用固定坐标消元、Jacobian分块与数值秩；解析4/3/5行避免合法短线被有限差分扰成零长，并参与行列均衡。源线长度<=1e-9明确拒绝，实际偏移半径<=1e-9在重建前失败，不借残差容差通过。源或距离修改后旧副本输入经真实求解跟随，原预算、版本/CAS、失败回滚和工件保护保持；无新API或数据库字段。开放line/arc须人工补齐闭合轮廓及构造几何，自动接角、多曲线轮廓偏移和ellipse/spline偏移尚未实现；制造标注目标和P9.3稳定来源范围不扩大，多wire的untracked政策保持。
+
+关联线性草图阵列复用SketchConstraint而不另建副本/命令数据库：一条 `linear_pattern` 以pattern.source_count和ordered entity_ids记录源组及后续副本组，pattern.step_mm为共享局部XY步距，数量由组数确定含源。domain/Zod核对完整组、unique存在ID、每列同类型line/arc/circle、有限非零步距和64实体/128约束及全项目预算。源/原约束保留、副本新ID，内部按k×step展开Translation；line端点4、circle圆心/半径3、arc圆心/半径/实际起角/有向扫角5个残差，使用解析-I/+I Jacobian进入既有固定坐标消元、rank与短线重建，不借整圆点约束或隐式fixed。`linearPatternSketchEntities`创建整组；`resizeLinearSketchPattern`保留仍存在ID、增组新ID、返回减组实体/关联约束清单供UI确认，旧副本坐标通过solver随共享步距更新。既有删除/修剪移除完整关联约束，剩余实体不被暗中删除。SketchCanvas提供多选/创建/Escape，App约束表提供数量/步距更新和源选择；预览、采用实际解、暂存、CAS/JSON/历史/失败保护沿原入口。多solid拉伸仅依现有多wire门，作者来源仍untracked；其它曲线与跨草图阵列尚未实现，不扩制造目标、下游图纸/仿真或P9.3来源范围。
+
+`circular_pattern`在同一普通约束/整组引用链增加明确局部center_mm和有符号step_degrees，不新建副本表或API；domain/Zod严格按kind核参数形状，核所有组角mod360互异。内部Rotation按k×step旋转对应line端点与circle/arc圆心，保持半径与有向扫角，CadQuery内部起角按其+Y顺时针定义跟随旋转。源−R/目标+I及半径/弧参数−I/+I解析块复用固定消元、rank和短线B-rep；线性/圆周/矩形的Translation/Rotation最终源线/副本线长与显式Length目标均须大于1e-9mm。前端circularPatternSketchEntities逐点创建新ID，resizeCircularSketchPattern保持现存ID/坐标并返回减量清单；App共用阵列缓冲字段/删除确认，SketchCanvas共用数量/创建、圆周专用圆心/角步距与可选标记。角正值局部CCW，无隐式fixed；预览/采用真实解/暂存/CAS/JSON/历史/失败保护及多wire untracked原门保持。阶段验收状态见计划；其它曲线/跨草图阵列仍缺，制造目标与稳定作者来源不扩展。
+
+`rectangular_pattern`在同一普通约束中保存source_count、column_count和局部XY step_mm，源位于格点(0,0)，全部完整组按row-major引用；行数由总组数/column_count推导，不另存rows/count。domain/Zod严格核整数行列、完整组、unique存在ID、同位置line/arc/circle类型、至少2组及64实体/128约束和全项目预算；有多列/行的活动轴步距绝对值须分别大于1e-9mm，未用轴允许0，两分量有限且位于±10000mm。内部按[column×dx,row×dy]复用Translation解析4/3/5行、固定消元、rank及短线B-rep门，不引入求解器或公开变换kind。rectangularPatternSketchEntities创建新ID整组；resizeRectangularSketchPattern用旧column_count解码旧cell，交集格点保ID/对象/作者坐标，增列在每行插入新格而不扁平尾裁，仅新增cell由当前源与新步距创建。移除cell列出实体及全部引用约束供App确认，其它阵列解除后的剩余几何保留；取消不改草稿。SketchCanvas提供行列/局部步距输入、Escape和行列标记，App复用源选择、字段缓冲与更新确认；预览/实际求解/暂存/CAS/JSON/历史及失败工件保护沿原入口。最终联合与下载STEP验收状态见计划；无新API/数据库/依赖、隐式fixed、制造目标或稳定作者来源，多wire untracked及原后续特征门保持，P9.3/P9.5仍未全量完成。
 
 P9.5 的 midpoint/point_on_line 继续复用显式参考 point、原 line/arc 和同一求解/预览/版本链。midpoint 用实际 curve 参数0.5的2分量重合，圆弧按扫角中点；point_on_line 仅一个有符号垂距残差，允许无限支撑线的延长线且保留沿线自由度，不新增线实体。两者引用顺序可换、无 value/positions，非法配对在 domain/Zod 拒绝。真实短线远点揭出原有限差分/SVD的秩误报：Fixed坐标列按确切单位行消元，point_on_line用解析Jacobian避免扰成零长及蕴含关系的截断误差，含该约束的矩阵单轮行列均衡以保留独立单位约束。原残差总标量数仍用于冗余计数；同pair的midpoint已数学蕴含online，秩估计识别此冗余以避免大坐标极短线的舍入产生假独立阶，不削弱残差校验。不通过clamp分母或加沿线方向掩盖欠约束。新27与旧38草图节点已通过，API/browser最终联验见开发计划当前记录。
 
@@ -142,7 +171,7 @@ P9.5 的 concentric/diameter 复用同一物理参数、残差、数值秩与预
 
 P9.5 两轴距离继续复用Distance的参数锚点、同一SciPy/数值秩和版本链，显式映射HorizontalDistance/VerticalDistance以免下划线kind落入未支持CQ分支。残差使用B−A对应分量，0/负mm合法；欧式distance仍用norm及正值门。point白名单、positions许可和完整圆无锚拒绝同步；前端按原引用顺序取实际默认值，不按作者声明顺序重排或clamp0。轴尺寸线/引线与nominal分开计算。制造候选只作静态类型/引用/消费者验证，不能用旧作者坐标否定约束驱动后的模型；solver entity-ID参数点与同版STEP唯一壁统一决定signednominal与投影。单wire纯line XY CNC cut在实例逆变换后匹配局部轴，yaw/tilt沿既有STEP路径验证；0投影、多个wire、重复/缺壁仅列索引，公差幅度仍±mm。point/line/arc的轴距求解不等于全部制造目标已映射。
 
-P2.2 从草图生成 B-rep 拉伸/旋转/切除/圆孔、扫掠和放样；对现有壳体/参数化特征支持真实阵列、镜像和全边倒圆/倒角。每一步在隔离 CAD worker 计算，STEP 回读验证后才提交同版项目快照。CNC cut 支持 XY/XZ/YZ 标准面上的多个闭合 line/arc/circle wire，要求互不相交、不嵌套且每个 cutter 都移除目标材料。P2.9/P2.11 已扩展局部基准与唯一 B-rep 面/边操作；参数修改后的来源恢复正在 P9.3 推进；共享边的单轮廓拉伸/切除/旋转已接入精确修面作者历史；共享扫掠截面也已复用实际修面作者；共享放样已通过正式后代wire和内部膜面修复建立可证明来源；重合路径、仅solver容差焊接及多段修面替换等尚未具备完整来源历史，继续保留求解后的有效几何且不推断身份。
+P2.2 从草图生成 B-rep 拉伸/旋转/切除/圆孔、扫掠和放样；对现有壳体/参数化特征支持真实阵列、镜像和全边倒圆/倒角。每一步在隔离 CAD worker 计算，STEP 回读验证后才提交同版项目快照。extrude/cut 复用同一多轮廓门：XY/XZ/YZ 草图（含实际 plane_frame）上的多个闭合 line/arc/circle wire，逐 Face 校验有效正面积且互不重叠、不嵌套；cut 另要求每个 cutter 都移除目标材料。各 wire 独立生成真实 Prism 后组合为 Compound，独立根拉伸可含多个 solid；追加融合和单实体操作继续执行原结果门。此路径没有正式作者历史，当前拓扑保持 untracked，不扩大 P9.3-A 来源范围；ellipse/spline 多轮廓和嵌套孔区域尚未开放。P2.9/P2.11 已扩展局部基准与唯一 B-rep 面/边操作；参数修改后的来源恢复正在 P9.3 推进；共享边的单轮廓拉伸/切除/旋转已接入精确修面作者历史；共享扫掠截面也已复用实际修面作者；共享放样已通过正式后代wire和内部膜面修复建立可证明来源；重合路径、仅solver容差焊接及多段修面替换等尚未具备完整来源历史，继续保留求解后的有效几何且不推断身份。
 
 P2.3 在当前 `Project` 内保存 `PartDefinition`、`PartInstance` 和局部 `Pose`；现有 CAD 来源可创建多个实例，每个项目最多128个。位姿围绕来源几何包围盒最小点；制造件执行真实相交检查，器件包络计算真实距离。CAD 只在项目修改后重建，前端收到已变换到项目坐标系的网格。
 
@@ -216,3 +245,22 @@ P9.5 两锚点对称复用相同局部草图、实际 line/有向 arc 参数与 
 P9.5 非驱动参考尺寸沿用SketchConstraint的既有kind/引用/参数，增加default-true的严格driving状态。solve_sketch在数值转换和求解器选择前分离driving项，原CQ/SciPy与短轴/物理rank路径保持；成功验证实际entity edges后才共享量测line/arc/circle和参数点。SketchSolveReport的reference_dimensions仅保存constraint ID/kind/finite值，版本沿preview与geometry外层绑定；作者constraint_count保持总数，参考不进入残差/DOF/冗余。CAD对每个草图生成同版报告；unused invalid datum路径明确清掉量测。service校验完整source参考集，失败空值和协议错误均拒绝覆盖当前有效项目。 本子集的后端/API/完整browser/图纸/独立下载STEP已通过阶段验收，具体同版来源与命令见development-plan/validation；P9.3/P9.5整项仍未完成。REF标签沿既有锚点与引线逐行避让，12/17标签实际bounds已验；视口行耗尽的密集情况保原位置，边界有shortcut记录。
 
 制造注释入口拒绝false目标，轮廓资格、arc/circle/multiwire分类和实际STEP匹配忽略旁观reference，仅保留原driver门。前端从currentPreview绑定真实解/量测和REF标记，草稿变化/失败清旧值，持久草稿只保留driving/nullvalue/refs/positions；报告字段不反写输入。图纸来源索引须绑定同版成功报告并核ID/kind，缺失、旧版和失败显示未求解。当前低层50节点已通过，API/完整图纸和browser联验尚待最终终态，P9.3/P9.5整项仍未完成。
+
+
+## LINE及平行圆/有限圆弧关联正投影的重算路径
+
+`model_projection`保留声明extrude root创建身份、唯一作者edge、有限line/arc的ordered真实Vertex keys及初次选择审计；完整circle没有作者端点。新proposal和直接新增link都重建当前root/body，核catalog选择与完整root边IsSame，再按目标Datum frame正投影；已存link只解析声明root阶段，consumer消耗最终边不影响关联。当前范围是同native Definition、独立四LINE/单circle/ARC+chord普通extrude root及有效独立/同root可恢复plane Datum。圆/弧从实际Circle读取中心/半径/轴与完整trim，目标法向须平行或反平行；有限弧保有序真实两端点，through取实际trim参数0.5，support直接来自实际Circle，不三点重拟圆。倾斜ellipse/elliptical arc、其它曲线、跨Definition/STEP、modified-edge阶段首次绑定仍未实施。单circle Section公共链复用此重算路径，专用来源、冻结范围与验收见[Section契约](sketch-section-contract.md)和计划。
+
+CAD先求解生产root所需普通草图；linked sketch按consumer调用延迟解析，传实际来源/Datum到`ResolvedProjectionSketch`。所有solver分支精确排除投影line四坐标、circle三及arc五物理参数并检查普通约束冲突与实际曲线精度，root与consumer沿原DAG/缓存计算。内部projection_sketches只更新projected输入几何（line两端、circle中心/半径、arc三witness和support），service校验全部linked恰一次后合并，再完成同版Datum/报告/CAS；普通输入与来源审计保持。preview单独返回完整resolved+solved sketch供显式采用，drawing入口也重新解析实源并核当前snapshot，要求唯一成功且metadata/计数/finite frame匹配的报告。无新数据库表、solver框架或外部依赖。
+
+空draft仅专用首proposal允许；普通快路径不加载Project/native CAD。source-aware payload携带当前存储Project，复用隔离worker的20s超时终止、权限与晚版本复核。前后端禁止直接改投影坐标/换源/单解link/复制/变换，construction与完整实体删除走原保护。JSON导入新项目建立原topology_origin并实算，原历史与失败工件保持；实现和验收进度以计划顶部为准。
+
+## 单圆/四LINE Section 与 worker 响应完整性
+
+Section按同native Definition/独立单circle extrude root与目标独立有效plane Datum执行真实BRepAlgoAPI_Section。首次当前unique CYLINDER Face须在root/final实际IsSame；全root Face/Edge Generated/Modified及HasAncestorFaceOn1证明唯一父面。新完整Circle拥有按操作/创建/父面/Datum派生的component来源，周期缝保持untracked。现有derived_constraints、ResolvedProjectionSketch和projection_entity_ids扩展覆盖两kind，Circle三参数锁与CAD延迟消费者复用，Section源在消费者消耗final侧面后仍按声明root恢复。
+
+新draft在native worker临时canonical目标上下文中生成，返回完整Sketch后采用/保存该创建身份；关联、普通输入、报告、frame及CAS仍在service共享门检验。每次linked preview以私有stdin的新32字节key签完整native响应，service在任何采用处理前核HMAC，再核结构/来源/几何/报告；key/MAC不进入公开结果、Project或缓存。签名进程本身受信任，HMAC不承担topology来源证明。Datum同ID原子替换没有出生字段保障；Circle仍限严格内平行/反平行截面，斜切ellipse及其它Section组件保持未完成。
+
+2026-11-08公开四LINE链复用同一model_section/source union和worker：Loop四components/四endpoints保留父Face/axial与首次引用，constraint ID共同operation；首次四面root/final IsSame、全Generated/Modified/ancestor与实际共享wire成员提供原生权威。service核完整canonical +4/+1、全成员恢复/保护/组删除及预算，solver私有授权精确覆盖四ID并用四Fixed锁；实际solved Edge经1e-9mm核验后返回native共享UV。ordinary四LINE+八Coincident消费者、绘图及历史/JSON/STEP通过现有全ID解析链，不新增专用CAD层。最终源码与前端/browser验收见[当前验证](validation.md)。
+
+同日四LINE斜切扩展只在原生Section解析中放开完整横截：先按四固定侧Face的实际共同boundary证明恰四条唯一轴Edge及各自两侧Face，再要求plane与全部实际有限轴区间严格内相交。`abs(axis_direction·plane_normal)>1e-12`只作近零数值守卫，不定义产品倾角限制。新Vertex的Generated父轴必须与已证明集合实际IsSame，其两条incident新边的父侧面须对应同一实际轴；全父维度Generated/Modified、ancestor、共享Vertex/wire原成员及1e-9mm精度门保持。cap-clipped、端点touch、rim/common、与轴方向平行或数值不稳定的plane明确失败。来源schema/API、共享solver与前端生产代码未改；512个不同后端节点、994项前端/build、同版UI/独立STEP检查及最终汇合/独立审查均通过，见[斜切验收档案](archive/validation-p95-oblique-line-section-20261108.md)；P9.3/P9.5未完成范围仍见当前计划。

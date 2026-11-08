@@ -1,3 +1,4 @@
+import { authorSketchArc } from "./sketchGeometry";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("./api", async (original) => ({
   ...(await original<typeof import("./api")>()),
@@ -6,6 +7,8 @@ vi.mock("./api", async (original) => ({
 import { request, authStatus, currentUser, authenticate, logout, AuthenticationError, VersionConflictError } from "./api";
 import { useDesign } from "./store";
 import { projectFixture } from "./schema.fixture";
+import { projectionProject, projectionSketch } from "./sketchProjection.fixture";
+import { curveProjectionProject, curveProjectionSketch } from "./sketchCurveProjection.fixture";
 import { readDraft, writeDraft } from "./draftHistory";
 import { parseProject, sketchSchema, type AuthUser, type Project } from "./schema";
 
@@ -63,6 +66,67 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("persistent staged command history", () => {
+  it.each(["circle", "arc"] as const)("preserves model %s parameters and audit through staging, undo/redo, reload and CAS", async (kind) => {
+    const project = curveProjectionProject(kind), sketch = curveProjectionSketch(kind), expected = structuredClone(sketch);
+    useDesign.setState({ project }); serve(project);
+    await useDesign.getState().tool("create_sketch", { sketch }, "曲线投影");
+    sketch.constraints[0].projection_source!.design_version = 99;
+    if (sketch.entities[0].type === "circle") sketch.entities[0].radius = 99;
+    if (sketch.entities[0].type === "arc") sketch.entities[0].support_circle.radius_mm = 99;
+    expect(useDesign.getState().pendingChanges[0].arguments.sketch).toEqual(expected);
+    useDesign.getState().undoDraft(); expect(useDesign.getState().pendingChanges).toEqual([]);
+    useDesign.getState().redoDraft(); resetMemory(); await useDesign.getState().load(project.id);
+    expect(useDesign.getState().pendingChanges[0].arguments.sketch).toEqual(expected);
+    const saved = structuredClone(project); saved.current_version = 2; saved.geometry!.design_version = 2;
+    saved.geometry!.parts.forEach((part) => part.topology_refs.forEach((reference) => { reference.design_version = 2; }));
+    saved.checks.forEach((check) => { check.design_version = 2; }); saved.sketches.push(expected);
+    serve(parseProject(saved)); expect(await useDesign.getState().savePendingChanges()).toBe(true);
+    const [, init] = mockedRequest.mock.calls.find(([path, init]) => path.endsWith("/tools") && init?.method === "POST")!;
+    expect(JSON.parse(String(init?.body))).toMatchObject({ tool: "apply_design_changes", expected_version: 1,
+      arguments: { changes: [{ tool: "create_sketch", arguments: { sketch: expected } }] } });
+    expect(stored()).toBeNull(); resetMemory(); await useDesign.getState().load(project.id);
+    expect(useDesign.getState().project?.sketches.at(-1)).toEqual(expected);
+  });
+  it.each(["circle", "arc"] as const)("retains complete %s model projection when CAS rejects", async (kind) => {
+    const project = curveProjectionProject(kind), sketch = curveProjectionSketch(kind);
+    useDesign.setState({ project }); serve(project);
+    await useDesign.getState().tool("create_sketch", { sketch }, "曲线投影");
+    mockedRequest.mockRejectedValueOnce(new VersionConflictError("版本已更新"));
+    expect(await useDesign.getState().savePendingChanges()).toBe(false);
+    expect(useDesign.getState().pendingChanges[0].arguments.sketch).toEqual(sketch);
+    expect(stored()?.changes[0].arguments.sketch).toEqual(sketch);
+  });
+  it("preserves model projection audit through staging, undo/redo, reload and one CAS save", async () => {
+    const project = projectionProject(), sketch = projectionSketch(), expected = structuredClone(sketch);
+    useDesign.setState({ project }); serve(project);
+    await useDesign.getState().tool("create_sketch", { sketch }, "模型投影");
+    sketch.constraints[0].projection_source!.endpoint_source_keys.reverse();
+    expect(useDesign.getState().pendingChanges[0].arguments.sketch).toEqual(expected);
+    useDesign.getState().undoDraft(); expect(useDesign.getState().pendingChanges).toEqual([]);
+    useDesign.getState().redoDraft(); resetMemory(); await useDesign.getState().load(project.id);
+    expect(useDesign.getState().pendingChanges[0].arguments.sketch).toEqual(expected);
+    const saved = structuredClone(project); saved.current_version = 2; saved.geometry!.design_version = 2;
+    saved.geometry!.parts.forEach((part) => part.topology_refs.forEach((reference) => { reference.design_version = 2; }));
+    saved.checks.forEach((check) => { check.design_version = 2; }); saved.sketches.push(expected);
+    saved.geometry!.sketch_reports = [{ sketch_id: expected.sketch_id, plane: expected.plane, origin: expected.origin, plane_frame: null,
+      datum_definition_id: expected.datum_definition_id, datum_id: expected.datum_id, status: "underconstrained", degrees_of_freedom: 4,
+      redundant_constraints: 0, entity_count: 2, constraint_count: 1, wire_count: 0, closed_wire_count: 0, reference_dimensions: [], diagnostics: [] }];
+    serve(parseProject(saved)); expect(await useDesign.getState().savePendingChanges()).toBe(true);
+    const [, init] = mockedRequest.mock.calls.find(([path, init]) => path.endsWith("/tools") && init?.method === "POST")!;
+    expect(JSON.parse(String(init?.body))).toMatchObject({ tool: "apply_design_changes", expected_version: 1,
+      arguments: { changes: [{ tool: "create_sketch", arguments: { sketch: expected } }] } });
+    expect(stored()).toBeNull(); resetMemory(); await useDesign.getState().load(project.id);
+    expect(useDesign.getState().project?.sketches.at(-1)?.constraints[0].projection_source).toEqual(expected.constraints[0].projection_source);
+  });
+  it("keeps the complete model projection draft when CAS rejects the save", async () => {
+    const project = projectionProject(), sketch = projectionSketch();
+    useDesign.setState({ project }); serve(project);
+    await useDesign.getState().tool("create_sketch", { sketch }, "模型投影");
+    mockedRequest.mockRejectedValueOnce(new VersionConflictError("其他操作已更新版本"));
+    expect(await useDesign.getState().savePendingChanges()).toBe(false);
+    expect(useDesign.getState().pendingChanges[0].arguments.sketch).toEqual(sketch);
+    expect(stored()?.changes[0].arguments.sketch).toEqual(sketch);
+  });
   it("symmetry preserves three ordered roles and same-curve parameters through immutable draft history and one CAS save", async () => {
     const sketch = sketchSchema.parse({ sketch_id: "symmetry", name: "两锚点对称", plane: "XY", origin: [0, 0, 0],
       entities: [
@@ -153,7 +217,7 @@ describe("persistent staged command history", () => {
       entities: [
         { entity_id: "anchor", type: "point", position: [0, 5], construction: true },
         { entity_id: "line", type: "line", start: [0, 5], end: [20, 5], construction: false },
-        { entity_id: "arc", type: "arc", start: [20, 5], through: [25, 0], end: [20, -5], construction: false },
+        authorSketchArc({ entity_id: "arc", type: "arc", start: [20, 5], through: [25, 0], end: [20, -5], construction: false }),
       ], constraints: [
         { constraint_id: "anchor_fixed", driving: true, kind: "fixed", entity_ids: ["anchor"], value: null, positions: null },
         { constraint_id: "g1", driving: true, kind: "tangent", entity_ids: ["line", "arc"], value: null, positions: null },

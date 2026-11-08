@@ -1,5 +1,5 @@
 import type { TopologySelection } from "./Viewport";
-import type { PartInstance, Project } from "./schema";
+import type { PartInstance, Project, Sketch, SketchProjectionRequest, CircleSectionRequest, EllipseSectionRequest, LoopSectionRequest } from "./schema";
 
 export type Vector3 = [number, number, number];
 export type Quaternion = [number, number, number, number];
@@ -84,6 +84,119 @@ export function derivedPointInDefinition(project: Project, selection: TopologySe
     || (derived.point_role === "center" ? reference.geometry_type !== "CIRCLE" || derived.endpoint_source_key !== null
       : !derived.endpoint_source_key)) return null;
   return referenceFrameInDefinition(project, { ...selection, reference: { ...reference, point_mm: derived.point_mm } })?.point ?? null;
+}
+
+export function modelProjectionSelection(project: Project, selection: TopologySelection | null, sketch: Sketch):
+  Omit<SketchProjectionRequest, "entity_id" | "constraint_id"> | null {
+  if (!selection || !sketch.datum_definition_id || !sketch.datum_id) return null;
+  const instance = project.instances.find((item) => item.instance_id === selection.partId);
+  const definition = project.part_definitions.find((item) => item.definition_id === sketch.datum_definition_id);
+  const datum = definition?.datums.find((item) => item.datum_id === sketch.datum_id);
+  const reference = project.geometry?.parts.find((part) => part.part_id === selection.partId)?.topology_refs
+    .find((item) => item.reference_id === selection.reference.reference_id);
+  if (!instance || instance.definition_id !== definition?.definition_id || !definition.source_part_id || definition.import_id
+    || definition.kind === "reference" || datum?.kind !== "plane" || datum.status !== "valid"
+    || !reference || reference.kind !== "edge" || !["LINE", "CIRCLE"].includes(reference.geometry_type) || !reference.selectable
+    || reference.fingerprint !== selection.reference.fingerprint || reference.source_status !== "unique" || reference.source_keys?.length !== 1
+    || !referenceFrameInDefinition(project, { ...selection, reference })) return null;
+  const endpoints = reference.derived_points.filter((item) => item.point_role === "endpoint");
+  if ((reference.geometry_type === "LINE" ? endpoints.length !== 2 : ![0, 2].includes(endpoints.length))
+    || endpoints.some((item) => item.source_status !== "unique" || !item.endpoint_source_key)
+    || endpoints.length === 2 && endpoints[0].endpoint_source_key === endpoints[1].endpoint_source_key) return null;
+  const roots = project.features.filter((feature) => definition.source_feature_ids.includes(feature.feature_id) && feature.type === "extrude"
+    && feature.depends_on.length === 0);
+  if (roots.length !== 1) return null;
+  const root = roots[0], profile = project.sketches.find((item) => item.sketch_id === root.parameters.sketch_id);
+  const sourceKey = reference.source_keys[0];
+  const boundary = profile?.entities;
+  const supportedProfile = boundary && (boundary.length === 4 && boundary.every((entity) => entity.type === "line")
+    || boundary.length === 1 && boundary[0].type === "circle"
+    || boundary.length === 2 && boundary.filter((entity) => entity.type === "arc").length === 1 && boundary.filter((entity) => entity.type === "line").length === 1);
+  if (root.parameters.sketch_id === sketch.sketch_id || !supportedProfile || boundary!.some((entity) => entity.construction)) return null;
+  if (sketch.constraints.some((constraint) => constraint.kind === "model_projection"
+    && constraint.projection_source?.source_feature_id === root.feature_id && constraint.projection_source.source_key === sourceKey)) return null;
+  return { source_feature_id: root.feature_id, part_id: selection.partId, reference_id: reference.reference_id,
+    fingerprint: reference.fingerprint, design_version: project.current_version };
+}
+
+export function modelSectionSelection(project: Project, selection: TopologySelection | null, sketch: Sketch):
+  Omit<CircleSectionRequest, "entity_id" | "constraint_id"> | null {
+  if (!selection || !sketch.datum_definition_id || !sketch.datum_id) return null;
+  const instance = project.instances.find((item) => item.instance_id === selection.partId);
+  const definition = project.part_definitions.find((item) => item.definition_id === sketch.datum_definition_id);
+  const datum = definition?.datums.find((item) => item.datum_id === sketch.datum_id);
+  const reference = project.geometry?.parts.find((part) => part.part_id === selection.partId)?.topology_refs
+    .find((item) => item.reference_id === selection.reference.reference_id);
+  if (!instance || instance.parent_instance_id !== null || instance.definition_id !== definition?.definition_id
+    || !definition.source_part_id || definition.import_id || definition.kind === "reference"
+    || datum?.kind !== "plane" || datum.status !== "valid" || datum.topology_source !== null
+    || !reference || reference.kind !== "face" || reference.geometry_type !== "CYLINDER" || !reference.selectable
+    || reference.fingerprint !== selection.reference.fingerprint || reference.source_status !== "unique"
+    || reference.source_keys?.length !== 1 || !referenceFrameInDefinition(project, { ...selection, reference })) return null;
+  const roots = project.features.filter((feature) => definition.source_feature_ids.includes(feature.feature_id)
+    && feature.type === "extrude" && feature.depends_on.length === 0);
+  if (roots.length !== 1) return null;
+  const root = roots[0], profile = project.sketches.find((item) => item.sketch_id === root.parameters.sketch_id);
+  const sourceFaceKey = reference.source_keys[0];
+  if (root.feature_id !== definition.source_part_id || profile?.sketch_id === sketch.sketch_id
+    || profile?.entities.length !== 1 || profile.entities[0].type !== "circle" || profile.entities[0].construction
+    || profile.constraints.some((item) => item.kind === "model_projection" || item.kind === "model_section")
+    || sketch.constraints.some((item) => item.kind === "model_section"
+      && item.section_source?.source_feature_id === root.feature_id && "source_face_key" in item.section_source
+      && item.section_source.source_face_key === sourceFaceKey)) return null;
+  return { definition_id: definition.definition_id, source_feature_id: root.feature_id, part_id: selection.partId,
+    reference_id: reference.reference_id, fingerprint: reference.fingerprint, design_version: project.current_version };
+}
+
+export function modelEllipseSectionSelection(project: Project, selection: TopologySelection | null, sketch: Sketch):
+  Omit<EllipseSectionRequest, "entity_id" | "constraint_id"> | null {
+  const source = modelSectionSelection(project, selection, sketch);
+  return source ? { ...source, curve_type: "ellipse" } : null;
+}
+
+export type LineSectionSelection = Omit<LoopSectionRequest, "constraint_id" | "face_references"> & {
+  face_references: Omit<LoopSectionRequest["face_references"][number], "entity_id">[];
+};
+export async function topologySourceKey(...origin: unknown[]): Promise<string> {
+  // Match Python's compact ensure_ascii JSON used by native authored source_key.
+  const serialized = JSON.stringify(origin).replace(/[\u0080-\uffff]/g,
+    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(serialized));
+  return `topo_${Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+}
+export async function modelLineSectionSelection(project: Project, selection: TopologySelection | null, sketch: Sketch): Promise<LineSectionSelection | null> {
+  if (!selection || !sketch.datum_definition_id || !sketch.datum_id) return null;
+  const instance = project.instances.find((item) => item.instance_id === selection.partId);
+  const definition = project.part_definitions.find((item) => item.definition_id === sketch.datum_definition_id);
+  const datum = definition?.datums.find((item) => item.datum_id === sketch.datum_id);
+  const references = project.geometry?.parts.find((part) => part.part_id === selection.partId)?.topology_refs ?? [];
+  const selected = references.find((item) => item.reference_id === selection.reference.reference_id);
+  if (!instance || instance.parent_instance_id !== null || instance.definition_id !== definition?.definition_id
+    || !definition.source_part_id || definition.import_id || definition.kind === "reference"
+    || datum?.kind !== "plane" || datum.status !== "valid" || datum.topology_source !== null
+    || !selected || selected.kind !== "face" || selected.geometry_type !== "PLANE" || selected.fingerprint !== selection.reference.fingerprint
+    || selected.source_status !== "unique" || selected.source_keys?.length !== 1
+    || !referenceFrameInDefinition(project, { ...selection, reference: selected })) return null;
+  const roots = project.features.filter((item) => definition.source_feature_ids.includes(item.feature_id)
+    && item.type === "extrude" && item.depends_on.length === 0);
+  if (roots.length !== 1) return null;
+  const root = roots[0], profile = project.sketches.find((item) => item.sketch_id === root.parameters.sketch_id);
+  if (root.feature_id !== definition.source_part_id || !profile || profile.sketch_id === sketch.sketch_id
+    || profile.entities.length !== 4 || profile.entities.some((item) => item.type !== "line" || item.construction)
+    || profile.constraints.some((item) => ["model_projection", "model_section"].includes(item.kind))) return null;
+  const keys = await Promise.all(profile.entities.map((entity) => topologySourceKey("prism", root.feature_id, profile.sketch_id,
+    [root.created_at, profile.created_at], "entity", entity.entity_id, "side")));
+  if (new Set(keys).size !== 4 || !keys.includes(selected.source_keys[0])
+    || sketch.constraints.some((item) => item.kind === "model_section" && item.section_source?.source_feature_id === root.feature_id
+      && "components" in item.section_source && item.section_source.components.some((component) => keys.includes(component.source_face_key)))) return null;
+  const faces = keys.sort().map((key) => references.filter((item) => item.source_keys?.includes(key)));
+  if (faces.some((matches) => matches.length !== 1)) return null;
+  const canonical = faces.map((matches) => matches[0]);
+  if (canonical.some((reference) => reference.kind !== "face" || reference.geometry_type !== "PLANE"
+    || reference.source_status !== "unique" || reference.source_keys?.length !== 1
+    || !referenceFrameInDefinition(project, { ...selection, reference }))) return null;
+  return { definition_id: definition.definition_id, source_feature_id: root.feature_id, part_id: selection.partId,
+    design_version: project.current_version, face_references: canonical.map((item) => ({ reference_id: item.reference_id, fingerprint: item.fingerprint })) };
 }
 
 export function quaternionForNormal(normal: Vector3): Quaternion {

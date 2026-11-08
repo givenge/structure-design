@@ -1,4 +1,5 @@
 """Real shared sweep acceptance and legacy material-boundary evidence."""
+from sketch_fixtures import authored_arc
 
 import math
 
@@ -16,8 +17,8 @@ from test_coincident_sketch_topology import (
 def sweep_path(kind="line", length=8):
     if kind == "arc":
         radius = 20
-        entities = [{"entity_id": "trajectory", "type": "arc", "start": [0, 0],
-                     "through": [radius * (1 - math.sqrt(.5)), radius * math.sqrt(.5)], "end": [radius, radius]}]
+        entities = [authored_arc({"entity_id": "trajectory", "type": "arc", "start": [0, 0],
+                     "through": [radius * (1 - math.sqrt(.5)), radius * math.sqrt(.5)], "end": [radius, radius]})]
     else:
         entities = [{"entity_id": "trajectory", "type": "line", "start": [0, 0], "end": [0, length]}]
         if kind == "elbow":

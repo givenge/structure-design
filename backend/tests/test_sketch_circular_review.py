@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import json
 import math
 
@@ -10,8 +11,8 @@ from app.sketch_solver import _arc_dof, solve_sketch
 @pytest.mark.parametrize("mirrored", [False, True])
 def test_cyclic_concentric_major_arc_keeps_free_center_and_actual_scalar_rank(mirrored):
     sign = -1 if mirrored else 1
-    arc = {"entity_id": "arc", "type": "arc", "construction": True,
-           "start": [-5, -5], "through": [-15, -5], "end": [-10, -5 + sign * 5]}
+    arc = authored_arc({"entity_id": "arc", "type": "arc", "construction": True,
+           "start": [-5, -5], "through": [-15, -5], "end": [-10, -5 + sign * 5]})
     original = cq.Edge.makeThreePointArc(*(cq.Vector(*arc[field], 0) for field in ("start", "through", "end")))
     radial = original.startPoint() - original.arcCenter()
     sweep = math.copysign(original.Length() / original.radius(), radial.cross(original.tangentAt(0)).z)

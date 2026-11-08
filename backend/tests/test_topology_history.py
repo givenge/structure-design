@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import cadquery as cq
 import pytest
 from hashlib import sha256
@@ -226,11 +227,11 @@ def test_shared_profile_edges_keep_solved_wire_geometry_and_only_surviving_autho
         return [radius * math.cos(angle), radius * math.sin(angle)]
 
     entities = [
-        {"entity_id": "inner-a", "type": "arc", "start": point(30, 3), "through": point(90, 3), "end": point(150, 3)},
+        authored_arc({"entity_id": "inner-a", "type": "arc", "start": point(30, 3), "through": point(90, 3), "end": point(150, 3)}),
         {"entity_id": "chord-a", "type": "line", "start": point(150, 3), "end": point(30, 3)},
-        {"entity_id": "inner-b", "type": "arc", "start": point(150, 3), "through": point(90, 3), "end": point(30, 3)},
+        authored_arc({"entity_id": "inner-b", "type": "arc", "start": point(150, 3), "through": point(90, 3), "end": point(30, 3)}),
         {"entity_id": "radial-start", "type": "line", "start": point(30, 3), "end": point(30, 5)},
-        {"entity_id": "outer-b", "type": "arc", "start": point(30, 5), "through": point(90, 5), "end": point(150, 5)},
+        authored_arc({"entity_id": "outer-b", "type": "arc", "start": point(30, 5), "through": point(90, 5), "end": point(150, 5)}),
         {"entity_id": "radial-end", "type": "line", "start": point(150, 5), "end": point(150, 3)},
     ]
     sketch = {"sketch_id": "profile", "name": "Shared arc", "entities": entities,

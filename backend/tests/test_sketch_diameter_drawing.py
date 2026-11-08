@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import copy
 import hashlib
 import math
@@ -26,8 +27,8 @@ def diameter_profile(profile_kind, diameter=10):
         entities = [{"entity_id": "curve", "type": "circle", "center": [10, 10], "radius": radius}]
     else:
         entities = [
-            {"entity_id": "curve", "type": "arc", "start": [10 + radius, 10],
-             "through": [10, 10 + radius], "end": [10 - radius, 10]},
+            authored_arc({"entity_id": "curve", "type": "arc", "start": [10 + radius, 10],
+             "through": [10, 10 + radius], "end": [10 - radius, 10]}),
             {"entity_id": "chord", "type": "line", "start": [10 - radius, 10], "end": [10 + radius, 10]},
         ]
     constraints = [{"constraint_id": "diameter", "kind": "diameter", "entity_ids": ["curve"], "value": diameter}]

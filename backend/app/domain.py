@@ -8,9 +8,10 @@ import re
 from typing import Annotated, Any, Literal, Union
 from uuid import uuid4
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from .base import StrictModel
+from .arc_geometry import validate_arc_support
 from .materials import ManufacturingSettings, SheetMetalBendData
 
 MAX_STEP_IMPORT_BYTES = 50 * 1024 * 1024
@@ -622,6 +623,7 @@ class GeometryResult(StrictModel):
     feature_bounds: list[FeatureBounds] = Field(default_factory=list, max_length=12_800)
     channel_checks: list[ChannelConnectivityCheck] = Field(default_factory=list, max_length=100)
     datum_recoveries: list[DatumRecovery] = Field(default_factory=list, max_length=128_000)
+    projection_sketches: list["Sketch"] = Field(default_factory=list, max_length=100)
 
 
 class Pose(StrictModel):
@@ -1263,20 +1265,24 @@ class SketchLine(StrictModel):
         return self
 
 
+class SketchCircleSupport(StrictModel):
+    center_mm: SketchPoint2
+    radius_mm: float = Field(gt=0)
+
+
 class SketchArc(StrictModel):
     entity_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     type: Literal["arc"]
     start: SketchPoint2
     through: SketchPoint2
     end: SketchPoint2
+    support_circle: SketchCircleSupport
     construction: bool = False
 
     @model_validator(mode="after")
     def valid_arc(self):
-        points = (*self.start, *self.through, *self.end)
-        area = (self.through[0] - self.start[0]) * (self.end[1] - self.start[1]) - (self.through[1] - self.start[1]) * (self.end[0] - self.start[0])
-        if len({tuple(point) for point in (self.start, self.through, self.end)}) != 3 or abs(area) <= 1e-9 or any(abs(v) > 10000 for v in points):
-            raise ValueError("Sketch arc requires three distinct non-collinear points within ±10000 mm")
+        if not validate_arc_support(self.start, self.through, self.end, self.support_circle.model_dump()):
+            raise ValueError("Sketch arc requires distinct non-collinear points within ±10000 mm and actual support agreement within 1e-9 mm")
         return self
 
 
@@ -1294,40 +1300,261 @@ class SketchCircle(StrictModel):
         return self
 
 
-SketchEntity = Annotated[Union[SketchPoint, SketchLine, SketchArc, SketchCircle], Field(discriminator="type")]
+class SketchEllipse(StrictModel):
+    entity_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    type: Literal["ellipse"]
+    center: SketchPoint2
+    major_radius: float = Field(gt=0, le=10000)
+    minor_radius: float = Field(gt=0, le=10000)
+    rotation_degrees: float = Field(ge=-360, le=360)
+    construction: bool = False
+
+    @model_validator(mode="after")
+    def valid_ellipse(self):
+        if any(abs(v) > 10000 for v in self.center) or self.major_radius <= self.minor_radius + 1e-9:
+            raise ValueError("Sketch ellipse requires a distinct major axis and center within ±10000 mm")
+        return self
+
+
+class SketchSpline(StrictModel):
+    entity_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    type: Literal["spline"]
+    control_points: list[SketchPoint2] = Field(min_length=4, max_length=32)
+    construction: bool = False
+
+    @model_validator(mode="after")
+    def valid_spline(self):
+        points = [tuple(point) for point in self.control_points]
+        if len(points) != len(set(points)) or any(not math.isfinite(value) or abs(value) > 10000
+                                                   for point in self.control_points for value in point):
+            raise ValueError("A periodic sketch spline needs four or more distinct control points within ±10000 mm")
+        return self
+
+
+SketchEntity = Annotated[Union[SketchPoint, SketchLine, SketchArc, SketchCircle, SketchEllipse, SketchSpline], Field(discriminator="type")]
+
+
+class SketchLinearPattern(StrictModel):
+    source_count: int = Field(ge=1, le=32)
+    step_mm: SketchPoint2
+
+    @model_validator(mode="after")
+    def valid_step(self):
+        if any(abs(value) > 10000 for value in self.step_mm) or math.hypot(*self.step_mm) <= 1e-9:
+            raise ValueError("Linear pattern step must be nonzero and within ±10000 mm")
+        return self
+
+
+class SketchCircularPattern(StrictModel):
+    source_count: int = Field(ge=1, le=32)
+    center_mm: SketchPoint2
+    step_degrees: float
+
+    @model_validator(mode="after")
+    def valid_step(self):
+        if any(abs(value) > 10000 for value in self.center_mm) or not 0 < abs(self.step_degrees) < 360:
+            raise ValueError("Circular pattern center must be within ±10000 mm and angular step between -360 and 360 degrees, excluding zero")
+        return self
+
+
+class SketchRectangularPattern(StrictModel):
+    source_count: int = Field(ge=1, le=32)
+    column_count: int = Field(ge=1, le=64)
+    step_mm: SketchPoint2
+
+    @model_validator(mode="after")
+    def valid_step(self):
+        if any(abs(value) > 10000 for value in self.step_mm):
+            raise ValueError("Rectangular pattern steps must be within ±10000 mm")
+        return self
+
+
+class SketchProjectionSource(StrictModel):
+    definition_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    part_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    source_feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    source_feature_created_at: str = Field(min_length=1, max_length=100)
+    source_key: TopologySourceKey
+    endpoint_source_keys: list[TopologySourceKey] = Field(max_length=2)
+    reference_id: str = Field(pattern=r"^brep_[a-f0-9]{64}$")
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    design_version: int = Field(ge=1, strict=True)
+    topology_origin: "TopologyOrigin | None" = None
+
+    @model_validator(mode="after")
+    def source_identity(self):
+        if len(self.endpoint_source_keys) not in (0, 2) or len(set(self.endpoint_source_keys)) != len(self.endpoint_source_keys):
+            raise ValueError("Projection requires no endpoints for a circle or two distinct Vertex identities")
+        if self.reference_id != brep_reference_id(self.design_version, self.part_id, "edge", self.fingerprint):
+            raise ValueError("Projection selection must match its version-bound edge fingerprint")
+        return self
+
+
+class SketchSectionSource(StrictModel):
+    definition_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    part_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    source_feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    source_feature_created_at: str = Field(min_length=1, max_length=100)
+    source_face_key: TopologySourceKey
+    component_source_key: TopologySourceKey
+    endpoint_source_keys: list[TopologySourceKey] = Field(max_length=0)
+    reference_id: str = Field(pattern=r"^brep_[a-f0-9]{64}$")
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    design_version: int = Field(ge=1, strict=True)
+    topology_origin: "TopologyOrigin | None" = None
+
+    @model_validator(mode="after")
+    def source_identity(self):
+        if self.source_face_key == self.component_source_key:
+            raise ValueError("Section requires a new component identity distinct from its parent Face")
+        if self.reference_id != brep_reference_id(self.design_version, self.part_id, "face", self.fingerprint):
+            raise ValueError("Section selection must match its version-bound Face fingerprint")
+        return self
+
+
+class SketchSectionLoopComponent(StrictModel):
+    entity_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    source_face_key: TopologySourceKey
+    component_source_key: TopologySourceKey
+    endpoint_source_keys: list[TopologySourceKey] = Field(min_length=2, max_length=2)
+    reference_id: str = Field(pattern=r"^brep_[a-f0-9]{64}$")
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+    @model_validator(mode="after")
+    def distinct_roles(self):
+        if len(set(self.endpoint_source_keys)) != 2 or self.source_face_key == self.component_source_key:
+            raise ValueError("Section loop component requires a new Edge and two distinct shared Vertex roles")
+        if self.endpoint_source_keys != sorted(self.endpoint_source_keys):
+            raise ValueError("Section loop endpoints must use canonical source-key order")
+        return self
+
+
+class SketchSectionLoopEndpoint(StrictModel):
+    endpoint_source_key: TopologySourceKey
+    source_axial_edge_key: TopologySourceKey
+
+
+class SketchSectionLoopSource(StrictModel):
+    definition_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    part_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    source_feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    source_feature_created_at: str = Field(min_length=1, max_length=100)
+    design_version: int = Field(ge=1, strict=True)
+    topology_origin: "TopologyOrigin | None" = None
+    components: list[SketchSectionLoopComponent] = Field(min_length=4, max_length=4)
+    endpoints: list[SketchSectionLoopEndpoint] = Field(min_length=4, max_length=4)
+
+    @model_validator(mode="after")
+    def source_identity(self):
+        faces = [item.source_face_key for item in self.components]
+        component_keys = [item.component_source_key for item in self.components]
+        endpoint_keys = [item.endpoint_source_key for item in self.endpoints]
+        axial_keys = [item.source_axial_edge_key for item in self.endpoints]
+        for values in (faces, component_keys, endpoint_keys, axial_keys,
+                       [item.entity_id for item in self.components], [item.reference_id for item in self.components]):
+            if len(set(values)) != 4:
+                raise ValueError("Section loop requires four distinct entities, references and parent/member identities")
+        if faces != sorted(faces) or endpoint_keys != sorted(endpoint_keys):
+            raise ValueError("Section loop components and endpoints must use canonical source-key order")
+        if (set(component_keys + endpoint_keys).intersection(faces + axial_keys) or set(component_keys).intersection(endpoint_keys)
+                or set(faces).intersection(axial_keys)):
+            raise ValueError("Section loop new member identities must be distinct from all native parent roles")
+        if any(item.reference_id != brep_reference_id(self.design_version, self.part_id, "face", item.fingerprint)
+               for item in self.components):
+            raise ValueError("Section loop selections must match their version-bound Face fingerprints")
+        graph = {key: set() for key in endpoint_keys}
+        incidence = {key: 0 for key in endpoint_keys}
+        for item in self.components:
+            a, b = item.endpoint_source_keys
+            if a not in graph or b not in graph:
+                raise ValueError("Section loop component references a missing shared endpoint")
+            graph[a].add(b)
+            graph[b].add(a)
+            incidence[a] += 1
+            incidence[b] += 1
+        pending, seen = [endpoint_keys[0]], set()
+        while pending:
+            key = pending.pop()
+            if key not in seen:
+                seen.add(key)
+                pending.extend(graph[key] - seen)
+        if len(seen) != 4 or any(incidence[key] != 2 or len(graph[key]) != 2 for key in graph):
+            raise ValueError("Section loop requires one connected closed cycle with each endpoint shared by two components")
+        return self
 
 
 class SketchConstraint(StrictModel):
     constraint_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     kind: Literal["fixed", "fixed_point", "coincident", "angle", "length", "distance", "radius", "orientation", "arc_angle",
                   "horizontal", "vertical", "parallel", "perpendicular", "equal", "tangent", "midpoint", "point_on_line", "concentric", "diameter",
-                  "horizontal_distance", "vertical_distance", "symmetry"]
-    entity_ids: list[str] = Field(min_length=1, max_length=3)
+                  "horizontal_distance", "vertical_distance", "symmetry", "offset", "linear_pattern", "circular_pattern", "rectangular_pattern", "model_projection", "model_section"]
+    entity_ids: list[str] = Field(min_length=1, max_length=64)
     value: float | None = None
     positions: SketchPoint2 | None = None
     driving: bool = True
+    pattern: Union[SketchLinearPattern, SketchCircularPattern, SketchRectangularPattern] | None = None
+    projection_source: SketchProjectionSource | None = None
+    section_source: SketchSectionSource | SketchSectionLoopSource | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        result = handler(self)
+        if self.pattern is None and self.kind not in ("model_projection", "model_section"):
+            result.pop("pattern", None)
+        if self.projection_source is None:
+            result.pop("projection_source", None)
+        if self.section_source is None:
+            result.pop("section_source", None)
+        return result
 
     @model_validator(mode="after")
     def valid_arguments(self):
+        if (self.kind == "model_projection") != (self.projection_source is not None):
+            raise ValueError("Only model_projection requires a projection source")
+        if (self.kind == "model_section") != (self.section_source is not None):
+            raise ValueError("Only model_section requires a section source")
         two_entities = self.kind in ("coincident", "angle", "distance", "parallel", "perpendicular", "equal", "tangent", "midpoint", "point_on_line", "concentric",
-                                     "horizontal_distance", "vertical_distance")
-        if len(self.entity_ids) != (3 if self.kind == "symmetry" else 2 if two_entities else 1):
+                                     "horizontal_distance", "vertical_distance", "offset")
+        if self.kind in ("linear_pattern", "circular_pattern", "rectangular_pattern"):
+            pattern_type = {"linear_pattern": SketchLinearPattern, "circular_pattern": SketchCircularPattern,
+                            "rectangular_pattern": SketchRectangularPattern}[self.kind]
+            if not isinstance(self.pattern, pattern_type) or len(self.entity_ids) % self.pattern.source_count or len(self.entity_ids) < 2 * self.pattern.source_count:
+                raise ValueError(f"{self.kind.replace('_', ' ').capitalize()} requires matching parameters and complete source and copy groups")
+            if self.kind == "circular_pattern" and any(abs(math.remainder(group * self.pattern.step_degrees, 360)) <= 1e-9
+                                                       for group in range(1, len(self.entity_ids) // self.pattern.source_count)):
+                raise ValueError("Circular pattern groups must have distinct rotation angles")
+            if self.kind == "rectangular_pattern":
+                groups = len(self.entity_ids) // self.pattern.source_count
+                columns = self.pattern.column_count
+                if groups % columns:
+                    raise ValueError("Rectangular pattern requires complete rows of source and copy groups")
+                if (columns > 1 and abs(self.pattern.step_mm[0]) <= 1e-9 or
+                        groups // columns > 1 and abs(self.pattern.step_mm[1]) <= 1e-9):
+                    raise ValueError("Rectangular pattern active axis steps must be greater than 1e-9 mm")
+        elif self.pattern is not None:
+            raise ValueError("Only a linear pattern, circular pattern or rectangular pattern constraint accepts pattern parameters")
+        elif len(self.entity_ids) != (4 if isinstance(self.section_source, SketchSectionLoopSource)
+                                     else 3 if self.kind == "symmetry" else 2 if two_entities else 1):
             raise ValueError("Sketch constraint has the wrong number of entity references")
+        if isinstance(self.section_source, SketchSectionLoopSource) and self.entity_ids != [item.entity_id for item in self.section_source.components]:
+            raise ValueError("Section loop relation membership must match its canonical component entity sequence")
         if self.kind == "symmetry":
             if self.entity_ids[2] in self.entity_ids[:2]:
                 raise ValueError("Symmetry requires a distinct center or axis reference")
         elif len(set(self.entity_ids)) != len(self.entity_ids):
             raise ValueError("Sketch constraint has the wrong number of entity references")
         needs_value = self.kind in ("fixed_point", "angle", "length", "distance", "radius", "diameter", "orientation", "arc_angle",
-                                   "horizontal_distance", "vertical_distance")
+                                   "horizontal_distance", "vertical_distance", "offset")
         if not self.driving:
-            if not needs_value or self.kind == "fixed_point" or self.value is not None:
+            if not needs_value or self.kind in ("fixed_point", "offset") or self.value is not None:
                 raise ValueError("Reference dimensions require a dimensional kind and a null value")
             needs_value = False
         if needs_value != (self.value is not None):
             raise ValueError("Sketch constraint requires a value only for dimensional constraints")
         if self.kind in ("length", "distance", "radius", "diameter") and self.value is not None and self.value <= 0:
             raise ValueError("Sketch length, distance, radius and diameter must be positive")
+        if self.kind == "offset" and (self.value == 0 or abs(self.value) > 10000):
+            raise ValueError("Sketch offset must be nonzero and within ±10000 mm")
         if self.kind == "fixed_point" and self.value is not None and not 0 <= self.value <= 1:
             raise ValueError("Fixed point position must be between 0 and 1")
         if self.kind in ("distance", "horizontal_distance", "vertical_distance", "symmetry") and self.positions is not None and any(not 0 <= p <= 1 for p in self.positions):
@@ -1364,12 +1591,58 @@ class Sketch(StrictModel):
         if len(constraint_ids) != len(set(constraint_ids)):
             raise ValueError("Sketch constraint IDs must be unique")
         kinds = {entity.entity_id: entity.type for entity in self.entities}
+        projections = [item for item in self.constraints if item.kind in ("model_projection", "model_section")]
+        projected_ids = {entity_id for item in projections for entity_id in item.entity_ids}
+        projection_keys = set()
+        for item in projections:
+            source = item.projection_source or item.section_source
+            keys = ([source.source_key] if item.projection_source else [component.source_face_key for component in source.components]
+                    if isinstance(source, SketchSectionLoopSource) else [source.source_face_key])
+            projection_keys.update((item.kind, source.source_feature_id, key) for key in keys)
+        expected_derived_count = sum(len(item.entity_ids) for item in projections)
+        if len(projected_ids) != expected_derived_count or len(projection_keys) != expected_derived_count:
+            raise ValueError("A sketch cannot duplicate a projected entity or source edge")
+        if projections and (self.datum_id is None or any(
+                (item.projection_source or item.section_source).definition_id != self.datum_definition_id for item in projections)):
+            raise ValueError("Model projection requires a plane datum in its source definition")
         for constraint in self.constraints:
             if any(entity_id not in kinds for entity_id in constraint.entity_ids):
                 raise ValueError("Sketch constraint references a missing entity")
             types = [kinds[item] for item in constraint.entity_ids]
+            if constraint.kind == "model_projection" and (types[0] not in ("line", "circle", "arc")
+                    or len(constraint.projection_source.endpoint_source_keys) != (0 if types[0] == "circle" else 2)):
+                raise ValueError("Model projection binds one circle without endpoints or one finite line/arc with two endpoints")
+            if constraint.kind == "model_section" and types != (["line"] * 4 if isinstance(constraint.section_source, SketchSectionLoopSource) else ["circle"]):
+                raise ValueError("Model section binds one complete Circle or one four-LINE closed loop")
+            if isinstance(constraint.section_source, SketchSectionLoopSource):
+                coordinates = {}
+                for component in constraint.section_source.components:
+                    entity = next(item for item in self.entities if item.entity_id == component.entity_id)
+                    for key, point in zip(component.endpoint_source_keys, (entity.start, entity.end)):
+                        if key in coordinates and coordinates[key] != point:
+                            raise ValueError("Section loop incident entities must share the same canonical endpoint coordinates")
+                        coordinates[key] = point
+            if constraint.kind in ("offset", "linear_pattern", "circular_pattern", "rectangular_pattern") and projected_ids.intersection(constraint.entity_ids):
+                raise ValueError("Projected geometry cannot be offset or copied by a pattern")
+            if constraint.kind in ("linear_pattern", "circular_pattern", "rectangular_pattern"):
+                source_count = constraint.pattern.source_count
+                if any(kind not in ("line", "arc", "circle") or kind != types[index % source_count]
+                       for index, kind in enumerate(types)):
+                    raise ValueError(f"{constraint.kind.replace('_', ' ').capitalize()} columns require matching line, arc or circle types")
+                sources = set(constraint.entity_ids[:source_count])
+                if any(entity.type == "line" and math.dist(entity.start, entity.end) <= 1e-9
+                       for entity in self.entities if entity.entity_id in sources):
+                    raise ValueError(f"{constraint.kind.replace('_', ' ').capitalize()} source line cannot be degenerate")
+            if any(item in types for item in ("ellipse", "spline")) and constraint.kind != "fixed":
+                raise ValueError("Ellipses and periodic splines currently support only fixed constraints")
             if "point" in types and constraint.kind not in ("fixed", "coincident", "distance", "horizontal_distance", "vertical_distance", "midpoint", "point_on_line", "symmetry"):
                 raise ValueError("A reference point supports only fixed, coincident, distance, horizontal_distance, vertical_distance, midpoint, point_on_line and symmetry constraints")
+            if constraint.kind == "offset":
+                if types[0] not in ("line", "arc", "circle") or types[0] != types[1]:
+                    raise ValueError("Offset requires two entities of the same line, arc or circle type")
+                source = next(entity for entity in self.entities if entity.entity_id == constraint.entity_ids[0])
+                if source.type == "line" and math.dist(source.start, source.end) <= 1e-9:
+                    raise ValueError("Offset source line cannot be degenerate")
             if constraint.kind == "symmetry":
                 if types[2] not in ("point", "line"):
                     raise ValueError("Symmetry requires a reference point center or an infinite line axis")
@@ -1385,8 +1658,12 @@ class Sketch(StrictModel):
                 curves = ("line", "arc") if constraint.kind == "midpoint" else ("line",)
                 if types.count("point") != 1 or any(item != "point" and item not in curves for item in types):
                     raise ValueError("Point relation requires one reference point and a supported curve")
-            if constraint.kind == "tangent" and ("arc" not in types or any(item not in ("line", "arc") for item in types)):
-                raise ValueError("Endpoint tangent requires two lines/arcs with at least one arc")
+            if constraint.kind == "tangent":
+                if "circle" in types:
+                    if any(item not in ("arc", "circle") for item in types):
+                        raise ValueError("Full-circle tangent requires two circular entities")
+                elif "arc" not in types or any(item not in ("line", "arc") for item in types):
+                    raise ValueError("Endpoint tangent requires two lines/arcs with at least one arc")
             if constraint.kind in ("orientation", "horizontal", "vertical", "parallel", "perpendicular") and any(item != "line" for item in types):
                 raise ValueError("Orientation and direction constraints apply only to lines")
             if constraint.kind == "equal" and ("line" in types and types != ["line", "line"]):
@@ -1661,6 +1938,50 @@ class Project(StrictModel):
             raise ValueError("Solid feature references a missing sketch")
         definitions = {part.definition_id: part for part in self.part_definitions}
         instance_definitions = {instance.instance_id: instance.definition_id for instance in self.instances}
+        sketches_by_id = {sketch.sketch_id: sketch for sketch in self.sketches}
+        for sketch in self.sketches:
+            for constraint in sketch.constraints:
+                if constraint.kind not in ("model_projection", "model_section"):
+                    continue
+                source = constraint.projection_source or constraint.section_source
+                producer = by_feature.get(source.source_feature_id)
+                definition = definitions.get(source.definition_id)
+                profile = sketches_by_id.get(producer.parameters.get("sketch_id")) if producer else None
+                datum = next((item for item in definition.datums if item.datum_id == sketch.datum_id), None) if definition else None
+                entity = next(item for item in sketch.entities if item.entity_id == constraint.entity_ids[0])
+                profile_types = sorted(item.type for item in profile.entities) if profile else []
+                expected_profile = {"line": ["line"] * 4, "circle": ["circle"], "arc": ["arc", "line"]}[entity.type]
+                if (producer is None or producer.type != "extrude" or producer.depends_on
+                        or producer.created_at != source.source_feature_created_at
+                        or definition is None or definition.import_id is not None
+                        or definition.source_part_id != producer.feature_id
+                        or instance_definitions.get(source.part_id) != definition.definition_id
+                        or profile is None or profile.sketch_id == sketch.sketch_id
+                        or profile_types != expected_profile or any(item.construction for item in profile.entities)
+                        or any(item.kind in ("model_projection", "model_section") for item in profile.constraints)
+                        or datum is None or datum.kind != "plane" or datum.status != "valid"):
+                    raise ValueError("Projection requires an upstream native four-line, circle or arc-and-chord extrusion and valid plane datum")
+                if constraint.kind == "model_section":
+                    from .sketch_section import _line_loop_key, section_component_key
+                    raw_sketch, raw_source = sketch.model_dump(), source.model_dump()
+                    identities_match = (all(item.component_source_key == _line_loop_key(raw_sketch, raw_source, constraint.constraint_id, "edge", item.source_face_key)
+                                            for item in source.components) and all(
+                                        item.endpoint_source_key == _line_loop_key(raw_sketch, raw_source, constraint.constraint_id, "vertex", item.source_axial_edge_key)
+                                        for item in source.endpoints)) if isinstance(source, SketchSectionLoopSource) else (
+                                            source.component_source_key == section_component_key(raw_sketch, raw_source, constraint.constraint_id))
+                    if (definition.kind != "manufactured" or producer.target_definition_id is not None
+                            or datum.topology_source is not None or not identities_match):
+                        raise ValueError("Section requires its new component identity and an independent native plane context")
+                source_version = source.topology_origin.design_version if source.topology_origin else self.current_version
+                if source.design_version > source_version or source.topology_origin and source.topology_origin.project_id == self.id:
+                    raise ValueError("Projection source version must match its original selection context")
+                for feature in self.features:
+                    parameters = feature.parameters
+                    references = [parameters.get(name) for name in ("sketch_id", "profile_sketch_id", "path_sketch_id")]
+                    references.extend(parameters.get("section_sketch_ids", []))
+                    if sketch.sketch_id in references and (producer.feature_id not in feature.depends_on
+                            or feature.target_definition_id not in (None, definition.definition_id)):
+                        raise ValueError("A projected-sketch consumer must depend on its upstream source body")
         for feature in self.features:
             parameters = feature.parameters
             binding = None

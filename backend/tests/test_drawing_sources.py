@@ -1,3 +1,4 @@
+from sketch_fixtures import authored_arc
 import math
 import re
 
@@ -47,8 +48,8 @@ def test_real_sweep_and_loft_details_bind_final_step_and_complete_sources(tmp_pa
                 "constraints": [{"constraint_id": "circle-fixed", "kind": "fixed", "entity_ids": ["circle"]}],
             }, {
                 "sketch_id": "sweep-path", "name": "扫掠四分之一圆路径", "plane": "XZ", "origin": [30, 30, 1],
-                "entities": [{"entity_id": "path-arc", "type": "arc", "start": [0, 0],
-                              "through": [50 - 50 / math.sqrt(2), 50 / math.sqrt(2)], "end": [50, 50]}],
+                "entities": [authored_arc({"entity_id": "path-arc", "type": "arc", "start": [0, 0],
+                              "through": [50 - 50 / math.sqrt(2), 50 / math.sqrt(2)], "end": [50, 50]})],
                 "constraints": [{"constraint_id": "path-fixed", "kind": "fixed", "entity_ids": ["path-arc"]}],
             }]
             parameters = {"profile_sketch_id": "sweep-profile", "path_sketch_id": "sweep-path"}

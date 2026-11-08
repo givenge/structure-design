@@ -1,3 +1,4 @@
+import { authorSketchArc } from "./sketchGeometry";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
@@ -13,7 +14,7 @@ const sketch = () => ({
     { entity_id: "center", type: "point", position: [1, 2], construction: true },
     { entity_id: "axis", type: "line", start: [1, -2], end: [5, 1], construction: true },
     { entity_id: "line", type: "line", start: [1, 2], end: [9, 10], construction: true },
-    { entity_id: "arc", type: "arc", start: [5, 0], through: [0, 5], end: [-5, 0], construction: true },
+    authorSketchArc({ entity_id: "arc", type: "arc", start: [5, 0], through: [0, 5], end: [-5, 0], construction: true }),
     { entity_id: "circle", type: "circle", center: [2, 3], radius: 5, construction: true },
     { entity_id: "other_circle", type: "circle", center: [0, 1], radius: 2, construction: true },
   ], constraints: [], created_at: "2026-11-04T00:00:00Z", modified_at: "2026-11-04T00:00:00Z",

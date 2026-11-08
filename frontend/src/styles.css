@@ -197,9 +197,8 @@ button.danger {
 .management-nav .manual-nav-link:hover { background: #263e50; color: #f4f8fb; }
 .management-content { width: min(1320px, 100%); margin: 0 auto; padding: 38px 32px 56px; }
 .management-title { display: flex; align-items: end; justify-content: space-between; margin-bottom: 24px; }
-.management-title > div > span, .management-panel-heading > div > span { color: #8095a4; font: 10px "IBM Plex Mono", monospace; letter-spacing: .8px; }
-.management-title h1 { margin: 7px 0 5px; color: var(--navy); font-size: 26px; font-weight: 500; }
-.management-title p { margin: 0; color: #7e8f9b; font-size: 12px; }
+.management-panel-heading > div > span { color: #8095a4; font: 10px "IBM Plex Mono", monospace; letter-spacing: .8px; }
+.management-title h1 { margin: 0; color: var(--navy); font-size: 26px; font-weight: 500; }
 .management-error { margin: 0 0 14px; }
 .project-management-layout { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(340px, .85fr); align-items: start; gap: 16px; }
 .management-panel { min-width: 0; padding: 19px; border: 1px solid #dce3e8; border-radius: 6px; background: var(--paper); }
@@ -1009,24 +1008,13 @@ button.danger {
   border-radius: 20px;
   background: #e2ebf1;
 }
-.viewport-empty h2 {
-  font-size: 21px;
-  font-weight: 500;
-  letter-spacing: 1px;
-  margin: 22px 0 10px;
-  color: #3d5e76;
-}
 .viewport-empty p {
   font-size: 12px;
   line-height: 1.9;
   color: #8a9ba7;
   margin: 0 0 20px;
 }
-.viewport-empty small {
-  font-size: 9px;
-  color: #96a7b2;
-  margin-top: 15px;
-}
+.viewport-empty .primary { margin-top: 16px; }
 .computing {
   position: absolute;
   left: 50%;
@@ -1631,43 +1619,6 @@ button.danger {
   flex: 1;
   min-height: 0;
   padding-top: 4px;
-}
-.assistant-welcome {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  height: 100%;
-  min-height: 65px;
-}
-.assistant-spark {
-  width: 31px;
-  height: 31px;
-  background: #e4edf4;
-  border-radius: 9px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #6c95b0;
-  flex: none;
-}
-.assistant-welcome strong {
-  font-size: 11px;
-  color: #667f92;
-  font-weight: 500;
-}
-.assistant-welcome p {
-  font-size: 9px;
-  color: #9daeba;
-  line-height: 1.8;
-  margin: 4px 0;
-}
-.assistant-welcome p button {
-  font-size: 9px;
-  color: #7c9fb7;
-  padding: 0;
-  display: inline-flex;
-  margin-left: 5px;
-  gap: 0;
 }
 .chat-input {
   display: flex;
@@ -2583,12 +2534,6 @@ button.danger {
   .bottom-dock .assistant-body {
     padding: 0 23px 15px;
   }
-  .assistant-welcome strong {
-    font-size: 12px;
-  }
-  .assistant-welcome p {
-    font-size: 10px;
-  }
 }
 @media (max-width: 1190px) {
   .editor-grid {
@@ -2679,10 +2624,6 @@ button.danger {
   }
   .agent-mode {
     font-size: 7px;
-  }
-  .assistant-welcome p button {
-    display: block;
-    margin: 1px 0 0;
   }
   .viewport-badge {
     right: 15px;
@@ -2828,19 +2769,6 @@ button.danger {
   }
   .agent-mode svg {
     display: none;
-  }
-  .assistant-welcome {
-    gap: 8px;
-  }
-  .assistant-welcome strong {
-    font-size: 10px;
-  }
-  .assistant-welcome p {
-    font-size: 8px;
-  }
-  .assistant-spark {
-    width: 26px;
-    height: 26px;
   }
   .chat-input input {
     font-size: 9px;
@@ -3013,16 +2941,6 @@ button.danger {
   }
   .agent-mode svg {
     display: block;
-  }
-  .assistant-welcome strong {
-    font-size: 11px;
-  }
-  .assistant-welcome p {
-    font-size: 9px;
-  }
-  .assistant-welcome p button {
-    display: inline-flex;
-    margin-left: 6px;
   }
   .modal-backdrop {
     padding: 12px;

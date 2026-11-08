@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { validateArcSupport } from "./sketchArc";
 import { manufacturingSettingsSchema, sheetMetalBendDataSchema } from "./materials";
 import { materialSourceSchema } from "./materials";
 const number = z.number().finite();
@@ -318,11 +319,98 @@ export const fdmPrintSettingsSchema = z.object({
   max_overhang_from_vertical_degrees: number.min(0).max(90).nullable().default(null),
 }).strict();
 const point2 = z.tuple([number, number]);
+const identifier = z.string().min(1).max(100).regex(/^[a-zA-Z0-9_-]+$/);
+export const sketchProjectionRequestSchema = z.object({
+  source_feature_id: identifier, part_id: identifier,
+  reference_id: z.string().regex(/^brep_[a-f0-9]{64}$/),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  design_version: z.number().int().positive(), entity_id: identifier, constraint_id: identifier,
+}).strict();
+export type SketchProjectionRequest = z.infer<typeof sketchProjectionRequestSchema>;
+const circleSectionRequestSchema = sketchProjectionRequestSchema.extend({ definition_id: identifier }).strict();
+export type CircleSectionRequest = z.infer<typeof circleSectionRequestSchema>;
+const ellipseSectionRequestSchema = circleSectionRequestSchema.extend({ curve_type: z.literal("ellipse") }).strict();
+export type EllipseSectionRequest = z.infer<typeof ellipseSectionRequestSchema>;
+const sectionFaceRequestSchema = z.object({ entity_id: identifier, reference_id: z.string().regex(/^brep_[a-f0-9]{64}$/),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+const loopSectionRequestSchema = z.object({ definition_id: identifier, source_feature_id: identifier, part_id: identifier,
+  design_version: z.number().int().positive(), constraint_id: identifier,
+  face_references: z.array(sectionFaceRequestSchema).length(4) }).strict().superRefine((request, ctx) => {
+  if (["entity_id", "reference_id"].some((key) => new Set(request.face_references.map((item) => item[key as keyof typeof item])).size !== 4))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["face_references"], message: "交线须引用四个不同的面和实体" });
+});
+export type LoopSectionRequest = z.infer<typeof loopSectionRequestSchema>;
+export const sketchSectionRequestSchema = z.union([circleSectionRequestSchema, ellipseSectionRequestSchema, loopSectionRequestSchema]);
+export type SketchSectionRequest = z.infer<typeof sketchSectionRequestSchema>;
+const circleSectionSourceSchema = z.object({
+  definition_id: identifier, part_id: identifier, source_feature_id: identifier,
+  source_feature_created_at: z.string().min(1).max(100),
+  source_face_key: z.string().regex(/^topo_[a-f0-9]{64}$/), component_source_key: z.string().regex(/^topo_[a-f0-9]{64}$/),
+  endpoint_source_keys: z.tuple([]), reference_id: z.string().regex(/^brep_[a-f0-9]{64}$/),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/), design_version: z.number().int().positive(),
+  topology_origin: topologyOriginSchema.nullable(),
+}).strict().superRefine((source, ctx) => {
+  if (source.source_face_key === source.component_source_key)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["component_source_key"], message: "交线组件不能使用父面来源" });
+});
+export type CircleSectionSource = z.infer<typeof circleSectionSourceSchema>;
+const ellipseSectionSourceSchema = circleSectionSourceSchema.safeExtend({ curve_type: z.literal("ellipse") }).strict();
+export type EllipseSectionSource = z.infer<typeof ellipseSectionSourceSchema>;
+const topologyKey = z.string().regex(/^topo_[a-f0-9]{64}$/);
+const loopComponentSchema = z.object({ entity_id: identifier, source_face_key: topologyKey, component_source_key: topologyKey,
+  endpoint_source_keys: z.tuple([topologyKey, topologyKey]), reference_id: z.string().regex(/^brep_[a-f0-9]{64}$/),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+const loopSectionSourceSchema = z.object({ definition_id: identifier, part_id: identifier, source_feature_id: identifier,
+  source_feature_created_at: z.string().min(1).max(100), design_version: z.number().int().positive(), topology_origin: topologyOriginSchema.nullable(),
+  components: z.array(loopComponentSchema).length(4),
+  endpoints: z.array(z.object({ endpoint_source_key: topologyKey, source_axial_edge_key: topologyKey }).strict()).length(4),
+}).strict().superRefine((source, ctx) => {
+  const faces = source.components.map((item) => item.source_face_key), edges = source.components.map((item) => item.component_source_key);
+  const endpoints = source.endpoints.map((item) => item.endpoint_source_key), axes = source.endpoints.map((item) => item.source_axial_edge_key);
+  const invalid = () => ctx.addIssue({ code: z.ZodIssueCode.custom, message: "交线须以四个独立来源形成共享端点闭环" });
+  if ([faces, edges, endpoints, axes, source.components.map((item) => item.entity_id), source.components.map((item) => item.reference_id)]
+    .some((values) => new Set(values).size !== 4)
+    || faces.some((key, index) => key !== [...faces].sort()[index]) || endpoints.some((key, index) => key !== [...endpoints].sort()[index])
+    || faces.some((key) => axes.includes(key))
+    || [...edges, ...endpoints].some((key) => [...faces, ...axes].includes(key)) || edges.some((key) => endpoints.includes(key))) invalid();
+  const graph = new Map(endpoints.map((key) => [key, new Set<string>()])), incidence = new Map(endpoints.map((key) => [key, 0]));
+  for (const item of source.components) {
+    const [a, b] = item.endpoint_source_keys;
+    if (a >= b || !graph.has(a) || !graph.has(b)) { invalid(); continue; }
+    graph.get(a)!.add(b); graph.get(b)!.add(a);
+    incidence.set(a, incidence.get(a)! + 1); incidence.set(b, incidence.get(b)! + 1);
+  }
+  const pending = [endpoints[0]], seen = new Set<string>();
+  while (pending.length) { const key = pending.pop()!; if (!seen.has(key)) { seen.add(key); pending.push(...(graph.get(key) ?? [])); } }
+  if (seen.size !== 4 || [...graph].some(([key, neighbours]) => neighbours.size !== 2 || incidence.get(key) !== 2)) invalid();
+});
+export type LoopSectionSource = z.infer<typeof loopSectionSourceSchema>;
+const sectionSourceSchema = z.union([circleSectionSourceSchema, ellipseSectionSourceSchema, loopSectionSourceSchema]);
+export const isModelDerivedConstraint = (constraint: { kind: string }) => ["model_projection", "model_section"].includes(constraint.kind);
+const projectionSourceSchema = z.object({
+  definition_id: identifier, part_id: identifier, source_feature_id: identifier,
+  source_feature_created_at: z.string().min(1).max(100), source_key: z.string().regex(/^topo_[a-f0-9]{64}$/),
+  endpoint_source_keys: z.union([z.tuple([]), z.tuple([z.string().regex(/^topo_[a-f0-9]{64}$/), z.string().regex(/^topo_[a-f0-9]{64}$/)])]),
+  reference_id: z.string().regex(/^brep_[a-f0-9]{64}$/), fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  design_version: z.number().int().positive(), topology_origin: topologyOriginSchema.nullable(),
+}).strict().superRefine((source, ctx) => {
+  if (source.endpoint_source_keys.length === 2 && source.endpoint_source_keys[0] === source.endpoint_source_keys[1])
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["endpoint_source_keys"], message: "投影来源端点必须互不相同" });
+});
 export const sketchEntitySchema = z.discriminatedUnion("type", [
   z.object({ entity_id: z.string(), type: z.literal("point"), position: point2, construction: z.literal(true).default(true) }).strict(),
   z.object({ entity_id: z.string(), type: z.literal("line"), start: point2, end: point2, construction: z.boolean() }).strict(),
-  z.object({ entity_id: z.string(), type: z.literal("arc"), start: point2, through: point2, end: point2, construction: z.boolean() }).strict(),
+  z.object({ entity_id: z.string(), type: z.literal("arc"), start: point2, through: point2, end: point2, construction: z.boolean(),
+    support_circle: z.object({ center_mm: point2, radius_mm: number.positive() }).strict(),
+  }).strict().superRefine((arc, ctx) => {
+    if (!validateArcSupport(arc.start, arc.through, arc.end, arc.support_circle))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: [arc.start, arc.through, arc.end].flat().some((value) => Math.abs(value) > 10000)
+        ? "圆弧作者点坐标须位于 ±10000 mm 内" : "圆弧退化或与实际支撑不一致，需要三个不同且不共线的点" });
+  }),
   z.object({ entity_id: z.string(), type: z.literal("circle"), center: point2, radius: number.positive(), construction: z.boolean() }).strict(),
+  z.object({ entity_id: z.string(), type: z.literal("ellipse"), center: point2, major_radius: number.positive(), minor_radius: number.positive(),
+    rotation_degrees: number.min(-360).max(360), construction: z.boolean() }).strict(),
+  z.object({ entity_id: z.string(), type: z.literal("spline"), control_points: z.array(point2).min(4).max(32), construction: z.boolean() }).strict(),
 ]);
 export type SketchEntity = z.infer<typeof sketchEntitySchema>;
 export const sketchSchema = z.object({
@@ -336,11 +424,25 @@ export const sketchSchema = z.object({
   constraints: z.array(z.object({
     constraint_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
     kind: z.enum(["fixed", "fixed_point", "coincident", "angle", "length", "distance", "horizontal_distance", "vertical_distance", "radius", "orientation", "arc_angle",
-      "horizontal", "vertical", "parallel", "perpendicular", "equal", "tangent", "midpoint", "point_on_line", "concentric", "diameter", "symmetry"]),
-    entity_ids: z.array(z.string()),
+      "horizontal", "vertical", "parallel", "perpendicular", "equal", "tangent", "midpoint", "point_on_line", "concentric", "diameter", "symmetry", "offset", "linear_pattern", "circular_pattern", "rectangular_pattern", "model_projection", "model_section"]),
+    entity_ids: z.array(z.string()).max(64),
     value: number.nullable(),
     positions: z.tuple([number, number]).nullable(),
     driving: z.boolean().default(true),
+    pattern: z.union([z.object({
+      source_count: z.number().int().min(1).max(32),
+      step_mm: z.tuple([number.min(-10000).max(10000), number.min(-10000).max(10000)]),
+    }).strict(), z.object({
+      source_count: z.number().int().min(1).max(32),
+      center_mm: z.tuple([number.min(-10000).max(10000), number.min(-10000).max(10000)]),
+      step_degrees: number.gt(-360).lt(360),
+    }).strict(), z.object({
+      source_count: z.number().int().min(1).max(32),
+      column_count: z.number().int().min(1).max(64),
+      step_mm: z.tuple([number.min(-10000).max(10000), number.min(-10000).max(10000)]),
+    }).strict()]).nullable().optional(),
+    projection_source: projectionSourceSchema.nullable().optional(),
+    section_source: sectionSourceSchema.nullable().optional(),
   }).strict()).max(128),
   created_at: z.string(),
   modified_at: z.string(),
@@ -355,33 +457,94 @@ export const sketchSchema = z.object({
   sketch.entities.forEach((entity, index) => {
     if (types.has(entity.entity_id)) issue(["entities", index, "entity_id"], "草图实体标识必须唯一");
     types.set(entity.entity_id, entity.type);
-    const points = entity.type === "point" ? [entity.position] : entity.type === "circle" ? [entity.center] : entity.type === "line"
-      ? [entity.start, entity.end] : [entity.start, entity.through, entity.end];
+    const points = entity.type === "point" ? [entity.position] : entity.type === "circle" || entity.type === "ellipse" ? [entity.center]
+      : entity.type === "line" ? [entity.start, entity.end] : entity.type === "arc" ? [entity.start, entity.through, entity.end] : entity.control_points;
     if (points.some((point) => point.some((value) => Math.abs(value) > 10000)))
       issue(["entities", index], "草图坐标必须位于 ±10000 mm 内");
     if (entity.type === "line" && entity.start[0] === entity.end[0] && entity.start[1] === entity.end[1])
       issue(["entities", index], "直线端点不能重合");
-    if (entity.type === "arc") {
-      const unique = new Set([entity.start, entity.through, entity.end].map((point) => point.join(",")));
-      const area = (entity.through[0] - entity.start[0]) * (entity.end[1] - entity.start[1])
-        - (entity.through[1] - entity.start[1]) * (entity.end[0] - entity.start[0]);
-      if (unique.size !== 3 || Math.abs(area) <= 1e-9)
-        issue(["entities", index], "圆弧需要三个不同且不共线的点");
-    }
     if (entity.type === "circle" && entity.radius > 10000)
       issue(["entities", index, "radius"], "圆半径不能超过 10000 mm");
+    if (entity.type === "ellipse" && (entity.major_radius > 10000 || entity.minor_radius > 10000 || entity.major_radius <= entity.minor_radius + 1e-9))
+      issue(["entities", index], "椭圆长半轴须大于短半轴，且均不超过 10000 mm");
+    if (entity.type === "spline" && (new Set(entity.control_points.map((point) => point.join(","))).size !== entity.control_points.length))
+      issue(["entities", index, "control_points"], "周期样条控制点必须互不重合");
   });
   const constraintIds = new Set<string>();
+  const projectedIds = new Set<string>();
+  const projectedSources = new Set<string>();
+  const allProjectedIds = new Set(sketch.constraints.filter(isModelDerivedConstraint).flatMap((constraint) => constraint.entity_ids));
   sketch.constraints.forEach((constraint, index) => {
     if (constraintIds.has(constraint.constraint_id)) issue(["constraints", index, "constraint_id"], "约束标识必须唯一");
     constraintIds.add(constraint.constraint_id);
-    const twoEntities = ["coincident", "angle", "distance", "horizontal_distance", "vertical_distance", "parallel", "perpendicular", "equal", "tangent", "midpoint", "point_on_line", "concentric"].includes(constraint.kind);
-    const needsValue = ["fixed_point", "angle", "length", "distance", "horizontal_distance", "vertical_distance", "radius", "diameter", "orientation", "arc_angle"].includes(constraint.kind);
+    if (constraint.kind === "model_projection") {
+      const entityId = constraint.entity_ids[0];
+      const sourceId = JSON.stringify([constraint.projection_source?.source_feature_id, constraint.projection_source?.source_key]);
+      const entityType = types.get(entityId);
+      if (!constraint.projection_source || constraint.section_source != null || constraint.entity_ids.length !== 1 || !entityType || !["line", "circle", "arc"].includes(entityType)
+        || constraint.projection_source.endpoint_source_keys.length !== (entityType === "circle" ? 0 : 2)
+        || !constraint.driving || constraint.value !== null || constraint.positions !== null || constraint.pattern != null
+        || projectedIds.has(entityId) || projectedSources.has(sourceId)
+        || sketch.datum_definition_id !== constraint.projection_source?.definition_id || !sketch.datum_id)
+        issue(["constraints", index], "模型投影须以独立来源绑定同一定义平面基准中的一条直线、圆或圆弧");
+      projectedIds.add(entityId);
+      projectedSources.add(sourceId);
+    } else if (constraint.kind === "model_section") {
+      const section = constraint.section_source, components = section && "components" in section ? section.components : null;
+      const ellipse = section && "curve_type" in section && section.curve_type === "ellipse";
+      const entityIds = components ? components.map((item) => item.entity_id) : [constraint.entity_ids[0]];
+      const faces = components ? components.map((item) => item.source_face_key) : [section && "source_face_key" in section ? section.source_face_key : null];
+      const sourceIds = faces.map((key) => JSON.stringify(["section", section?.source_feature_id, key]));
+      if (!section || constraint.projection_source != null || JSON.stringify(constraint.entity_ids) !== JSON.stringify(entityIds)
+        || entityIds.some((id) => types.get(id) !== (components ? "line" : ellipse ? "ellipse" : "circle"))
+        || !constraint.driving || constraint.value !== null || constraint.positions !== null || constraint.pattern != null
+        || entityIds.some((id) => projectedIds.has(id)) || sourceIds.some((id) => projectedSources.has(id))
+        || sketch.datum_definition_id !== section.definition_id || !sketch.datum_id)
+        issue(["constraints", index], "模型交线须绑定同一定义平面中的一个圆、椭圆或四线闭环");
+      if (ellipse) {
+        const entity = sketch.entities.find((item) => item.entity_id === entityIds[0]);
+        if (entity?.type === "ellipse" && (entity.rotation_degrees < 0 || entity.rotation_degrees >= 180))
+          issue(["constraints", index], "椭圆交线方向须位于 [0°, 180°)");
+      }
+      if (components) {
+        const points = new Map<string, number[]>();
+        for (const component of components) {
+          const entity = sketch.entities.find((item) => item.entity_id === component.entity_id);
+          if (entity?.type !== "line") continue;
+          component.endpoint_source_keys.forEach((key, slot) => {
+            const point = slot === 0 ? entity.start : entity.end, previous = points.get(key);
+            if (previous && (previous[0] !== point[0] || previous[1] !== point[1]))
+              issue(["constraints", index], "交线共享端点坐标必须相同");
+            points.set(key, point);
+          });
+        }
+      }
+      entityIds.forEach((id) => projectedIds.add(id)); sourceIds.forEach((id) => projectedSources.add(id));
+    } else if (constraint.projection_source != null) {
+      issue(["constraints", index, "projection_source"], "只有模型投影可设置模型来源");
+    }
+    if (constraint.kind !== "model_section" && constraint.section_source != null)
+      issue(["constraints", index, "section_source"], "只有模型交线可设置交线来源");
+    if (["offset", "linear_pattern", "circular_pattern", "rectangular_pattern"].includes(constraint.kind)
+      && constraint.entity_ids.some((id) => allProjectedIds.has(id)))
+      issue(["constraints", index, "entity_ids"], "关联投影不能参与偏移或阵列复制");
+    const twoEntities = ["coincident", "angle", "distance", "horizontal_distance", "vertical_distance", "parallel", "perpendicular", "equal", "tangent", "midpoint", "point_on_line", "concentric", "offset"].includes(constraint.kind);
+    const needsValue = ["fixed_point", "angle", "length", "distance", "horizontal_distance", "vertical_distance", "radius", "diameter", "orientation", "arc_angle", "offset"].includes(constraint.kind);
     const pointDistance = ["distance", "horizontal_distance", "vertical_distance"].includes(constraint.kind);
     const symmetry = constraint.kind === "symmetry";
-    if (constraint.entity_ids.length !== (symmetry ? 3 : twoEntities ? 2 : 1)
+    const linearPattern = constraint.kind === "linear_pattern", circularPattern = constraint.kind === "circular_pattern";
+    const rectangularPattern = constraint.kind === "rectangular_pattern";
+    const isPattern = linearPattern || circularPattern || rectangularPattern, sourceCount = constraint.pattern?.source_count;
+    if ((isPattern ? !sourceCount || constraint.entity_ids.length < 2 * sourceCount || constraint.entity_ids.length % sourceCount !== 0
+      : constraint.entity_ids.length !== (constraint.kind === "model_section" && constraint.section_source && "components" in constraint.section_source ? 4 : symmetry ? 3 : twoEntities ? 2 : 1))
       || (!symmetry && new Set(constraint.entity_ids).size !== constraint.entity_ids.length))
       issue(["constraints", index, "entity_ids"], "约束引用的实体数量无效");
+    if (!isPattern && constraint.pattern != null)
+      issue(["constraints", index, "pattern"], "只有阵列约束可设置阵列参数");
+    if (linearPattern && constraint.pattern && (!("step_mm" in constraint.pattern) || "column_count" in constraint.pattern)
+      || circularPattern && constraint.pattern && !("center_mm" in constraint.pattern)
+      || rectangularPattern && constraint.pattern && !("column_count" in constraint.pattern))
+      issue(["constraints", index, "pattern"], "阵列参数与类型不匹配");
     if (constraint.entity_ids.some((id) => !types.has(id)))
       issue(["constraints", index, "entity_ids"], "约束引用了不存在的草图实体");
     if (!constraint.driving && !referenceDimensionKinds.some((kind) => kind === constraint.kind))
@@ -401,6 +564,49 @@ export const sketchSchema = z.object({
       && constraint.value !== null && Math.abs(constraint.value) > 360)
       issue(["constraints", index, "value"], "角度约束必须在 ±360° 内");
     const entityTypes = constraint.entity_ids.map((id) => types.get(id));
+    if (isPattern && constraint.pattern) {
+      if (linearPattern && "step_mm" in constraint.pattern && Math.hypot(...constraint.pattern.step_mm) <= 1e-9)
+        issue(["constraints", index, "pattern", "step_mm"], "阵列步距不能退化");
+      if (rectangularPattern && "column_count" in constraint.pattern) {
+        const groups = constraint.entity_ids.length / constraint.pattern.source_count, columns = constraint.pattern.column_count;
+        if (groups % columns !== 0)
+          issue(["constraints", index, "pattern", "column_count"], "矩形阵列必须包含完整行列");
+        if (columns > 1 && Math.abs(constraint.pattern.step_mm[0]) <= 1e-9
+          || groups / columns > 1 && Math.abs(constraint.pattern.step_mm[1]) <= 1e-9)
+          issue(["constraints", index, "pattern", "step_mm"], "矩形阵列活动方向的步距不能退化");
+      }
+      if ("step_degrees" in constraint.pattern) {
+        const groups = constraint.entity_ids.length / constraint.pattern.source_count;
+        for (let difference = 1; difference < groups; difference++) {
+          const angle = difference * constraint.pattern.step_degrees;
+          if (Math.abs(angle - 360 * Math.round(angle / 360)) <= 1e-9) {
+            issue(["constraints", index, "pattern", "step_degrees"], "阵列角步距不能生成重复方向的组");
+            break;
+          }
+        }
+      }
+      if (entityTypes.some((type, slot) => !["line", "arc", "circle"].includes(type ?? "")
+        || type !== entityTypes[slot % constraint.pattern!.source_count]))
+        issue(["constraints", index, "entity_ids"], "阵列各组对应实体必须为同类型的直线、圆弧或圆");
+      for (const id of constraint.entity_ids.slice(0, constraint.pattern.source_count)) {
+        const source = sketch.entities.find((entity) => entity.entity_id === id);
+        if (source?.type === "line" && Math.hypot(source.end[0] - source.start[0], source.end[1] - source.start[1]) <= 1e-9)
+          issue(["constraints", index, "entity_ids"], "阵列源直线不能退化");
+      }
+    }
+    if (constraint.kind === "offset") {
+      if (entityTypes[0] !== entityTypes[1] || !["line", "arc", "circle"].includes(entityTypes[0] ?? ""))
+        issue(["constraints", index, "entity_ids"], "偏移约束需要两条同类型的直线、圆弧或圆");
+      if (constraint.value !== null && (constraint.value === 0 || Math.abs(constraint.value) > 10000))
+        issue(["constraints", index, "value"], "偏移距离须非零且位于 ±10000 mm 内");
+      const source = sketch.entities.find((entity) => entity.entity_id === constraint.entity_ids[0]);
+      if (source?.type === "line" && Math.hypot(source.end[0] - source.start[0], source.end[1] - source.start[1]) <= 1e-9)
+        issue(["constraints", index, "entity_ids", 0], "偏移源直线不能退化");
+    }
+    const ellipseSection = constraint.kind === "model_section" && constraint.section_source
+      && "curve_type" in constraint.section_source && constraint.section_source.curve_type === "ellipse";
+    if (entityTypes.some((type) => type === "ellipse" || type === "spline") && constraint.kind !== "fixed" && !ellipseSection)
+      issue(["constraints", index], "椭圆和周期样条目前只支持固定约束");
     if (entityTypes.includes("point") && !["fixed", "coincident", "distance", "horizontal_distance", "vertical_distance", "midpoint", "point_on_line", "symmetry"].includes(constraint.kind))
       issue(["constraints", index], "参考点只支持固定、重合、间距、轴向距离、中点和点在线上约束");
     if (symmetry) {
@@ -417,9 +623,10 @@ export const sketchSchema = z.object({
       && (entityTypes.filter((type) => type === "point").length !== 1
         || entityTypes.filter((type) => type === "line" || (constraint.kind === "midpoint" && type === "arc")).length !== 1))
       issue(["constraints", index], constraint.kind === "midpoint" ? "中点约束需要一个参考点和一条直线或圆弧" : "点在线上约束需要一个参考点和一条直线");
-    if (constraint.kind === "tangent" && (!entityTypes.every((type) => type === "line" || type === "arc")
-      || !entityTypes.includes("arc")))
-      issue(["constraints", index], "端点相切需要直线/圆弧配对，且至少一条圆弧");
+    if (constraint.kind === "tangent" && (entityTypes.includes("circle")
+      ? !entityTypes.every((type) => type === "circle" || type === "arc")
+      : !entityTypes.every((type) => type === "line" || type === "arc") || !entityTypes.includes("arc")))
+      issue(["constraints", index], "相切需要线/弧端点配对，或圆与圆/弧配对");
     if (["horizontal", "vertical", "parallel", "perpendicular"].includes(constraint.kind)
       && entityTypes.some((type) => type !== "line"))
       issue(["constraints", index], "水平、竖直、平行和垂直约束仅适用于直线");
@@ -441,6 +648,42 @@ export const sketchSchema = z.object({
   });
 });
 export type Sketch = z.infer<typeof sketchSchema>;
+export const sketchProjectionDraftSchema = sketchSchema.safeExtend({ entities: z.array(sketchEntitySchema).max(64) });
+export const projectionLockedMessage = "关联几何由模型驱动";
+export function isProjectedEntity(sketch: Pick<Sketch, "constraints">, entityId: string) {
+  return sketch.constraints.some((constraint) => isModelDerivedConstraint(constraint) && constraint.entity_ids.includes(entityId));
+}
+export function sameSketchConstraints(first: Sketch["constraints"], second: Sketch["constraints"]) {
+  const normalize = (constraints: Sketch["constraints"]) => constraints.map((constraint) => {
+    const { pattern, projection_source, section_source, ...identity } = constraint;
+    return { ...identity, pattern: pattern ?? null, projection_source: projection_source ?? null, section_source: section_source ?? null };
+  });
+  return JSON.stringify(normalize(first)) === JSON.stringify(normalize(second));
+}
+export function projectionGeometryUnchanged(source: Sketch, next: Sketch) {
+  return source.constraints.filter(isModelDerivedConstraint).every((constraint) => {
+    const retained = constraint.entity_ids.map((id) => next.entities.find((item) => item.entity_id === id));
+    if (retained.every((item) => !item)) return !next.constraints.some((item) => item.constraint_id === constraint.constraint_id);
+    return retained.every((entity, index) => {
+      const original = source.entities.find((item) => item.entity_id === constraint.entity_ids[index]);
+      const ellipseSection = constraint.kind === "model_section" && constraint.section_source
+        && "curve_type" in constraint.section_source && constraint.section_source.curve_type === "ellipse";
+      if (!original || !entity || original.type !== entity.type
+        || !["line", "circle", "arc"].includes(original.type) && !(original.type === "ellipse" && ellipseSection)) return false;
+      const { construction: _originalConstruction, ...originalGeometry } = original;
+      const { construction: _construction, ...geometry } = entity;
+      return JSON.stringify(geometry) === JSON.stringify(originalGeometry);
+    }) && sameSketchConstraints(next.constraints.filter((item) => item.constraint_id === constraint.constraint_id), [constraint]);
+  });
+}
+export function removeSketchEntities(sketch: Sketch, entityIds: string[]): Sketch {
+  const removed = new Set(entityIds);
+  sketch.constraints.filter(isModelDerivedConstraint).forEach((constraint) => {
+    if (constraint.entity_ids.some((id) => removed.has(id))) constraint.entity_ids.forEach((id) => removed.add(id));
+  });
+  return { ...sketch, entities: sketch.entities.filter((item) => !removed.has(item.entity_id)),
+    constraints: sketch.constraints.filter((item) => !item.entity_ids.some((id) => removed.has(id))) };
+}
 export function referenceDimensionsMatch(sketch: Sketch, report: SketchSolveReport) {
   if (["contradictory", "invalid_geometry"].includes(report.status)) return report.reference_dimensions.length === 0;
   const references = sketch.constraints.filter((item) => !item.driving);
@@ -451,9 +694,9 @@ export const sketchPreviewSchema = z.object({
   source_version: z.number().int().positive(),
   report: sketchSolveReportSchema,
   entities: z.array(sketchEntitySchema).max(64),
+  sketch: sketchSchema.optional(),
 }).strict();
 export type SketchPreview = z.infer<typeof sketchPreviewSchema>;
-const identifier = z.string().min(1).max(100).regex(/^[a-zA-Z0-9_-]+$/);
 export const poseSchema = z.object({
   translation_mm: point.default([0, 0, 0]),
   rotation_xyzw: z.tuple([number, number, number, number]).default([0, 0, 0, 1]),
@@ -977,6 +1220,26 @@ export const projectSchema = z
         ?? project.part_definitions.find((part) => part.source_part_id !== null && feature.depends_on.includes(part.source_part_id))?.definition_id;
       if (consumers.some((feature) => ownerDefinition(feature) !== sketch.datum_definition_id))
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["features"], message: "使用局部基准面的特征必须归属同一零件定义" });
+    }
+    for (const sketch of project.sketches) for (const constraint of sketch.constraints) {
+      if (constraint.kind !== "model_section" || !constraint.section_source) continue;
+      const source = constraint.section_source, definition = definitions.get(source.definition_id);
+      const instance = project.instances.find((item) => item.instance_id === source.part_id);
+      const datum = definition?.datums.find((item) => item.datum_id === sketch.datum_id);
+      const root = project.features.find((item) => item.feature_id === source.source_feature_id);
+      const profile = project.sketches.find((item) => item.sketch_id === root?.parameters.sketch_id);
+      const invalidAudit = source.topology_origin ? source.topology_origin.project_id === project.id
+        || source.design_version > source.topology_origin.design_version : source.design_version > project.current_version;
+      if (!definition || definition.kind === "reference" || definition.import_id || definition.source_part_id !== root?.feature_id
+        || instance?.definition_id !== definition.definition_id || instance.parent_instance_id !== null
+        || datum?.kind !== "plane" || datum.status !== "valid" || datum.topology_source !== null
+        || root?.type !== "extrude" || root.depends_on.length !== 0 || root.created_at !== source.source_feature_created_at
+        || profile?.sketch_id === sketch.sketch_id || profile?.entities.length !== ("components" in source ? 4 : 1)
+        || profile.entities.some((item) => item.type !== ("components" in source ? "line" : "circle") || item.construction)
+        || profile.constraints.some(isModelDerivedConstraint) || invalidAudit
+        || project.features.some((feature) => feature.parameters.sketch_id === sketch.sketch_id
+          && !feature.depends_on.includes(source.source_feature_id)))
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["sketches"], message: "模型交线必须引用自身原生单圆或四线拉伸及独立平面基准" });
     }
     for (const feature of project.features) {
       const parameters = feature.parameters;
