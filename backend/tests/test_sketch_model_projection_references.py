@@ -402,6 +402,79 @@ def test_empty_draft_projection_is_read_only_and_saves_a_real_unconsumed_link(ap
     assert next(r for r in project["geometry"]["sketch_reports"] if r["sketch_id"] == TARGET)["degrees_of_freedom"] == 0
 
 
+def test_projected_model_edge_reference_length_follows_source_and_never_measures_failed_geometry(api):
+    project = api["project"]
+    proposed = proposal(api, project)
+    proposed["sketch"]["constraints"].append({"constraint_id": "model-edge-length", "kind": "length",
+        "entity_ids": [LINE], "driving": False, "value": None})
+    project = change(api["client"], api["url"], project, "create_sketch", {"sketch": proposed["sketch"]})
+    identity = copy.deepcopy(next(c for s in project["sketches"] if s["sketch_id"] == TARGET
+                                  for c in s["constraints"] if c["constraint_id"] == LINK)["projection_source"])
+
+    def measure(env, current, width, label):
+        before = snapshot(env, current)
+        result = preview_saved(env, current)
+        assert_projection(env, current, result, label)
+        assert snapshot(env, current) == before
+        report = next(row for row in current["geometry"]["sketch_reports"] if row["sketch_id"] == TARGET)
+        for actual in (result["report"], report):
+            assert actual["status"] == "fully_constrained" and actual["degrees_of_freedom"] == 0
+            values = {row["constraint_id"]: row["value"] for row in actual["reference_dimensions"]}
+            assert values == pytest.approx({"model-edge-length": width}, abs=1e-9)
+        source = next(c for c in result["sketch"]["constraints"] if c["constraint_id"] == LINK)["projection_source"]
+        assert source["source_key"] == identity["source_key"] and source["endpoint_source_keys"] == identity["endpoint_source_keys"]
+        stage = root_stage(env, current, label + "-measurement")
+        status, native = topology.resolve(stage, "edge", source["source_key"])
+        assert status == "unique" and native.Length() == pytest.approx(width, abs=1e-9)
+        store = env["client"].app.state.service.store
+        path = store.artifact_dir(current["id"], current["current_version"]) / "model.step"
+        step = cq.importers.importStep(str(path)).val()
+        assert step.isValid() and len(step.Solids()) == 1 and step.Volume() == pytest.approx(width * 40, abs=1e-8)
+        _, reference = selected_edge(current)
+        fingerprint = hashlib.sha256(cad._edge_topology_signature(native)[0].encode()).hexdigest()
+        assert fingerprint == reference["fingerprint"]
+        matches = [edge for edge in step.Edges() if hashlib.sha256(cad._edge_topology_signature(edge)[0].encode()).hexdigest() == fingerprint]
+        assert len(matches) == 1 and matches[0].Length() == pytest.approx(width, abs=1e-9)
+        write_json(env["directory"] / (label + "-measurement.json"), {
+            "design_version": current["current_version"], "source": source,
+            "reference_dimensions": report["reference_dimensions"], "native_length_mm": native.Length(),
+            "STEP_length_mm": matches[0].Length(), "STEP_sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+
+    old = snapshot(api, project)
+    for width in (20, 24):
+        if width != 20:
+            project = resized(api, project, width)
+        measure(api, project, width, f"reference-length-{width}")
+    for version, value in old["history"].items():
+        assert api["client"].app.state.service.store.load_raw(project["id"], version) == value
+    current = snapshot(api, project)
+    sketch = copy.deepcopy(next(s for s in project["sketches"] if s["sketch_id"] == TARGET))
+    sketch["constraints"].append({"constraint_id": "contradiction", "kind": "length", "entity_ids": [LINE], "value": 30})
+    rejected = raw_tool(api, project, "preview_sketch", {"sketch": sketch})
+    assert rejected.status_code == 200, rejected.text
+    failed = rejected.json()["result"]
+    assert failed["report"]["status"] == "contradictory"
+    assert failed["entities"] == [] and failed["report"]["reference_dimensions"] == []
+    assert snapshot(api, project) == current
+    assert_rejected(api, project, current, raw_tool(api, project, "update_sketch", {"sketch": sketch}))
+    replaced = root_profile(24)
+    for entity in replaced["entities"]:
+        if entity["entity_id"] == "bottom":
+            entity["entity_id"] = "replacement-bottom"
+    for constraint in replaced["constraints"]:
+        constraint["entity_ids"] = ["replacement-bottom" if key == "bottom" else key for key in constraint["entity_ids"]]
+    assert_rejected(api, project, current, raw_tool(api, project, "update_sketch", {"sketch": replaced}))
+    exported = api["client"].get(api["url"] + f"/export/json?version={project['current_version']}")
+    assert exported.status_code == 200, exported.text
+    response = api["client"].post("/api/v1/projects/imports/json", json=exported.json())
+    assert response.status_code == 200, response.text
+    imported = response.json()
+    imported_env = {**api, "url": f"/api/v1/projects/{imported['id']}"}
+    measure(imported_env, imported, 24, "reference-length-json")
+    imported = resized(imported_env, imported, 26)
+    measure(imported_env, imported, 26, "reference-length-json-resized")
+
+
 def test_projected_strip_cut_follows_root_stage_through_cache_history_cas_and_json(api):
     project = save_strip(api, api["project"])
     first_version = project["current_version"]

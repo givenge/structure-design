@@ -1,0 +1,25 @@
+# 多段修面正式接入前接续快照
+
+保存日期：2026-11-10；以下为本轮接入前原文，失败结论及证据保留。当前状态以[开发计划](../development-plan.md)为准。
+
+# AI 驱动的通用机械结构平台：开发计划与接续记录
+
+更新日期：2026-11-10（Asia/Shanghai）。状态以本文件和实际验收证据共同为准。
+
+## 当前接续点
+
+- **主状态**（2026-11-10）：P9.3/P9.5均为`[ ]`，103个主任务/57完成不变；当前goal为“完成P9.3开发”，仍active。已验收子集可继续消费；typed Ellipse Section属P9.5，不是整个P9.3的等待条件。原接续与完整旧进度见[原生接入前交接](development-handoff-before-native-history-20261110.md)。
+- **P9.3本轮完成**：真实四棱锥apex偏置分裂的OCCT Generated提前停止已用固定7.9.3原生编译方法修复；实际返回两个不同输出Vertex，均在最终实体内、共享生成key并保持ambiguous。C++、OCP复用绑定、Mac正式构建及应用默认history调用均有真实证据；原wheel/输入不改，独立材料与STEP保持。缺模块保旧高阶ambiguous保护，协议/内核不符拒绝；Simple不读未初始化/旧Join输出。`make setup`、`make native-topology-history`与CI已接构建入口；**Linux Ubuntu24.04 amd64/Python3.12用户态正式构建与三节点几何/STEP已通过，默认ABI配置构建也exit0**；宿主为ARM64 Podman/Rosetta，不外推独立x86/ARM服务器。详见[正式接入验证](validation-p93-20261110-11.md#2026-11-10p93原生vertex完整枚举与应用接入)。
+- **消费者已补**：普通Ellipse/periodic Spline拉伸的cap→Datum/盲孔，以及两cap边/EXTRUSION侧面→同版STEP位置图纸，变参、JSON新目录恢复/再次变参、作者替换、历史和非法操作保护已有证据；周期seam仍untracked并拒绝point Datum，非平面面拒绝plane Datum。平行有限LINE模型投影→非驱动REF长度已核实际Length/唯一STEP边/同版report、源变参/冲突清值/原子拒绝。这些子集不等同于全部P9.7/P9.9或静力Face key重绑定，源码无变更不重验。
+- **新增分析消费者收尾**：真实顶角来源→两个实例的动力弹簧输入已补完整生命周期；length20→31后来源key保持、同版STEP唯一Vertex和SI锚点吻合，真实圆角消耗顶角后Datum invalid/Dynamics拒绝，旧payload/历史/STEP保持。定向新节点`1passed/5.29s`，6份源码SHA开闭及Circle候选撤回后的当前cad/topology均一致；不冒称Chrono响应或静力Face重绑定。见[验收](validation-p93-20261110-11.md#2026-11-10p93拓扑来源到动力弹簧输入的持续联验)。
+- **P9.3仍缺**：三/四截面solver-weld loft正式跨端验收、多段修面替换、其它原声明sweep及剩余消费者联验。loft保留原solver trim后candidate对legacy标量差归0，7个受影响节点通过；原样STEP reader仍改写支持/trim，initial/resized体积偏差`+2.9219149837445e-6 / +3.7073778003104962e-6 mm³`，超过原`EPS=1e-6`，四个新增严格STEP节点仍失败。公开CAD现仅为恰两截面焊接loft授来源，≥3截面保原有效legacy/untracked；原生修复与红测试保留继续处理，边界保护不算主任务完成。旧公开/browser正例属于旧源码，不能作当前验收；有限NURBS、master及显式trim未解。见[严格STEP接续](../../.artifacts/p93-multi-weld-loft-20261110/solver-trim-continuation-03.md)。
+- **loft新诊断结论**：标准STEP按实际Edge拆Vertex后，20条3D Curve原trim/签名全保留；40条PCurve再加显式native range仍有两个侧面被默认SameParameter重拟合，Face有2失配、材料偏`+4.410980182e-6 / +5.524235121e-6 mm³`。真实sewing→MakeSolid有效但材料不改，candidate_accepted=false。已排除的重复路线及下一容差/范围决策入口见[新接续](../../.artifacts/p93-multi-weld-loft-20261110/step-split-endpoints-01/continuation.md)，全部该调查命令已退出、生产未改。
+- **多段修面调查**：三个真实ShapeFix候选确有Wire多段后代，但均产生两轮廓和invalid Face，中间复制wire也被修面改变；只是定位结果，不能当有效多段修面正例。仍需符合原单轮廓门的有效样件，禁止人工ReShape/monkeypatch冒充原生修面。
+- **多段修面新入口**：新增部分共享直边/回线调查原候选均invalid，survey exit0不作CAD PASS。shared-arc家族一个单闭合样件已得到长外作者Wire→3段，其中2最终外边；invalid定位到三Edge的SameParameter/SameRange flags。真实ShapeFix_Edge修复单项已exit0/3.31s：修后Face/Solid/STEP有效、3D Range/tol与作者/solver不变，STEP标量误差约−1.31e-12且双向Boolean差0。但原raw Face/Solid invalid，不能作为有效材料基线；独立有效基线/完整来源/生产多Edge接口尚未验，accepted_profile_repair=false。见[调查](../../.artifacts/p93-valid-multisegment-repair-20261110-01/report.md)与[单项记录](../../.artifacts/p93-valid-multisegment-repair-20261110-01/same-parameter-repair-01.json)。
+- **其余sweep具体缺口**：普通四LINE/Circle与直线/弧/折线/闭合路径已有对应来源证据；现有Circle+两LINE solver-only gap组合仍untracked。原r4/h20新候选材料通过但second EXTRUSION原样STEP指纹失配，斜向对照标量偏`+4.086624699e-6 mm³`，临时生产门已撤回；不删seam/bounds或换更易r5样件收尾。innerWire现有frame样件invalid，不能算来源正例，也不将新几何能力无限增加为本项缺项。见[调查](../../.artifacts/p93-circle-weld-sweep-20261110-01/report.md)。
+- **P9.5独立未完成**：20°两root共用seam候选final precise/原样STEP及支持样本进入原预算，但raw、near-circle原样STEP、全区间误差、正式N/S/API/C/legacy与browser/download仍未验，`accepted_repair=false`；前端已有typed schema/入口，后端正式来源仍只有Circle/Loop。主项另外缺圆目标修剪、其它曲线/跨草图镜像、多曲线/自动接角/Ellipse/Spline偏移、point/Ellipse/Spline及跨草图阵列、其它曲线圆角/倒角和其余模型投影。基础二维工具可独立从圆目标修剪继续，不等待P9.3-B。
+- **本轮实际检查**：`.venv/bin/python scripts/build-native-topology-history.py` exit0；构建边界7passed、Linux默认/工具链入口4passed；选择器此前相关3项及新增抽壳映射单项通过（分次，原记录保留）。root应用8passed/7.59s；抽壳两节点1passed/1failed，真实原API/新模块诊断均返回相同SPHERE后代，旧untracked断言过期；改为核真实父Vertex后代后，球面节点与修正Simple快照比较共3passed/3.76s。最终10个不同应用/兼容节点有合格证据；原失败保留，没有删真实来源或放宽预算。完整命令/JUnit与源码时点见[应用收据](../../.artifacts/p93-native-history-production-build-20261110-01/app-validation.json)，其hash是检查后快照，未伪称每命令开闭相等。Linux同样件api/native及Box共3passed/5.42s，实际默认build exit0/11.86s且产物与已验版本SHA相同；两份STEP六顶点独立误差≤5.53e-13mm。Make dry-run/CI YAML构建顺序检查通过，未执行GitHub流水线；未补跑全后端/前端/browser。
+- **修改入口与运行状态**：既有`backend/app/topology.py`（native history调用；loft trim）、`backend/native/`、构建脚本/两Vertex及构建测试、抽壳实际来源断言、Makefile/CI/README与契约/计划/验证保留；本次有效增量为`backend/tests/test_point_spring_coordinates.py`新消费者节点及文档。Circle临时cad/旧断言/选择器改动已按本轮hunk撤回，原有工作区改动保留；Circle与分析测试均退出。loft新拆点/PCurve trim已交收据、所有命令退出；修面SameParameter定向检查已退出，`vertex_split`还在补独立有效材料基线与收据，主接口未改。Linux容器已移除、VM stopped、launcher退出，Mac模块未替换。
+- **环境阻塞与执行限制**：P8.1缺ARM64独立数据卷权限/迁移/验证备份与新目录恢复；P8.5缺真实模型四工艺/混合机构全链及收敛，`production_validated=false`。解除方法在下方原清单。本次Circle初primitive诊断间接导入app.main且未隔离默认Store，没有项目操作，但无运行前库快照，不能宣称库文件字节未变；已加导入前隔离门，后续pytest均走脚本。无模型凭据读取、依赖版本变更、主动迁移、推送或部署。
+- **下一条可执行动作**：解决loft Curve/pcurve/Vertex支持与STEP范围构造冲突；拆STEP端点已保3D Curve原trim，但默认reader仍重拟合两个侧面PCurve，新的二维显式trim也未过门，不重复master/NURBS/3Dtrim控制。全部门过后才恢复三截面公共/browser/download。Circle焊接路径先证明有限EXTRUSION支持/trim再修保存表示/合理签名；有效多段修面独立继续。现有顶角→动力弹簧生命周期已有新证据，不重复。P9.5可另从圆目标修剪继续，不以typed椭圆候选阻塞已验收P9.3来源。
+

@@ -1,0 +1,257 @@
+{
+  "sketch_id": "profile",
+  "name": "Partial shared arc notch",
+  "entities": [
+    {
+      "entity_id": "inner-a",
+      "type": "arc",
+      "start": [
+        2.598076211353316,
+        1.4999999999999998
+      ],
+      "through": [
+        1.8369701987210297e-16,
+        3.0
+      ],
+      "end": [
+        -2.598076211353316,
+        1.4999999999999998
+      ],
+      "support_circle": {
+        "center_mm": [
+          0.0,
+          0.0
+        ],
+        "radius_mm": 3.0
+      }
+    },
+    {
+      "entity_id": "chord",
+      "type": "line",
+      "start": [
+        -2.598076211353316,
+        1.4999999999999998
+      ],
+      "end": [
+        2.598076211353316,
+        1.4999999999999998
+      ]
+    },
+    {
+      "entity_id": "inner-b-left",
+      "type": "arc",
+      "start": [
+        -2.598076211353316,
+        1.4999999999999998
+      ],
+      "through": [
+        -2.1213203435596424,
+        2.121320343559643
+      ],
+      "end": [
+        -1.4999999999999996,
+        2.598076211353316
+      ],
+      "support_circle": {
+        "center_mm": [
+          -3.552713678800501e-15,
+          3.552713678800501e-15
+        ],
+        "radius_mm": 2.9999999999999964
+      }
+    },
+    {
+      "entity_id": "notch-left",
+      "type": "line",
+      "start": [
+        -1.4999999999999996,
+        2.598076211353316
+      ],
+      "end": [
+        -1.4999999999999996,
+        5
+      ]
+    },
+    {
+      "entity_id": "notch-top",
+      "type": "line",
+      "start": [
+        -1.4999999999999996,
+        5
+      ],
+      "end": [
+        1.5000000000000004,
+        5
+      ]
+    },
+    {
+      "entity_id": "notch-right",
+      "type": "line",
+      "start": [
+        1.5000000000000004,
+        5
+      ],
+      "end": [
+        1.5000000000000004,
+        2.598076211353316
+      ]
+    },
+    {
+      "entity_id": "inner-b-right",
+      "type": "arc",
+      "start": [
+        1.5000000000000004,
+        2.598076211353316
+      ],
+      "through": [
+        2.121320343559643,
+        2.1213203435596424
+      ],
+      "end": [
+        2.598076211353316,
+        1.4999999999999998
+      ],
+      "support_circle": {
+        "center_mm": [
+          -1.7763568394002505e-15,
+          -1.7763568394002505e-15
+        ],
+        "radius_mm": 3.0000000000000018
+      }
+    },
+    {
+      "entity_id": "outer-0",
+      "type": "line",
+      "start": [
+        2.598076211353316,
+        1.4999999999999998
+      ],
+      "end": [
+        4,
+        1.4999999999999998
+      ]
+    },
+    {
+      "entity_id": "outer-1",
+      "type": "line",
+      "start": [
+        4,
+        1.4999999999999998
+      ],
+      "end": [
+        4,
+        5
+      ]
+    },
+    {
+      "entity_id": "outer-2",
+      "type": "line",
+      "start": [
+        4,
+        5
+      ],
+      "end": [
+        -4,
+        5
+      ]
+    },
+    {
+      "entity_id": "outer-3",
+      "type": "line",
+      "start": [
+        -4,
+        5
+      ],
+      "end": [
+        -4,
+        1.4999999999999998
+      ]
+    },
+    {
+      "entity_id": "outer-4",
+      "type": "line",
+      "start": [
+        -4,
+        1.4999999999999998
+      ],
+      "end": [
+        -2.598076211353316,
+        1.4999999999999998
+      ]
+    }
+  ],
+  "constraints": [
+    {
+      "kind": "fixed",
+      "entity_ids": [
+        "inner-a"
+      ]
+    },
+    {
+      "kind": "fixed",
+      "entity_ids": [
+        "chord"
+      ]
+    },
+    {
+      "kind": "fixed",
+      "entity_ids": [
+        "inner-b-left"
+      ]
+    },
+    {
+      "kind": "fixed",
+      "entity_ids": [
+        "notch-left"
+      ]
+    },
+    {
+      "kind": "fixed",
+      "entity_ids": [
+        "notch-top"
+      ]
+    },
+    {
+      "kind": "fixed",
+      "entity_ids": [
+        "notch-right"
+      ]
+    },
+    {
+      "kind": "fixed",
+      "entity_ids": [
+        "inner-b-right"
+      ]
+    },
+    {
+      "kind": "fixed",
+      "entity_ids": [
+        "outer-0"
+      ]
+    },
+    {
+      "kind": "fixed",
+      "entity_ids": [
+        "outer-1"
+      ]
+    },
+    {
+      "kind": "fixed",
+      "entity_ids": [
+        "outer-2"
+      ]
+    },
+    {
+      "kind": "fixed",
+      "entity_ids": [
+        "outer-3"
+      ]
+    },
+    {
+      "kind": "fixed",
+      "entity_ids": [
+        "outer-4"
+      ]
+    }
+  ]
+}

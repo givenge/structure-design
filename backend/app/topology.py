@@ -2,6 +2,7 @@
 
 from collections import Counter
 from hashlib import sha256
+import importlib
 import json
 import math
 from types import SimpleNamespace
@@ -14,17 +15,18 @@ from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy, BRepBuilderAPI_MakeFace, BRe
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepLib import BRepLib
 from OCP.BRepFilletAPI import BRepFilletAPI_MakeChamfer, BRepFilletAPI_MakeFillet
-from OCP.BRepOffsetAPI import BRepOffsetAPI_MakePipeShell, BRepOffsetAPI_MakeThickSolid, BRepOffsetAPI_ThruSections
+from OCP.BRepOffset import BRepOffset_MakeOffset
+from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffsetShape, BRepOffsetAPI_MakePipeShell, BRepOffsetAPI_MakeThickSolid, BRepOffsetAPI_ThruSections
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCone, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism, BRepPrimAPI_MakeRevol
 from OCP.BRepTools import BRepTools_ReShape, BRepTools_WireExplorer
 from OCP.ElCLib import ElCLib
 from OCP.GeomAbs import GeomAbs_Arc, GeomAbs_Ellipse
-from OCP.Geom2d import Geom2d_Ellipse
+from OCP.Geom2d import Geom2d_Circle, Geom2d_Ellipse, Geom2d_Line
 from OCP.GeomConvert import GeomConvert
 from OCP.GProp import GProp_GProps
 from OCP.ShapeBuild import ShapeBuild_ReShape
 from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds
-from OCP.ShapeFix import ShapeFix_Face, ShapeFix_Shape
+from OCP.ShapeFix import ShapeFix_Edge, ShapeFix_Face, ShapeFix_Shape
 from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 from OCP.TopAbs import TopAbs_FORWARD, TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX
 from OCP.TopExp import TopExp
@@ -32,6 +34,17 @@ from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS, TopoDS_Wire
 from OCP.TopTools import TopTools_DataMapOfShapeShape, TopTools_HSequenceOfShape, TopTools_ListOfShape, TopTools_IndexedMapOfShape
 from OCP.gp import gp_Ax1, gp_Ax2, gp_Ax22d, gp_Dir, gp_Dir2d, gp_Pnt, gp_Pnt2d, gp_Trsf
+
+
+try:
+    _native_offset_history = importlib.import_module("app._native_topology_history")
+except ModuleNotFoundError as exc:
+    if exc.name != "app._native_topology_history":
+        raise
+    _native_offset_history = None
+else:
+    if _native_offset_history.protocol_version != 1 or _native_offset_history.occt_version != "7.9.3":
+        raise RuntimeError("native topology history version mismatch; rebuild the fixed OCCT module")
 
 
 class NativePropertiesError(ValueError):
@@ -138,6 +151,17 @@ def history(shape, inputs, operation, feature_id=None):
     members = set(_members(shape))
     output = {}
     contributors = {}
+    native_offset = None
+    if feature_id and _native_offset_history is not None:
+        if isinstance(operation, BRepOffsetAPI_MakeOffsetShape):
+            candidate = operation.MakeOffset()
+        elif isinstance(operation, BRepOffset_MakeOffset):
+            candidate = operation
+        else:
+            candidate = None
+        # Simple offsets can leave a previous Join builder in the API wrapper.
+        if candidate is not None and candidate.IsDone() and candidate.Shape().IsSame(shape.wrapped):
+            native_offset = candidate
 
     def add(item, keys, uncertain, original):
         if item in members:
@@ -146,6 +170,7 @@ def history(shape, inputs, operation, feature_id=None):
             output[item] = (previous | frozenset(keys), was_uncertain or uncertain or len(contributors[item]) > 1)
 
     for original in inputs:
+        vertex_faces = Counter(vertex for face in original.Faces() for vertex in face.Vertices()) if feature_id else {}
         for item in _members(original):
             keys, uncertain = entries(original).get(item, (frozenset(), True))
             add(item, keys, uncertain, item)
@@ -154,11 +179,19 @@ def history(shape, inputs, operation, feature_id=None):
                 if target.ShapeType() == item.ShapeType():
                     add(target, keys, uncertain, item)
             if feature_id:
-                for generated in _history_shapes(operation.Generated(item.wrapped)):
+                complete_vertex_history = native_offset is not None and item.ShapeType() == "Vertex"
+                if complete_vertex_history:
+                    generated_shapes = _native_offset_history.generated(native_offset, item.wrapped)
+                else:
+                    generated_shapes = operation.Generated(item.wrapped)
+                for generated in _history_shapes(generated_shapes):
                     target = cq.Shape.cast(generated)
                     if target in members:
                         generated_keys = [source_key("generated", feature_id, target.ShapeType(), sorted(keys))] if keys else []
-                        add(target, generated_keys, uncertain, item)
+                        # shortcut: without the native fix, high-valence Vertex history can omit a branch.
+                        generated_uncertain = uncertain or (item.ShapeType() == target.ShapeType() == "Vertex"
+                                                            and vertex_faces[item] > 3 and not complete_vertex_history)
+                        add(target, generated_keys, generated_uncertain, item)
     return attach(shape, output)
 
 
@@ -169,10 +202,14 @@ def clean(shape):
     return history(cq.Shape.cast(operation.Shape()), [shape], operation.History())
 
 
-def boolean(body, tool, kind, feature_id):
+def boolean(body, tool, kind, feature_id, *, preserve_support=False):
     operation = {"fuse": BRepAlgoAPI_Fuse, "cut": BRepAlgoAPI_Cut, "common": BRepAlgoAPI_Common}[kind]()
+    if preserve_support:
+        operation.SetNonDestructive(True)
     shape = body._bool_op([body], [tool], operation)
-    return clean(history(shape, [body, tool], operation, feature_id))
+    result = history(shape, [body, tool], operation, feature_id)
+    # UnifySameDomain can replace finite loft BSpline support with a plane before STEP preservation.
+    return result if preserve_support else clean(result)
 
 
 def edge_treatment(body, edges, size, kind, feature_id):
@@ -384,8 +421,11 @@ def subset(shape, source):
 
 def _profile_wire(entity_edges, location, *, copy_inputs=False):
     if copy_inputs:
-        copied = {}
+        copied, copied_shapes = {}, {}
         for entity_id, edge in entity_edges.items():
+            if edge in copied_shapes:
+                copied[entity_id] = copied_shapes[edge]
+                continue
             operation = BRepBuilderAPI_Copy(edge.wrapped, False, False)
             target = cq.Shape.cast(operation.Shape())
             modified = [cq.Shape.cast(item) for item in _history_shapes(operation.Modified(edge.wrapped))]
@@ -399,6 +439,7 @@ def _profile_wire(entity_edges, location, *, copy_inputs=False):
                     or not original_location.IsEqual(copied_location)):
                 raise ValueError("profile validation copy has no exact construction descendant")
             copied[entity_id] = target
+            copied_shapes[edge] = target
         # MakeWire updates supplied vertices in place; material checks must preserve their authors.
         entity_edges = copied
     # MakeWire.Edge records the exact edge after vertex welding; Wire.combine discards that history.
@@ -419,7 +460,7 @@ def _profile_wire(entity_edges, location, *, copy_inputs=False):
     return wire, actual
 
 
-def _profile_face(entity_edges, location, *, copy_inputs=False, solver_wire=None, vertex_contributors=None):
+def _profile_face(entity_edges, location, *, copy_inputs=True, solver_wire=None, vertex_contributors=None):
     if solver_wire is not None:
         wire, actual = _loft_profile_wire(entity_edges, location, solver_wire=solver_wire,
                                           vertex_contributors=vertex_contributors)
@@ -441,12 +482,50 @@ def _profile_face(entity_edges, location, *, copy_inputs=False, solver_wire=None
     face_fixer.Perform()
     face = cq.Face(face_fixer.Result())
     members, resolved = set(face.Edges()), {}
+    split_edges = set()
     for entity_id, edge in actual.items():
         replacement = context.Apply(edge.wrapped)
         if not replacement.IsNull():
             target = cq.Shape.cast(replacement)
-            if target in members:
-                resolved[entity_id] = target
+            descendants = [item for item in target.Edges() if item in members]
+            if descendants:
+                resolved[entity_id] = (descendants[0] if target.ShapeType() == "Edge" else
+                                       cq.Compound.makeCompound(descendants))
+                if target.ShapeType() != "Edge":
+                    split_edges.update(descendants)
+
+    def parameters(edge):
+        curve_location, surface_location = TopLoc_Location(), TopLoc_Location()
+        curve = BRep_Tool.Curve_s(edge.wrapped, curve_location, 0.0, 0.0)
+        surface = BRep_Tool.Surface_s(face.wrapped, surface_location)
+        pcurve = BRep_Tool.CurveOnSurface_s(edge.wrapped, face.wrapped, 0.0, 0.0)
+        if isinstance(pcurve, Geom2d_Line):
+            line = pcurve.Lin2d()
+            support = ("line", line.Location().Coord(), line.Direction().Coord())
+        elif isinstance(pcurve, Geom2d_Circle):
+            circle = pcurve.Circ2d()
+            support = ("circle", circle.Location().Coord(), circle.Radius(),
+                       circle.Position().XDirection().Coord(), circle.Position().YDirection().Coord())
+        else:
+            raise ValueError("split profile edge has unproven pcurve support")
+        trim = BRep_Tool.Range_s(edge.wrapped), BRep_Tool.Range_s(edge.wrapped, face.wrapped)
+        if (curve is None or surface is None or trim[0] != trim[1]
+                or not all(math.isfinite(value) for value in trim[0]) or trim[0][0] >= trim[0][1]):
+            raise ValueError("split profile edge has inconsistent finite parameters")
+        return curve, curve_location, surface, surface_location, (support, trim, BRep_Tool.Tolerance_s(edge.wrapped))
+
+    for edge in split_edges:
+        if BRep_Tool.SameParameter_s(edge.wrapped) and BRep_Tool.SameRange_s(edge.wrapped):
+            continue
+        before = parameters(edge)
+        # OCCT SplitEdge clears these flags; heal only while preserving the entire finite support.
+        ShapeFix_Edge().FixSameParameter(edge.wrapped, face.wrapped, BRep_Tool.Tolerance_s(edge.wrapped))
+        after = parameters(edge)
+        if (before[0].This() is not after[0].This() or not before[1].IsEqual(after[1])
+                or before[2].This() is not after[2].This() or not before[3].IsEqual(after[3])
+                or before[4] != after[4] or not BRep_Tool.SameParameter_s(edge.wrapped)
+                or not BRep_Tool.SameRange_s(edge.wrapped)):
+            raise ValueError("split profile edge repair changes finite support")
     if vertex_contributors is not None:
         final_vertices, contributors = set(face.Vertices()), {}
         for vertex, originals in vertex_contributors.items():
@@ -465,7 +544,9 @@ def _profile_face(entity_edges, location, *, copy_inputs=False, solver_wire=None
         vertex_contributors.update(contributors)
     face, copied_members = precise_planar_ellipses(face)
     if copied_members:
-        resolved = {entity_id: copied_members[edge] for entity_id, edge in resolved.items()}
+        resolved = {entity_id: (copied_members[item] if item.ShapeType() == "Edge" else
+                                cq.Compound.makeCompound([copied_members[edge] for edge in item.Edges()]))
+                    for entity_id, item in resolved.items()}
         if vertex_contributors is not None:
             contributors = {copied_members[vertex]: originals for vertex, originals in vertex_contributors.items()}
             vertex_contributors.clear()
@@ -474,17 +555,41 @@ def _profile_face(entity_edges, location, *, copy_inputs=False, solver_wire=None
 
 
 def _author_vertex_roles(profile, actual, authors, location):
+    edge_sets = {entity_id: frozenset(item.Edges()) for entity_id, item in actual.items()}
     groups = {}
     for vertex in profile.Vertices():
-        adjacent = tuple(sorted(entity_id for entity_id, edge in actual.items()
-                                if vertex in edge.Vertices()))
+        adjacent = tuple(sorted(entity_id for entity_id, edges in edge_sets.items()
+                                if any(vertex in edge.Vertices() for edge in edges)))
+        if any(actual[entity_id].ShapeType() != "Edge" for entity_id in adjacent):
+            # A native split point is not an authored endpoint.
+            proven = True
+            for entity_id in adjacent:
+                if entity_id not in authors:
+                    proven = False
+                    break
+                original = authors[entity_id].moved(location)
+                original_location = TopLoc_Location()
+                original_curve = BRep_Tool.Curve_s(original.wrapped, original_location, 0.0, 0.0)
+                for edge in edge_sets[entity_id]:
+                    if vertex not in edge.Vertices():
+                        continue
+                    target_location = TopLoc_Location()
+                    target_curve = BRep_Tool.Curve_s(edge.wrapped, target_location, 0.0, 0.0)
+                    if (original_curve is None or target_curve is None
+                            or original_curve.This() is not target_curve.This()
+                            or not original_location.IsEqual(target_location)
+                            or BRep_Tool.Parameter_s(vertex.wrapped, edge.wrapped) not in BRep_Tool.Range_s(original.wrapped)):
+                        proven = False
+            if not proven:
+                continue
         # A circle's seam is a parametrization detail, not an authored sketch vertex.
-        if len({actual[entity_id] for entity_id in adjacent}) > 1:
+        if len({edge_sets[entity_id] for entity_id in adjacent}) > 1:
             groups.setdefault(adjacent, []).append(vertex)
     profile_edges = profile.Edges()
     for adjacent, vertices in groups.items():
         roles = {}
-        if len(vertices) > 1 and len({actual[entity_id] for entity_id in adjacent}) == len(adjacent):
+        if (len(vertices) > 1 and all(actual[entity_id].ShapeType() == "Edge" for entity_id in adjacent)
+                and len({actual[entity_id] for entity_id in adjacent}) == len(adjacent)):
             proven = True
             for vertex in vertices:
                 incident = {edge for edge in profile_edges if vertex in edge.Vertices()}
@@ -604,7 +709,7 @@ def template_solid(bottom_edges, top_edges, height, origin, direction=None):
     shape = cq.Shape.cast(operation.Shape())
     roles = [(cq.Shape.cast(operation.FirstShape()), "Bottom"),
              (cq.Shape.cast(operation.LastShape()), "Top")]
-    for role, edge in actual.items():
+    for role, edge in ((role, edge) for role, item in actual.items() for edge in item.Edges()):
         for generated in _history_shapes(operation.Generated(edge.wrapped)):
             target = cq.Shape.cast(generated)
             if target.ShapeType() == "Face":
@@ -631,7 +736,7 @@ def prism(entity_edges, location, direction, feature_id, sketch_id, generation=N
 
     seed(operation.FirstShape(), "cap", "start")
     seed(operation.LastShape(), "cap", "end")
-    for entity_id, edge in actual.items():
+    for entity_id, edge in ((entity_id, edge) for entity_id, item in actual.items() for edge in item.Edges()):
         seed(operation.FirstShape(edge.wrapped), "entity", entity_id, "start")
         seed(operation.LastShape(edge.wrapped), "entity", entity_id, "end")
         for generated in _history_shapes(operation.Generated(edge.wrapped)):
@@ -667,7 +772,7 @@ def revolve(entity_edges, location, axis_start, axis_end, angle_degrees, feature
 
     seed(operation.FirstShape(), "cap", "start")
     seed(operation.LastShape(), "cap", "end")
-    for entity_id, edge in actual.items():
+    for entity_id, edge in ((entity_id, edge) for entity_id, item in actual.items() for edge in item.Edges()):
         seed(operation.FirstShape(edge.wrapped), "entity", entity_id, "start")
         seed(operation.LastShape(edge.wrapped), "entity", entity_id, "end")
         for generated in _history_shapes(operation.Generated(edge.wrapped)):
@@ -721,7 +826,7 @@ def sweep(profile_edges, profile_location, path_edges, path_location,
                              if cq.Shape.cast(item).ShapeType() == "Face"}
                   for entity_id, edge in actual_path.items()}
     path_vertices = list(_author_vertex_roles(path, actual_path, path_edges, path_location))
-    for entity_id, edge in actual.items():
+    for entity_id, edge in ((entity_id, edge) for entity_id, item in actual.items() for edge in item.Edges()):
         sides = {cq.Shape.cast(item) for item in _history_shapes(operation.Generated(edge.wrapped))
                  if cq.Shape.cast(item).ShapeType() == "Face"}
         # One section edge can generate several segments; both builder relations identify each side.
@@ -770,7 +875,10 @@ def sweep(profile_edges, profile_location, path_edges, path_location,
     return shape
 
 
-def _loft_profile_wire(entity_edges, location, *, solver_wire=None, vertex_contributors=None, closed=True):
+def _loft_profile_wire(entity_edges, location, *, solver_wire=None, vertex_contributors=None, closed=True,
+                       normalize_trim=True):
+    if not normalize_trim and (solver_wire is None or vertex_contributors is None):
+        raise ValueError("retained loft trim requires explicit solver history")
     if not closed and (solver_wire is None or vertex_contributors is None or len(entity_edges) != 2
                        or any(edge.geomType() != "LINE" for edge in entity_edges.values())):
         raise ValueError("open welded path requires two LINE authors and explicit solver history")
@@ -921,7 +1029,7 @@ def _loft_profile_wire(entity_edges, location, *, solver_wire=None, vertex_contr
         if set(vertex_contributors) != {vertex.moved(location) for vertex in copied_vertices}:
             raise ValueError("welded profile has unproven construction vertices")
         result, actual = copied, copied_actual
-        for edge in actual.values():
+        for entity_id, edge in actual.items():
             if edge.geomType() != "LINE":
                 raise ValueError("welded prism trim repair requires straight edges")
             line = BRepAdaptor_Curve(edge.wrapped).Line()
@@ -931,7 +1039,18 @@ def _loft_profile_wire(entity_edges, location, *, solver_wire=None, vertex_contr
             parameters = tuple(ElCLib.Parameter_s(line, BRep_Tool.Pnt_s(vertex)) for vertex in endpoints)
             if not all(math.isfinite(value) for value in parameters) or parameters[0] >= parameters[1]:
                 raise ValueError("welded prism has invalid curve parameters")
-            if parameters != BRep_Tool.Range_s(edge.wrapped):
+            if not normalize_trim:
+                reference = reference_edges[ordered_authors.index(entity_id)]
+                original_endpoints = (TopExp.FirstVertex_s(reference.wrapped), TopExp.LastVertex_s(reference.wrapped))
+                if any(not math.isfinite(distance) or distance > 1e-9
+                       for distance in (BRep_Tool.Pnt_s(target).Distance(BRep_Tool.Pnt_s(original))
+                                        for target, original in zip(endpoints, original_endpoints))):
+                    raise ValueError("loft descendant changed its actual solver endpoint")
+                if any(BRep_Tool.Parameter_s(target, edge.wrapped)
+                       != BRep_Tool.Parameter_s(original, reference.wrapped)
+                       for target, original in zip(endpoints, original_endpoints)):
+                    raise ValueError("loft descendant changed its actual solver endpoint parameter")
+            if normalize_trim and parameters != BRep_Tool.Range_s(edge.wrapped):
                 if any(edge.isSame(author) for author in entity_edges.values()):
                     raise ValueError("welded trim repair cannot modify an original author")
                 # STEP uses the welded vertex parameters; normalize only proven new descendants.
@@ -1061,11 +1180,11 @@ def loft(section_edges, locations, feature_id, section_ids, ruled, generation=No
         raise ValueError("loft profile history does not match its sections")
     if solver_wires is not None and len(solver_wires) != len(section_edges):
         raise ValueError("loft solver wires do not match its sections")
-    if welded_profiles is not None and (len(section_edges) != 2 or len(welded_profiles) != 2
+    if welded_profiles is not None and (len(section_edges) < 2 or len(welded_profiles) != len(section_edges)
                                        or not all(welded_profiles) or solver_wires is None
                                        or any(len(edges) != 4 or any(edge.geomType() != "LINE" for edge in edges.values())
                                               for edges in section_edges) or any(shared_profiles or ())):
-        raise ValueError("welded loft requires two four-LINE solver sections")
+        raise ValueError("welded loft requires at least two four-LINE solver sections")
     profiles, retained, discarded, vertex_contributors = [], set(), set(), []
     for index, (edges, location) in enumerate(zip(section_edges, locations)):
         contributors = {}
@@ -1073,13 +1192,18 @@ def loft(section_edges, locations, feature_id, section_ids, ruled, generation=No
         if welded_profiles is not None:
             retained.update((section_ids[index], entity_id) for entity_id in edges)
             profiles.append(_loft_profile_wire(edges, location, solver_wire=solver_wires[index],
-                                              vertex_contributors=contributors))
+                                              vertex_contributors=contributors, normalize_trim=len(section_edges) == 2))
         elif shared_profiles is not None and shared_profiles[index]:
-            _, actual = _profile_face(edges, location, copy_inputs=True)
+            face, actual = _profile_face(edges, location, copy_inputs=True)
             retained.update((section_ids[index], entity_id) for entity_id in actual)
             discarded.update((section_ids[index], entity_id) for entity_id in edges if entity_id not in actual)
-            profiles.append(_loft_profile_wire(edges, location,
-                                              solver_wire=None if solver_wires is None else solver_wires[index]))
+            if any(item.ShapeType() != "Edge" for item in actual.values()):
+                if face.innerWires():
+                    raise ValueError("loft split profile contains inner wires")
+                profiles.append((face.outerWire(), actual))
+            else:
+                profiles.append(_loft_profile_wire(edges, location,
+                                                  solver_wire=None if solver_wires is None else solver_wires[index]))
         else:
             retained.update((section_ids[index], entity_id) for entity_id in edges)
             profiles.append(_profile_wire(edges, location))
@@ -1116,7 +1240,7 @@ def loft(section_edges, locations, feature_id, section_ids, ruled, generation=No
         seed(cap, ["cap", role], section_index=0 if role == "start" else len(profiles) - 1)
     for index, (wire, actual) in enumerate(profiles):
         section_id = section_ids[index]
-        for entity_id, edge in actual.items():
+        for entity_id, edge in ((entity_id, edge) for entity_id, item in actual.items() for edge in item.Edges()):
             faces = {cq.Shape.cast(item) for item in _history_shapes(operation.Generated(edge.wrapped))
                      if cq.Shape.cast(item).ShapeType() == "Face"}
             for face in faces:
@@ -1140,10 +1264,11 @@ def loft(section_edges, locations, feature_id, section_ids, ruled, generation=No
                         uncertain_vertices.add(target)
                     if ruled and index < len(profiles) - 1:
                         for entity_id in adjacent:
-                            side = operation.GeneratedFace(actual[entity_id].wrapped)
-                            if not side.IsNull() and target in cq.Shape.cast(side).Edges():
-                                segments.setdefault(target, set()).add(
-                                    (section_id, section_ids[index + 1], tuple(role)))
+                            for edge in actual[entity_id].Edges():
+                                side = operation.GeneratedFace(edge.wrapped)
+                                if not side.IsNull() and target in cq.Shape.cast(side).Edges():
+                                    segments.setdefault(target, set()).add(
+                                        (section_id, section_ids[index + 1], tuple(role)))
     for target, authors in contributions.items():
         roles = segments.get(target, ())
         if roles:

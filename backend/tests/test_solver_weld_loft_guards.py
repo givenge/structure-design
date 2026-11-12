@@ -15,9 +15,9 @@ from test_shared_loft_profile_guard import (
 )
 
 
-def loft_sections(kind="weld"):
+def loft_sections(kind="weld", count=2):
     result = []
-    for index in range(2):
+    for index in range(count):
         raw = shared_arc_sketch() if kind == "shared" else line_sketch("weld")
         raw["sketch_id"] = f"section{index}"
         raw["origin"] = [0, 0, 8 * index]
@@ -125,9 +125,10 @@ def observe_loft(monkeypatch, evidence):
 
 
 @pytest.mark.parametrize("ruled", [False, True], ids=["smooth", "ruled"])
+@pytest.mark.parametrize("count", [2, 3], ids=["two", "three"])
 @pytest.mark.parametrize("damage", ["missing", "foreign", "cycle"])
-def test_real_connected_weld_map_must_be_checked_before_legacy_fallback(damage, ruled, monkeypatch, tmp_path):
-    sections = loft_sections()
+def test_real_connected_weld_map_must_be_checked_before_legacy_fallback(damage, count, ruled, monkeypatch, tmp_path):
+    sections = loft_sections(count=count)
     before, expected = raw_state(sections), legacy(sections, ruled)
     assert inputs_unchanged(sections, before)
     originals = [vertex for item in sections for edge in item[4].values() for vertex in edge.Vertices()]
@@ -200,9 +201,10 @@ def test_unproven_author_keeps_real_legacy_material_and_raw_inputs(damage, ruled
 
 
 @pytest.mark.parametrize("ruled", [False, True], ids=["smooth", "ruled"])
+@pytest.mark.parametrize("count", [2, 3], ids=["two", "three"])
 @pytest.mark.parametrize("damage", ["equal_volume_different_material", "not_a_solid"])
-def test_real_candidate_needs_valid_bidirectionally_matching_material(damage, ruled, monkeypatch, tmp_path):
-    sections = loft_sections()
+def test_real_candidate_needs_valid_bidirectionally_matching_material(damage, count, ruled, monkeypatch, tmp_path):
+    sections = loft_sections(count=count)
     before, expected = raw_state(sections), legacy(sections, ruled)
     loft = topology.loft
     evidence = {"stage": "candidate-material", "damage": damage, "candidate_calls": 0,
@@ -310,17 +312,11 @@ def test_unknown_reshape_edge_history_keeps_actual_legacy_and_raw_inputs(ruled, 
 
 
 @pytest.mark.parametrize("ruled", [False, True], ids=["smooth", "ruled"])
-@pytest.mark.parametrize("outside", ["three_sections", "mixed_section"])
-def test_weld_source_scope_does_not_unlock_unaccepted_sections(outside, ruled, monkeypatch, tmp_path):
+def test_weld_source_scope_does_not_unlock_mixed_sections(ruled, monkeypatch, tmp_path):
     sections = loft_sections()
-    if outside == "three_sections":
-        raw = line_sketch("weld")
-        raw.update(sketch_id="section2", origin=[0, 0, 16])
-        sections.append(solved(raw, origin=raw["origin"]))
-    else:
-        sections[1] = loft_sections("ordinary")[1]
+    sections[1] = loft_sections("ordinary")[1]
     expected = legacy(sections, ruled)
-    evidence = {"stage": "limited-weld-scope", "outside": outside, "candidate_calls": 0}
+    evidence = {"stage": "limited-weld-scope", "outside": "mixed_section", "candidate_calls": 0}
     observe_loft(monkeypatch, evidence)
     shape = make(sections, ruled)
     assert shape.isValid() and len(shape.Solids()) == 1

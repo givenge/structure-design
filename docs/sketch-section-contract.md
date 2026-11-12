@@ -1,6 +1,6 @@
 # 真实 Section：单圆与四 LINE 公共链
 
-2026-11-08。单圆平行截面及四 LINE 公共链的来源、公开关系、私有求解授权、普通消费者、版本/JSON/绘图、前端与下载 STEP 已完成此前子阶段验收，证据见[四线档案](archive/validation-p95-public-line-section-20261108.md)。四 LINE 完整横截斜切扩展已完成子阶段验收：512个不同后端节点、前端994项/build、斜切与单圆各一轮真实 browser、独立 STEP 材料检查及最终汇合/独立审查均通过，完整证据见[斜切验收档案](archive/validation-p95-oblique-line-section-20261108.md)。整个 P9.3/P9.5 仍未完成，接续见[开发计划](development-plan.md)。
+2026-11-08。单圆平行截面及四 LINE 公共链的来源、公开关系、私有求解授权、普通消费者、版本/JSON/绘图、前端与下载 STEP 已完成此前子阶段验收，证据见[四线档案](archive/validation-p95-public-line-section-20261108.md)。四 LINE 完整横截斜切扩展已完成子阶段验收：512个不同后端节点、前端994项/build、斜切与单圆各一轮真实 browser、独立 STEP 材料检查及最终汇合/独立审查均通过，完整证据见[斜切验收档案](archive/validation-p95-oblique-line-section-20261108.md)。P9.5整项仍未完成；P9.3验收状态与接续见[开发计划](development-plan.md)。
 
 ## 公共结构与请求
 
@@ -66,7 +66,7 @@ serialized Sketch 本身不授予求解权威。CAD 在每次重算中重新解�
 
 ## 共享依赖与未完成范围
 
-2026-11-08原生研究完成，但Ellipse公共链未开放。近圆1e-4rad原生3D ELLIPSE的默认planar pcurve转成长轴Circle，memory/STEP材料超原预算；仅在安全Copy上显式恢复pcurve的实验通过，默认reader再次丢弃，共享profile/STEP生产修复已进入正式验收，尚未闭合。1e-6rad低于现有半轴差表示规则，1e-8rad实际Circle超plane精度，不能自动互换。前后端普通Ellipse表示现在同为 `major_radius > minor_radius +1e-9`，前端三边界与997case/build已核；完整[研究与原失败](archive/validation-p95-ellipse-research-20261108.md)保留。
+Ellipse公共链未开放。2026-11-08近圆1e-4rad原生3D ELLIPSE的默认planar pcurve转成长轴Circle，memory/STEP材料超原预算；共享profile/STEP的安全Copy、精确planar pcurve与准确性质修复已实施，2026-11-09新源44文件969项完整回归通过。typed消费者的原生Boolean仍丢侧材：2026-11-10解析/正式边覆盖诊断确认20°缺一条延伸分支edge，near-circle两条延伸分支均缺。2026-11-10后续共用seam Vertex候选已使20°两cliparc实际入图，Fuse的唯一Modified后代和最终precise/STEP材料及支持样本进入原预算；raw阶段仍失败，near-circle原样STEP未过，完整浮点区间、正式typed公共链仍未验。独立冻结audit因并行生产hash变化exit1保留；不能当作当前生产同源通过，详见[当前验证](validation.md)。1e-6rad低于现有半轴差表示规则，1e-8rad实际Circle超plane精度，不能自动互换。前后端普通Ellipse表示现在同为 `major_radius > minor_radius +1e-9`，前端三边界与997case/build已核；完整[研究与原失败](archive/validation-p95-ellipse-research-20261108.md)保留。
 
 共享 Datum 修改按实际 Sketch 和同 owner 的 pattern.datum_id、draft.axis_datum_id/neutral_plane_datum_id 触发真实 CAD 重算，含无实体消费者的报告；名称与无依赖 Datum 使用元数据路径。单独删除被引用 Datum 失败；同 ID/同位姿原子替换允许。Datum 没有 birth 字段，不能宣称创建身份保护。
 

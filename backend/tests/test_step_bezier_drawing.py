@@ -18,7 +18,10 @@ def reference_project(shape, kind):
     reference = {**descriptor, "kind": kind, "reference_id": "bezier-reference", "design_version": 1,
                  "selectable": True, "fingerprint": sha256(signature.encode()).hexdigest(),
                  "point_mm": cad._topology_point(shape.Center() if kind == "face" else shape.positionAt(0.5))}
-    return {"current_version": 1, "geometry": {"parts": [{"part_id": "bezier", "topology_refs": [reference]}]},
+    boundary_refs = [{"kind": "edge", "design_version": 1,
+                      "fingerprint": sha256(cad._edge_topology_signature(edge)[0].encode()).hexdigest()}
+                     for edge in shape.Edges()] if kind == "face" else []
+    return {"current_version": 1, "geometry": {"design_version": 1, "parts": [{"part_id": "bezier", "topology_refs": [reference, *boundary_refs]}]},
             "drawing_annotations": [{"annotation_id": "position", "brep_part_id": "bezier",
                                      "brep_reference_id": "bezier-reference", "brep_design_version": 1}]}, reference
 

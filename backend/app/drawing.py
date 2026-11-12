@@ -596,7 +596,7 @@ def _brep_annotation_projection(shape, reference, context_shape=None, point_mm=N
     return best[1:]
 
 
-def _step_bezier_signature(edge):
+def _step_bezier_signature(edge, *, legacy_length=False):
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
     from OCP.GeomConvert import GeomConvert_BSplineCurveToBezierCurve
     from .cad import _edge_topology_signature
@@ -615,43 +615,117 @@ def _step_bezier_signature(edge):
         converted = cq.Edge(builder.Edge())
         if converted.geomType() != "BEZIER":
             return None
-        return _edge_topology_signature(converted)[0]
+        signature, descriptor = _edge_topology_signature(converted)
+        if legacy_length:
+            descriptor["length_mm"] = round(float(converted.Length()), 6)
+            signature = json.dumps(descriptor, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return signature
     except Exception:
         return None
 
 
-def _step_brep_fingerprints(shape, kind):
+def _step_line_signature(edge, *, legacy_length=False):
+    from fractions import Fraction
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.TopLoc import TopLoc_Location
+    from .cad import _edge_topology_signature, _topology_signature_coordinates
+
+    if edge.geomType() != "BSPLINE":
+        return None
+    try:
+        location = TopLoc_Location()
+        curve = BRep_Tool.Curve_s(edge.wrapped, location, 0., 0.)
+        if (curve is None or curve.DynamicType().Name() != "Geom_BSplineCurve"
+                or curve.Degree() != 1 or curve.NbPoles() != 2 or curve.NbKnots() != 2
+                or curve.IsPeriodic() or curve.IsClosed() or edge.IsClosed()
+                or [curve.Multiplicity(i) for i in (1, 2)] != [2, 2]):
+            return None
+        weights = [curve.Weight(i) for i in (1, 2)]
+        if not all(math.isfinite(value) and value > 0 for value in weights) or weights[0] != weights[1]:
+            return None
+        trim = list(BRep_Tool.Range_s(edge.wrapped))
+        if (trim != [curve.FirstParameter(), curve.LastParameter()]
+                or trim != [curve.Knot(i) for i in (1, 2)]
+                or not all(map(math.isfinite, trim)) or trim[0] >= trim[1]):
+            return None
+        points = [list(curve.Pole(i).Transformed(location.Transformation()).Coord()) for i in (1, 2)]
+        if points[0] == points[1] or not all(math.isfinite(value) for point in points for value in point):
+            return None
+        actual = BRepAdaptor_Curve(edge.wrapped)
+        if [list(actual.Value(u).Coord()) for u in trim] != points:
+            return None
+        line = cq.Edge.makeLine(cq.Vector(*points[0]), cq.Vector(*points[1]))
+        straight = BRepAdaptor_Curve(line.wrapped).Line()
+        origin = list(map(Fraction.from_float, straight.Location().Coord()))
+        direction = list(map(Fraction.from_float, straight.Direction().Coord()))
+        bounds = []
+        for point, parameter in zip(points, BRep_Tool.Range_s(line.wrapped)):
+            exact = [p + Fraction.from_float(parameter) * d for p, d in zip(origin, direction)]
+            bounds.append(sum(abs(Fraction.from_float(value) - target) for value, target in zip(point, exact)))
+        # Two affine endpoints bound the entire finite support, not only sampled points.
+        if max(bounds) > Fraction.from_float(1e-9):
+            return None
+        _, descriptor = _edge_topology_signature(line)
+        # Vertex tolerance and identity are independent of this finite curve representation.
+        descriptor["bbox"] = {
+            key: _topology_signature_coordinates([function(point[axis] for point in points) for axis in range(3)])
+            for key, function in (("min", min), ("max", max))}
+        if legacy_length:
+            descriptor["length_mm"] = round(float(line.Length()), 6)
+        return json.dumps(descriptor, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except Exception:
+        return None
+
+
+def _step_edge_signatures(edge):
+    from .cad import _edge_topology_signature
+
+    signature, descriptor = _edge_topology_signature(edge)
+    signatures = {signature}
+    # Same-revision drawings can contain the pre-canonical length rounding of this representation.
+    descriptor["length_mm"] = round(float(edge.Length()), 6)
+    signatures.add(json.dumps(descriptor, sort_keys=True, separators=(",", ":"), allow_nan=False))
+    for conversion in (_step_bezier_signature, _step_line_signature):
+        for legacy_length in (False, True):
+            alias = conversion(edge, legacy_length=legacy_length)
+            if alias is not None:
+                signatures.add(alias)
+    return signatures
+
+
+def _step_brep_fingerprints(shape, kind, edge_fingerprints=None):
     if kind == "vertex":
         from .cad import _vertex_topology_signature
 
         return {hashlib.sha256(_vertex_topology_signature(shape)[0].encode()).hexdigest()}
-    from .cad import _edge_topology_signature, _face_topology_signature
-
-    signature, descriptor = (_face_topology_signature(shape) if kind == "face"
-                             else _edge_topology_signature(shape))
-    signatures = {signature}
-    # STEP encodes Bezier curves as splines; only exact single-arc conversion grants an alias.
     if kind == "edge":
-        converted = _step_bezier_signature(shape)
-        if converted is not None:
-            signatures.add(converted)
+        signatures = _step_edge_signatures(shape)
     else:
-        # shortcut: mixed native spline/Bezier boundaries need per-edge aliases; unmatched faces stay indexed.
-        converted = list(descriptor["edges"])
-        for edge in shape.Edges():
-            alias = _step_bezier_signature(edge)
-            if alias is not None:
-                converted.remove(_edge_topology_signature(edge)[0])
-                converted.append(alias)
-        if sorted(converted) != descriptor["edges"]:
-            signatures.add(json.dumps({**descriptor, "edges": sorted(converted)},
-                                      sort_keys=True, separators=(",", ":"), allow_nan=False))
+        from .cad import _face_topology_signature
+
+        signature, descriptor = _face_topology_signature(shape)
+        signatures = {signature}
+        if edge_fingerprints:
+            converted = []
+            for edge in shape.Edges():
+                matches = [item for item in _step_edge_signatures(edge)
+                           if hashlib.sha256(item.encode()).hexdigest() in edge_fingerprints]
+                if len(matches) != 1:
+                    break
+                converted.append(matches[0])
+            else:
+                signatures.add(json.dumps({**descriptor, "edges": sorted(converted)},
+                                          sort_keys=True, separators=(",", ":"), allow_nan=False))
     return {hashlib.sha256(item.encode()).hexdigest() for item in signatures}
 
 
 def _step_brep_annotation_pages(project, step_shape):
     geometry = project.get("geometry") or {}
     parts = {item["part_id"]: item for item in geometry.get("parts", [])}
+    edge_fingerprints = {item["fingerprint"] for part in parts.values() for item in part.get("topology_refs", [])
+                         if item.get("kind") == "edge" and item.get("design_version") == project.get("current_version")
+                         and geometry.get("design_version") == project.get("current_version")}
     pages, statuses = [], {}
     requested = {}
     for annotation in project.get("drawing_annotations", []):
@@ -671,7 +745,7 @@ def _step_brep_annotation_pages(project, step_shape):
         if kind not in remaining:
             continue
         for subshape in shapes:
-            for fingerprint in _step_brep_fingerprints(subshape, kind):
+            for fingerprint in _step_brep_fingerprints(subshape, kind, edge_fingerprints):
                 key = (kind, fingerprint)
                 if key not in requested:
                     continue

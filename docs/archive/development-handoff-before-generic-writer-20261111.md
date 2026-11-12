@@ -1,0 +1,19 @@
+# AI 驱动的通用机械结构平台：开发计划与接续记录
+
+更新日期：2026-11-11（Asia/Shanghai）。状态以本文件和实际验收证据共同为准。
+
+## 当前接续点
+
+- **主状态**（2026-11-11）：P9.3/P9.5仍为`[ ]`，103个主任务/57完成未变；goal“完成P9.3开发”继续active。本轮此前完整交接及原失败已归档至[PCurve路线前快照](development-handoff-before-pcurve-preservation-20261111.md)，完整任务清单仍在下方。
+- **已有验收范围保持**：原生Vertex多直接后代、有限多段修面Prism、普通Ellipse/Spline及已声明消费者、Circle近Z族后端/独立browser/五份实际STEP已完成子阶段；沿用原日期证据，不重跑旧66节点/平台矩阵/Circle联验。P9.3剩余完整范围是三/四截面solver-weld loft严格默认STEP、公共Datum/真实孔/图纸及变参/JSON/history/CAS/browser/download；不以新P9.5/9.7/9.9工具扩大阻塞。
+- **旧失败归因已纠正**：旧single3d候选的原Q虽有CartesianPoint/VertexPoint文本，全部活动Edge却已改为split端点；两个原装raw Builder在通用ShapeFix前已无Q。新定位2passed/3.99s，见[报告](../../.artifacts/p93-loft-q-first-stage-20261111-01/report.md)。旧保存2failed/23.84s、约2.5e-7mm点漂移及旧closed回程Project失败均保留；不能说本轮把旧失败改成通过。
+- **新路线的两个前置门已过**：initial/Edge288普通有限degree1 BSP的Project虽越域，原装TranslateEdge后续会夹回原0..9.9999995，原活动Q与两端点不变（1passed/2.71s，[报告](../../.artifacts/p93-loft-bounded-station-translate-20261111-01/report.md)）；旧Project-only失败不排除该后处理。initial/109改用有限PCurve-only，原两Q/0..1及两面物理支撑保持，原装BuildCurve3d生成与native相同的完整3D basis（1passed/2.96s，[报告](../../.artifacts/p93-loft-pcurve-only-stage-20261111-01/report.md)）。没有更换reader/wheel、移动原Q/pole、放宽预算或更换native基线。
+- **一个initial整候选几何已通过子门**：原活动Vertex引用全部保持，三station用有限BSP；109/389直接有限PCurve，两个Face仅平移UV坐标，四条实际安全3D边触发整wire不投影。raw前置全过后仅一次TransferRoots；默认有效单Solid、12个Q点差全0、20Edge有限支撑/trim与10Face支撑/方向、40PCurve literal trim保持；scalar差−2.274e-13mm³、非破坏双向Boolean差均0。原run-02仍为1passed+1failed/27.07s，run-01 collection的1error/4.13s保留，见[报告](../../.artifacts/p93-loft-pcurve-step-20261111-01/report.md)。三Q译出公差增至1e-5mm，不能宣称公差原样保持。
+- **现成输出的完整支持补证已过**：只读producer/default-reader BRep，未重新Transfer/保存/Boolean；完整有理Bernstein支撑差加实际OCCT degree1直接D0与Cache路径误差，40PCurve上界最大2.4333e-11mm，20Edge上界最大6.8213e-13mm，均小于原1e-9mm。1passed/8.12s，同进程fegetround前后均0，源码/输入/runtime开闭SHA相同，见[支持补证](../../.artifacts/p93-loft-pcurve-step-20261111-01/support-01/report.md)。前提和固定源码见[数值证明](../../.artifacts/p93-loft-evaluator-roundoff-20261111-01/report.md)，不把stored basis单独当actual evaluator。
+- **签名诊断别名已过，未接入生产**：仅完整单span/two-pole/degree1正等weights非闭合BSP可形成有限LINE别名；三station精确affine界0，有限端点bbox保持，替换对应边界后10个Face各唯一恢复。五种非合格BSP拒绝及重复边歧义通过，3passed/2.61s，[报告](../../.artifacts/p93-loft-line-alias-20261111-01/report.md)。原raw签名全文保留，别名不自行授作者。
+- **initial最终绑定已闭合**：同一活reader中用固定ABI最小原生桥调用正式TP公开API，30/30真实单ShapeBinder均与最终成员IsSame，各命中1项并恰覆盖20Edge/10Face；随后RecordResult/IsRecorded/ShapeResult对照通过。原Python回查失败来自generic Handle边界，不能替代native结果。新1passed/664.77s包含约11分钟活调试/构建等待，非CAD耗时；原1failed/2.56s保持，[报告](../../.artifacts/p93-loft-pcurve-tp-binding-20261111-01/report.md)。该活session5972已exit0，不存在本轮遗留reader任务；无需再读回同样件。
+- **生产前typed writer接口已验证，整项仍缺**：实际native Edge经FindEntity_s找到真实STEP实体，SetEdgeGeometry/AddWithRefs/ComputeGraph/Write的单station parser检查1passed/2.91s；原Q及活动引用保持，Model.Number仍全0，不能作为定位依据，[报告](../../.artifacts/p93-loft-typed-writer-20261111-01/report.md)。resized、三/四截面×smooth/ruled、生产通用writer及来源、公共消费者/browser/download尚未实现与验收。initial各独立门均已有证据，不能据此勾主项或开放≥3公共来源。
+- **修改入口与实际验证**：本轮暂仅`.artifacts/p93-loft-*-20261111-01/`诊断/证书与上述文档，生产源码及已有未提交修改保留。先执行`make test-plan FILES='backend/tests/test_p93_sweep_loft_sources.py'`（另两诊断按multi-loft文件限定）；所有CAD pytest经`sh scripts/test-backend.sh`隔离默认Store，各准确argv/日志/SHA在报告。最新只读补证命令为`.venv/bin/python .artifacts/p93-loft-pcurve-step-20261111-01/check_existing_support.py support-01`。无全后端、前端unit/build、browser、solver、模型调用、部署或迁移；没有读取真实项目库/凭据。
+- **环境边界保持**：P8.1独立卷/备份恢复与P8.5真实模型全链/收敛仍未完成，production_validated=false；Linux VM仍未用于本轮验证。它们不阻塞本轮P9.3研发，不能把内部未解绑定归为外部环境阻塞。
+- **下一条可执行动作**：沿已验证typed writer接口实现基于真实writer history的保存表示，不依赖固定STEP实体号；须审计完整映射唯一性及OCP generic Handle边界。随后验证resized与三/四截面×smooth/ruled，按实际basis把完整支持与D0/Cache误差证书扩到所需degree2/3，再接公共Datum/真实孔/图纸、变参/JSON/history/CAS及browser/download。原initial保存/材料不重复跑，已有raw失败与后续补证分时保留；完成整项后才勾P9.3。
+

@@ -3,6 +3,9 @@ import math
 import cadquery as cq
 import pytest
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeThickSolid
+from OCP.GeomAbs import GeomAbs_Arc
+from OCP.TopTools import TopTools_ListOfShape
 
 from app import topology
 
@@ -106,15 +109,33 @@ def test_untracked_faces_do_not_get_offset_or_opening_identity(role):
     assert all(topology.describe(result, face)["source_status"] == "untracked" for face in faces)
 
 
-def test_untracked_curved_seam_and_spherical_joins_are_not_fabricated():
+def test_curved_seams_remain_untracked_and_spherical_joins_use_actual_vertex_history():
     cylinder = hollowed(solid("cylinder"))
     seams = [edge for edge in cylinder.Edges() if edge.geomType() == "LINE"]
     assert len(seams) == 2
     assert all(topology.describe(cylinder, edge)["source_status"] == "untracked" for edge in seams)
-    box = hollowed(solid(), 1)
+    body = solid()
+    box = hollowed(body, 1)
     joins = [face for face in box.Faces() if face.geomType() == "SPHERE"]
     assert len(joins) == 4
-    assert all(topology.describe(box, face)["source_status"] == "untracked" for face in joins)
+    openings = TopTools_ListOfShape()
+    openings.Append(topology.resolve(body, "face", cap_key("end"))[1].wrapped)
+    operation = BRepOffsetAPI_MakeThickSolid()
+    operation.MakeThickSolidByJoin(body.wrapped, openings, 1, .0001, Intersection=True, Join=GeomAbs_Arc)
+    operation.Build()
+    assert operation.IsDone()
+    actual = {}
+    for vertex in body.Vertices():
+        for generated in operation.Generated(vertex.wrapped):
+            face = cq.Shape.cast(generated)
+            if face.ShapeType() == "Face" and face.geomType() == "SPHERE":
+                key = topology.source_key("generated", "hollow", "Face", topology.describe(body, vertex)["source_keys"])
+                actual[key] = face.Center().toTuple()
+    assert len(actual) == 4
+    for face in joins:
+        source = topology.describe(box, face)
+        assert source["source_status"] == "unique" and len(source["source_keys"]) == 1
+        assert face.Center().toTuple() == pytest.approx(actual[source["source_keys"][0]], abs=1e-9, rel=0)
 
 
 def test_hollow_inner_face_split_keeps_both_descendants_ambiguous():

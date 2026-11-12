@@ -206,6 +206,11 @@ def test_restart_replays_persisted_model_tool_call_without_duplicate_commit(tmp_
             asyncio.run(run_agent(service, project.id, 1, task["payload"]["message"], user_id=owner["id"],
                                   task_id=task["id"], worker_id="worker-1", conversation_state=task["conversation"]))
 
+        frozen_system = store.get_task(project.id, task["id"])["conversation"]["messages"][0]
+        assert frozen_system == requests[0]["messages"][0]
+        assert "name: mechanical-dfm-review" in frozen_system["content"]
+        assert "name: mechanical-engineering-review" in frozen_system["content"]
+        monkeypatch.setattr("app.agent.DESIGN_SKILL", "更新后的机械设计技能")
         store.release_worker_tasks("worker-1")
         recovered = store.claim_task("worker-2")
         result = asyncio.run(run_agent(service, project.id, store.load(project.id).current_version,
@@ -215,9 +220,21 @@ def test_restart_replays_persisted_model_tool_call_without_duplicate_commit(tmp_
         assert result["project"]["current_version"] == 2
         assert result["project"]["features"][0]["parameters"]["wall_thickness"] == 2.5
         assert len(requests) == 3
+        assert requests[-1]["messages"][0] == frozen_system
         with store.connect() as db:
             assert db.execute("SELECT COUNT(*) FROM versions WHERE project_id=?", (project.id,)).fetchone()[0] == 2
             assert db.execute("SELECT COUNT(*) FROM operations WHERE tool='update_feature_parameters' AND version=2").fetchone()[0] == 1
         assert store.finish_task(task["id"], "worker-2", "completed", result=result)
+
+        followup = store.create_task(project.id, owner["id"], 2, {"message": "检查当前设计", "attempt": 0},
+                                     conversation=store.latest_conversation(project.id, owner["id"]))
+        store.claim_task("worker-3")
+        updated = asyncio.run(run_agent(service, project.id, 2, followup["payload"]["message"], user_id=owner["id"],
+                                       task_id=followup["id"], worker_id="worker-3",
+                                       conversation_state=followup["conversation"]))
+        assert "更新后的机械设计技能" in requests[-1]["messages"][0]["content"]
+        assert requests[-1]["messages"][0] != frozen_system
+        assert updated["project"]["current_version"] == 2
+        assert store.finish_task(followup["id"], "worker-3", "completed", result=updated)
     finally:
         asyncio.run(service.close())

@@ -172,7 +172,7 @@ def test_closing_sweep_path_reports_missing_caps_or_rolls_back_the_consumer(tmp_
 
 
 @pytest.mark.parametrize("target", ["profile", "path"])
-def test_solver_tolerance_welded_edges_keep_the_valid_solved_wire_untracked(tmp_path, target):
+def test_solver_tolerance_welded_edges_preserve_material_and_supported_sources(tmp_path, target):
     with TestClient(create_app(tmp_path, build=build_geometry)) as client:
         login(client)
         project, url = swept_root(client)
@@ -196,6 +196,12 @@ def test_solver_tolerance_welded_edges_keep_the_valid_solved_wire_untracked(tmp_
         _, shape = saved_shape(client, changed)
         area = 16 if target == "profile" else math.pi * 4 ** 2
         assert shape.Volume() == pytest.approx(area * 20, rel=1e-6)
-        assert all(ref["source_status"] == "untracked" and ref["source_keys"] == []
-                   for ref in changed["geometry"]["parts"][0]["topology_refs"])
+        references = changed["geometry"]["parts"][0]["topology_refs"]
+        if target == "profile":
+            assert all(ref["source_status"] == "untracked" and ref["source_keys"] == [] for ref in references)
+        else:
+            assert len([ref for ref in references if ref["kind"] == "face" and ref["source_status"] == "unique"]) == 4
+            assert len([ref for ref in references if ref["kind"] == "edge" and ref["source_status"] == "ambiguous"]) == 1
+            assert all(ref["source_status"] == "untracked" and ref["source_keys"] == []
+                       for ref in references if ref["kind"] == "vertex")
         assert path.read_bytes() == original_bytes

@@ -2,6 +2,7 @@ import asyncio
 import json
 import stat
 import time
+from pathlib import Path
 
 import cadquery as cq
 import pytest
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.agent import ConfigPatch, run_agent, update_config
 from app.main import create_app
-from app.service import DesignService
+from app.service import TOOL_ARGUMENTS, DesignService
 from app.store import DesignError, Store
 from test_domain_service import fake_geometry
 from auth_helpers import login
@@ -97,7 +98,11 @@ def test_http_parameter_lock_handover_and_resume(client):
     assert [event["sequence"] for event in events] == list(range(1, len(events) + 1))
 
 
-def test_agent_runs_as_persistent_task_and_commits_once(client):
+def test_agent_runs_as_persistent_task_and_commits_once(client, monkeypatch):
+    def forbid_provider(**kwargs):
+        raise AssertionError("Local parsing must not contact a model provider")
+
+    monkeypatch.setattr("app.agent.httpx.AsyncClient", forbid_provider)
     authorize(client)
     project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
     url = f"/api/v1/projects/{project['id']}"
@@ -171,6 +176,10 @@ def test_provider_tool_calls_execute_same_validated_service(monkeypatch, tmp_pat
                 assert "set_parameter_locks" not in tool_names
                 assert "apply_design_changes" in tool_names
                 assert "get_capabilities" in tool_names
+                assert set(tool_names) == set(TOOL_ARGUMENTS) - {
+                    "delete_feature", "delete_part_instance", "set_parameter_locks", "update_part_manufacturing",
+                    "add_drawing_annotation", "delete_drawing_annotation",
+                }
                 names = ("get_capabilities", "get_design_brief", "get_design_spec", "list_features", "inspect_geometry", "run_manufacturing_checks")
                 calls = [{"id": f"read-{name}", "type": "function", "function": {"name": name, "arguments": "{}"}} for name in names]
                 return Reply({"role": "assistant", "content": None, "tool_calls": calls})
@@ -185,6 +194,9 @@ def test_provider_tool_calls_execute_same_validated_service(monkeypatch, tmp_pat
     assert len(requests) == 3
     system_prompt = requests[0]["messages"][0]["content"]
     assert "通用机械产品设计" in system_prompt and "snap_fit" in system_prompt
+    for name in ("mechanical-product-design", "mechanical-dfm-review", "mechanical-engineering-review"):
+        skill = Path(__file__).resolve().parents[2] / "skills" / name / "SKILL.md"
+        assert skill.read_text(encoding="utf-8") in system_prompt
     write_result = json.loads(requests[2]["messages"][-1]["content"])
     assert write_result["checks"]
     assert {check["design_version"] for check in write_result["checks"]} == {2}

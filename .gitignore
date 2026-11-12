@@ -12,4 +12,6 @@ data/
 .DS_Store
 *.tsbuildinfo
 .artifacts/
+backend/app/_native_topology_history*.so
+backend/app/_native_topology_history.build.json
 

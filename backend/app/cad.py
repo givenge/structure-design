@@ -17,6 +17,7 @@ from threading import RLock
 
 import cadquery as cq
 from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
 import ezdxf
 import OCP
 from OCP.Bnd import Bnd_Box
@@ -31,12 +32,13 @@ from OCP.TColStd import TColStd_SequenceOfAsciiString
 from OCP.TCollection import TCollection_ExtendedString
 from OCP.TDocStd import TDocStd_Document
 from OCP.TDF import TDF_Label
+from OCP.TopTools import TopTools_ListOfShape
 from OCP.XCAFDoc import XCAFDoc_DocumentTool
 from OCP.gp import gp_Dir, gp_Pln, gp_Pnt, gp_Quaternion, gp_Trsf, gp_Vec
 
 from .domain import SOLID_ROOT_TYPES, brep_reference_id
 from .sketch_solver import solve_sketch
-from . import topology
+from . import step_export, topology
 
 
 PROTOCOL_VERSION = "1"
@@ -1048,8 +1050,7 @@ def _authored_edges(sketch_data, *, face_profile=False):
         # shortcut: wire-based shared profiles and solver-only welds need exact solved-wire history.
         if (face_profile or len(signatures) == len(candidates)) and len(candidates) == len(sketch_data[1][0].Edges()):
             try:
-                rebuilt, _ = (topology._profile_wire(candidates, cq.Location(), copy_inputs=True)
-                              if len(signatures) != len(candidates) else topology._profile_wire(candidates, cq.Location()))
+                rebuilt, _ = topology._profile_wire(candidates, cq.Location(), copy_inputs=True)
             except ValueError:
                 return None
             if rebuilt.IsClosed() == sketch_data[1][0].IsClosed():
@@ -1057,7 +1058,7 @@ def _authored_edges(sketch_data, *, face_profile=False):
                     try:
                         face, _ = topology._profile_face(candidates, cq.Location(), copy_inputs=True)
                         expected, _ = topology.precise_planar_ellipses(cq.Face.makeFromWires(sketch_data[1][0].copy()))
-                        if (not face.isValid() or topology.area(face.cut(expected)) > EPS
+                        if (not face.isValid() or not expected.isValid() or topology.area(face.cut(expected)) > EPS
                                 or topology.area(expected.cut(face)) > EPS):
                             return None
                     except topology.NativePropertiesError:
@@ -1068,8 +1069,7 @@ def _authored_edges(sketch_data, *, face_profile=False):
     return None
 
 
-def _sweep_material_reference(shape):
-    # The original shared-profile sweep has duplicate membranes; STEP restores its actual material.
+def _step_material_reference(shape):
     stream, writer = io.BytesIO(), STEPControl_Writer()
     Interface_Static.SetIVal_s("write.surfacecurve.mode", 1)
     Interface_Static.SetIVal_s("write.precision.mode", 0)
@@ -1081,7 +1081,29 @@ def _sweep_material_reference(shape):
     stream.seek(0)
     if reader.ReadStream("sweep-material-mm", stream) != IFSelect_RetDone or reader.TransferRoots() != 1:
         raise ValueError("sweep material STEP read failed")
-    return _valid(cq.Shape.cast(reader.OneShape()), "sweep-material")
+    return cq.Shape.cast(reader.OneShape())
+
+
+def _sweep_material_reference(shape):
+    # The original shared-profile sweep has duplicate membranes; STEP restores its actual material.
+    return _valid(_step_material_reference(shape), "sweep-material")
+
+
+def _same_loft_material(shape, reference):
+    if abs(topology.volume(shape) - topology.volume(reference)) > 1e-8:
+        return False
+    for left, right in ((shape, reference), (reference, shape)):
+        arguments, tools = TopTools_ListOfShape(), TopTools_ListOfShape()
+        arguments.Append(left.wrapped)
+        tools.Append(right.wrapped)
+        operation = BRepAlgoAPI_Cut()
+        operation.SetArguments(arguments)
+        operation.SetTools(tools)
+        operation.SetNonDestructive(True)
+        operation.Build()
+        if not operation.IsDone() or topology.volume(cq.Shape.cast(operation.Shape())) > 1e-8:
+            return False
+    return True
 
 
 def _sheet_flange(p: dict, blank: dict, feature_id: str, source_origin) -> cq.Solid:
@@ -1450,7 +1472,7 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
         profile_wire = _profile_wire(profile, fid)
         path_wire = _profile_wire(path, fid, closed=False)
         path_entities = [entity for entity in path[3]["entities"] if not entity.get("construction")]
-        # shortcut: welded sweep sources cover the shared-arc section and two-LINE XZ path; extend after CAD/STEP acceptance.
+        # shortcut: welded sweep sources cover shared-arc and near-Z Circle sections; extend after CAD/STEP acceptance.
         if (len(path) > 4 and path[0]["plane"] == "XZ" and not path_wire.IsClosed()
                 and len(path_entities) == 2 and all(entity["type"] == "line" for entity in path_entities)):
             path_authors = {entity["entity_id"]: path[4][entity["entity_id"]] for entity in path_entities
@@ -1464,21 +1486,32 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
             if requires_weld:
                 legacy = _valid(cq.Solid.sweep(profile_wire.copy(), [], path_wire.copy(), True, False), fid)
                 profile_entities = [entity for entity in profile[3]["entities"] if not entity.get("construction")]
+                profile_types = Counter(entity["type"] for entity in profile_entities)
+                circle_profile = profile_types == {"circle": 1}
                 if (len(path_authors) == 2 and len(profile) > 4 and profile[0]["plane"] == "XY"
                         and profile[0].get("plane_frame") is None and path[0].get("plane_frame") is None
-                        and Counter(entity["type"] for entity in profile_entities) == {"line": 3, "arc": 3}
+                        and profile_types in ({"line": 3, "arc": 3}, {"circle": 1})
                         and all(entity["entity_id"] in profile[4] for entity in profile_entities)):
                     profile_authors = {entity["entity_id"]: profile[4][entity["entity_id"]] for entity in profile_entities}
                     generation = [feature.get("created_at"), profile[3].get("created_at"), path[3].get("created_at")]
                     if not all(isinstance(value, str) and value for value in generation):
                         return legacy
                     try:
-                        if len({_edge_topology_signature(edge)[0] for edge in profile_authors.values()}) != 5:
+                        if circle_profile:
+                            first, second = (path_authors[entity["entity_id"]] for entity in path_entities)
+                            start, joint = first.startPoint(), first.endPoint()
+                            gap, end = second.startPoint(), second.endPoint()
+                            if not (start.x == joint.x == end.x == start.y == 0
+                                    and start.z == joint.z == gap.z == end.z == 0
+                                    and gap.y == joint.y and 0 < joint.y < end.y and abs(gap.x) <= EPS):
+                                return legacy
+                        if len({_edge_topology_signature(edge)[0] for edge in profile_authors.values()}) != (1 if circle_profile else 5):
                             return legacy
                         if _authored_edges(profile, face_profile=True) is None:
                             return legacy
                         face, actual = topology._profile_face(profile_authors, cq.Location(), copy_inputs=True)
-                        if face.innerWires() or Counter(edge.geomType() for edge in actual.values()) != {"LINE": 3, "CIRCLE": 1}:
+                        if face.innerWires() or Counter(edge.geomType() for item in actual.values() for edge in item.Edges()) != (
+                                {"CIRCLE": 1} if circle_profile else {"LINE": 3, "CIRCLE": 1}):
                             return legacy
                         reference = _sweep_material_reference(legacy)
                         candidate = _valid(topology.sweep(
@@ -1486,7 +1519,8 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
                             path_authors, _plane_for_sketch(path[0], path[2]).location,
                             fid, p["profile_sketch_id"], p["path_sketch_id"], generation if any(generation) else None,
                             solver_path_wire=path[1][0]), fid)
-                        if topology.volume(candidate.cut(reference)) <= EPS and topology.volume(reference.cut(candidate)) <= EPS:
+                        if (topology.volume(candidate.cut(reference)) <= EPS and topology.volume(reference.cut(candidate)) <= EPS
+                                and (not circle_profile or abs(topology.volume(candidate) - topology.volume(legacy)) <= EPS)):
                             return candidate
                     except Exception as exc:
                         if isinstance(exc, topology.NativePropertiesError) or isinstance(exc.__cause__, topology.NativePropertiesError):
@@ -1511,8 +1545,8 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
         wires = [_profile_wire(section, fid) for section in sections]
         entities = [[entity for entity in section[3]["entities"] if not entity.get("construction")]
                     for section in sections]
-        # shortcut: welded loft sources cover two four-LINE sections; extend after independent history/material acceptance.
-        if (len(sections) == 2 and all(len(section) > 4 for section in sections)
+        # shortcut: welded loft sources cover four-LINE sections; other profiles need independent history/material acceptance.
+        if (len(sections) >= 2 and all(len(section) > 4 for section in sections)
                 and all(len(profile) == 4 and all(entity["type"] == "line" for entity in profile)
                         for profile in entities)):
             authors, requires_weld = [], []
@@ -1530,14 +1564,21 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
                     requires_weld.append(True)
             if any(requires_weld):
                 legacy = _valid(cq.Solid.makeLoft([wire.copy() for wire in wires], p["ruled"]), fid)
-                if all(requires_weld) and all(len(edges) == 4 for edges in authors):
+                finite_loft = len(sections) in (3, 4) and step_export.native_history_available()
+                if (len(sections) == 2 or finite_loft) and all(requires_weld) and all(len(edges) == 4 for edges in authors):
                     generation = [feature.get("created_at"), *[section[3].get("created_at") for section in sections]]
                     try:
                         welded = _valid(topology.loft(
                             authors, [_plane_for_sketch(section[0], section[2]).location for section in sections],
                             fid, p["section_sketch_ids"], p["ruled"], generation if any(generation) else None,
-                            solver_wires=[section[1][0] for section in sections], welded_profiles=[True, True]), fid)
-                        if topology.volume(welded.cut(legacy)) <= EPS and topology.volume(legacy.cut(welded)) <= EPS:
+                            solver_wires=[section[1][0] for section in sections], welded_profiles=[True] * len(sections)), fid)
+                        if finite_loft:
+                            step_export.native_plan(welded)
+                            if _same_loft_material(welded, legacy):
+                                welded._requires_finite_loft_step = True
+                                return welded
+                        elif (topology.volume(welded.cut(legacy)) <= EPS and topology.volume(legacy.cut(welded)) <= EPS
+                                and abs(topology.volume(welded) - topology.volume(legacy)) <= EPS):
                             return welded
                     except Exception as exc:
                         if isinstance(exc, topology.NativePropertiesError) or isinstance(exc.__cause__, topology.NativePropertiesError):
@@ -1600,13 +1641,32 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
                        for wire in wires]
             return _valid(cq.Compound.makeCompound(solids), fid, solids=len(solids))
         world_wire = _profile_wire(item, fid)
+        plane = _plane_for_sketch(item[0], item[2])
+        profile_edges = None
         try:
-            face, _ = topology.precise_planar_ellipses(cq.Face.makeFromWires(world_wire))
+            face, _ = topology.precise_planar_ellipses(cq.Face.makeFromWires(world_wire.copy()))
+            if not face.isValid():
+                profile_edges = _authored_edges(item, face_profile=True)
+                if profile_edges is None:
+                    raise ValueError("profile has no proven repair authors")
+                repaired, actual = topology._profile_face(profile_edges, plane.location)
+                if (not repaired.isValid() or repaired.innerWires()
+                        or not any(len(descendant.Edges()) > 1 for descendant in actual.values())):
+                    raise ValueError("profile has no valid native multisegment repair")
+                reference = _step_material_reference(face)
+                if (not reference.isValid() or reference.Solids() or not reference.Faces()
+                        or any(member.geomType() != "PLANE" for member in reference.Faces())):
+                    raise ValueError("profile has no valid planar STEP material reference")
+                removed, added = repaired.cut(reference), reference.cut(repaired)
+                if (not removed.isValid() or not added.isValid()
+                        or abs(topology.area(repaired) - topology.area(reference)) > EPS
+                        or topology.area(removed) > EPS or topology.area(added) > EPS):
+                    raise ValueError("profile repair changes STEP material")
+                face = repaired
             if not face.isValid() or topology.area(face) <= EPS:
                 raise ValueError("profile does not enclose a finite area")
         except Exception as exc:
             raise GeometryFailure(f"invalid_profile: {exc}", fid) from exc
-        plane = _plane_for_sketch(item[0], item[2])
         generation = [feature.get("created_at"), item[3].get("created_at")]
         if (kind in ("extrude", "cut") and len(item) > 4 and len(profile_entities) == 4
                 and all(entity["type"] == "line" for entity in profile_entities)
@@ -1631,7 +1691,8 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
                     pass
                 # Unknown construction history keeps the original valid solver material without sources.
                 return legacy
-        profile_edges = _authored_edges(item, face_profile=True)
+        if profile_edges is None:
+            profile_edges = _authored_edges(item, face_profile=True)
         if kind == "revolve":
             if p["axis"] == "x":
                 local_start, local_end = (0, p["axis_position"]), (1, p["axis_position"])
@@ -1807,6 +1868,22 @@ def _topology_coordinates(values) -> list[float]:
     return [0.0 if abs(value) < 5e-7 else round(float(value), 6) for value in values]
 
 
+def _topology_signature_coordinates(values) -> list[float]:
+    coordinates = _topology_coordinates(values)
+    for index, value in enumerate(values):
+        value = float(value)
+        scaled = value * 1_000_000
+        if not math.isfinite(scaled):
+            continue
+        envelope = math.ulp(value) * 1_000_000 + math.ulp(scaled) / 2
+        if envelope < 0.5:
+            half_bin = math.floor(scaled) + 0.5
+            # STEP can differ by one ULP at a six-decimal tie; actual Datum coordinates keep their policy.
+            if abs(scaled - half_bin) <= envelope:
+                coordinates[index] = round(half_bin) / 1_000_000 or 0.0
+    return coordinates
+
+
 def _topology_point(point) -> list[float]:
     return _topology_coordinates(point.toTuple())
 
@@ -1815,17 +1892,17 @@ def _edge_topology_signature(edge) -> tuple[str, dict]:
     length = float(edge.Length())
     try:
         # CadQuery's length mode expects a fraction of the edge's arc length.
-        samples = [_topology_point(edge.positionAt(ratio, mode="length"))
+        samples = [_topology_signature_coordinates(edge.positionAt(ratio, mode="length").toTuple())
                    for ratio in (0, 0.25, 0.5, 0.75, 1)]
     except Exception:
-        point = _topology_point(edge.Center())
+        point = _topology_signature_coordinates(edge.Center().toTuple())
         samples = [point, point, point, point, point]
     canonical = min(samples, list(reversed(samples)))
     bounds = _bbox(edge)
     descriptor = {
-        "geometry_type": edge.geomType(), "length_mm": round(length, 6),
+        "geometry_type": edge.geomType(), "length_mm": _topology_signature_coordinates([length])[0],
         "points": canonical,
-        "bbox": {key: _topology_coordinates(value) for key, value in bounds.items()},
+        "bbox": {key: _topology_signature_coordinates(value) for key, value in bounds.items()},
     }
     signature = json.dumps(descriptor, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return signature, descriptor
@@ -1841,7 +1918,7 @@ def _face_topology_signature(face) -> tuple[str, dict]:
     descriptor = {
         "geometry_type": face.geomType(), "area_mm2": round(float(properties.Mass()), 6),
         "point_mm": _topology_point(cq.Vector(properties.CentreOfMass())), "normal": normal,
-        "bbox": {key: _topology_coordinates(values) for key, values in bounds.items()},
+        "bbox": {key: _topology_signature_coordinates(values) for key, values in bounds.items()},
         "edges": sorted(_edge_topology_signature(edge)[0] for edge in face.Edges()),
     }
     signature = json.dumps(descriptor, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -2565,11 +2642,11 @@ def _fdm_unsupported_triangles(shape: cq.Shape, max_overhang_degrees: float | No
     return unsupported
 
 
-def _export(shape: cq.Shape, output_dir: Path, stl_shape: cq.Shape | None = None) -> None:
+def _export(shape: cq.Shape, output_dir: Path, stl_shape: cq.Shape | None = None, *, required_parts=()) -> None:
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cad-export-", dir=output_dir.parent) as temporary:
         folder = Path(temporary)
-        cq.exporters.export(shape, str(folder / "model.step"))
+        step_export.write_step(shape, folder / "model.step", required_parts=required_parts)
         mesh_shape = stl_shape if stl_shape is not None else shape
         if not mesh_shape.exportStl(str(folder / "model.stl"), tolerance=0.15, angularTolerance=0.15, relative=False):
             raise GeometryFailure("stl_export: OCCT writer failed")
@@ -2588,11 +2665,11 @@ def _export(shape: cq.Shape, output_dir: Path, stl_shape: cq.Shape | None = None
 
 
 def _export_cnc_part(shape: cq.Shape, output_dir: Path, design_version: int,
-                     definition_id: str, instance_id: str) -> dict:
+                     definition_id: str, instance_id: str, *, required_parts=()) -> dict:
     file_name = f"part-cnc-{instance_id}.step"
     with tempfile.TemporaryDirectory(prefix="cad-cnc-part-", dir=output_dir.parent) as temporary:
         path = Path(temporary) / file_name
-        cq.exporters.export(shape, str(path))
+        step_export.write_step(shape, path, required_parts=required_parts)
         content = path.read_bytes()
         if not content or len(content) > 50 * 1024 * 1024:
             raise GeometryFailure("cnc_part_export_limit: STEP is empty or exceeds 50 MiB", instance_id)
@@ -3142,7 +3219,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                     if feature["type"] == "cut" and isinstance(cutter, cq.Compound):
                         _require_each_cut_profile_intersects(body, cutter, active_id)
                     removed = body.intersect(cutter) if channel_group_id else None
-                    body = topology.boolean(body, cutter, "cut", feature_origins[active_id])
+                    body = topology.boolean(body, cutter, "cut", feature_origins[active_id],
+                                            preserve_support=getattr(shapes[root_id], "_requires_finite_loft_step", False))
                     if before - topology.volume(body) <= EPS:
                         raise GeometryFailure("invalid_cut: profile does not remove material", active_id)
                     if channel_group_id and removed is not None:
@@ -3405,6 +3483,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
             return result
 
         base_parts = []
+        required_step_sources = set()
         consumed_tools = {parameters[feature["feature_id"]]["tool_feature_id"]
                           for feature in features if feature["type"] == "boolean"}
         split_by_target = {parameters[feature["feature_id"]]["target_feature_id"]: feature
@@ -3417,10 +3496,16 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                                for feature in modifiers_by_root[root_id] if feature["type"] == "boolean")
             if root_id in consumed_tools:
                 continue
+            required_step = any(getattr(shapes.get(fid), "_requires_finite_loft_step", False)
+                                for fid in feature_ids)
+            if required_step:
+                required_step_sources.add(root_id)
             if root_id in split_by_target:
                 split_feature = split_by_target[root_id]
                 for index, solid in enumerate(_split_solids(bodies[root_id], split_feature["feature_id"])):
                     source_id = _split_part_id(split_feature["feature_id"], index)
+                    if required_step:
+                        required_step_sources.add(source_id)
                     base_parts.append((source_id, f"{split_feature.get('name', '拆分零件')} · {index + 1}",
                                        "manufactured", [split_feature["feature_id"]], topology.subset(solid, bodies[root_id])))
                 continue
@@ -3444,7 +3529,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
         instances_by_definition = {}
         for instance in instances:
             instances_by_definition.setdefault(instance["definition_id"], []).append(instance)
-        parts, part_shapes, physical_shapes = [], [], []
+        parts, part_shapes, physical_shapes, required_step_parts = [], [], [], []
         rendered_faces = 0
         for source_id, name, kind, feature_ids, source_shape in base_parts:
             definition = definition_by_source.get(source_id)
@@ -3481,6 +3566,10 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                         })
                 if part_kind in ("manufactured", "purchased"):
                     physical_shapes.append(placed)
+                    if (source_id in required_step_sources
+                            or any(getattr(shapes.get(fid), "_requires_finite_loft_step", False)
+                                   for fid in source_features)):
+                        required_step_parts.append(placed)
         for definition_id, source_shape in imported_bodies.items():
             definition = step_sources["definitions"][definition_id]
             part_kind = definition["kind"]
@@ -3498,6 +3587,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 part_shapes.append(placed)
                 if part_kind in ("manufactured", "purchased"):
                     physical_shapes.append(placed)
+                    if any(getattr(shapes.get(fid), "_requires_finite_loft_step", False) for fid in source_features):
+                        required_step_parts.append(placed)
         exact = cq.Compound.makeCompound(physical_shapes)
         expected_solids = sum(len(shape.Solids()) for shape in physical_shapes)
         exact = _valid(exact, "assembly", expected_solids)
@@ -3509,7 +3600,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 raise GeometryFailure("static_mesh_source_missing: select a current manufactured instance", mesh_instance_id)
             source_shape = part_shapes[selected]
             static_step = Path(output_dir) / "static-part.step"
-            cq.exporters.export(source_shape, str(static_step))
+            step_export.write_step(source_shape, static_step,
+                                   required_parts=[source_shape] if source_shape in required_step_parts else [])
             if static_step.stat().st_size > 100 * 1024 * 1024:
                 raise GeometryFailure("static_mesh_source_limit: selected STEP part exceeds 100 MiB", mesh_instance_id)
             restored = cq.importers.importStep(str(static_step)).val()
@@ -3551,7 +3643,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
             fdm_print = {"design_version": project["current_version"], "orientation": orientation,
                          "build_bbox": _bbox(stl_shape), "support_required": None if unsupported is None else unsupported > 0,
                          "unsupported_triangle_count": unsupported}
-        _export(exact, Path(output_dir), stl_shape=stl_shape)
+        _export(exact, Path(output_dir), stl_shape=stl_shape, required_parts=required_step_parts)
         manufacturing_settings = {item["definition_id"]: item.get("manufacturing")
                                   for item in project.get("part_definitions", [])}
         instance_definitions = {item["instance_id"]: item["definition_id"]
@@ -3582,7 +3674,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
             if part["kind"] != "manufactured" or not isinstance(manufacturing, dict) or manufacturing.get("process") != "cnc":
                 continue
             exported = _export_cnc_part(part_shape, Path(output_dir), project["current_version"],
-                                        definition_id, instance_id)
+                                        definition_id, instance_id,
+                                        required_parts=[part_shape] if part_shape in required_step_parts else [])
             total_part_export_bytes += exported["size"]
             if total_part_export_bytes > 100 * 1024 * 1024:
                 raise GeometryFailure("part_export_limit: project per-part CAD exports exceed 100 MiB", instance_id)

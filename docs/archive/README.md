@@ -1,9 +1,12 @@
 # 历史文档归档
 
-整理日期：2026-11-08（Asia/Shanghai）。这些内容保留用于追溯，不再作为日常开发的默认上下文；继续开发见 [现行文档索引](../README.md) 和 [当前计划](../development-plan.md)。归档只搬移原记录并调整相对链接，不把失败改为通过，不更改原验证日期，也不取消未完成任务。
+整理日期：2026-11-11（Asia/Shanghai）。这些内容保留用于追溯，不再作为日常开发的默认上下文；继续开发见 [现行文档索引](../README.md) 和 [当前计划](../development-plan.md)。归档只搬移原记录并调整相对链接，不把失败改为通过，不更改原验证日期，也不取消未完成任务。
 
 | 归档 | 原位置与内容 |
 | --- | --- |
+| [PCurve保留原Q路线前交接](development-handoff-before-pcurve-preservation-20261111.md) | 归档11月10日原计划顶部，保完整旧失败与当时下一步；11月11日新默认保存候选见现行计划 |
+| [Circle焊接sweep接入前交接](development-handoff-before-circle-weld-production-20261110.md) | 2026-11-10原计划顶部、loft/圆sweep失败与消费者范围，保原日期和证据；当前有限来源见现行计划 |
+| [原生历史接入前交接](development-handoff-before-native-history-20261110.md) | 2026-11-10原计划当前接续、P9.3/P9.5完整旧进度和内部节点；保留原日期、失败及证据，现行清单在当前计划 |
 | [开发接续与早期完成日志](development-history.md) | development-plan.md 的历次接续和原第5节详细工作日志；完整任务清单仍在现行计划 |
 | [基础平台与工程图逐轮验证](validation-foundation.md) | validation.md 开头至 P7.4 阶段收尾前；含早期平台、CAD、工艺、仿真、逐轮绘图与原先前置的10月29日补记 |
 | [工程交付、部署与 P8 验证](validation-delivery.md) | P7.4 收尾、JSON/BOM、部署、CI、可靠性与后续基础功能，至2026-10-30；保留 P8.1 独立卷阻塞 |
@@ -54,3 +57,17 @@
 
 - [2026-11-08异常保护前接续原文](development-handoff-p95-normalized-properties-20261108.md)：原计划顶部完整交接，保当时待验及原证据。
 - [2026-11-08性质与typed候选原验证](validation-p95-properties-typed-handoff-20261108.md)：scalar性能、fresh STEP、异常保护前待办及原始失败记录。
+
+- [2026-11-10解析接续前原交接](development-handoff-ellipse-before-analytic-20261110.md)：原计划顶部完整记录，保留原始未完成项、运行状态及下一步时点。
+- [11月8–10日性质回归、技能与增量CI原验证](validation-properties-skills-ci-20261108-10.md)：原验证全文，保留943pass/26fail、05暂停、06不完整、最终969pass及技能/选择器原命令与失败；最新typed诊断仍在现行验证。
+- [2026-11-10 P9.3并行补缺前原交接](development-handoff-before-p93-gaps-20261110.md)：原解析交线/精确cliparc与近圆积分接续；保留当时失败、未验范围、命令及证据路径。
+
+- [2026-11-10多段修面正式接入前接续](development-handoff-before-multisegment-production-20261110.md)：原始Face/Solid invalid、生产单Edge及材料待验等当时状态与完整证据；当前状态见[开发计划](../development-plan.md)。
+
+- [通用writer前接续（2026-11-11）](development-handoff-before-generic-writer-20261111.md)：保留 initial PCurve 原失败、分项补证与当时未完成范围。
+
+- [平滑writer生产接入前接续（2026-11-12归档）](development-handoff-before-smooth-production-20261112.md)：保留11月11日原接续与失败；当前状态见开发计划。
+- [P9.3原验证流水（2026-11-10–11）](validation-p93-20261110-11.md)：原生Vertex、多段修面、Circle来源/消费者与typed writer的原日期、失败和证据。
+
+- [P9.3最终验收前接续（2026-11-12）](development-handoff-before-p93-final-20261112.md)：保留当时world literal、公共精确Q与browser待验状态及原A/B条目。
+- [P9.3逐轮验证（2026-11-12）](validation-p93-20261112.md)：保留生产保存、公共链、writer/reader修复的原日期、全部失败和命令；最终状态见当前计划。

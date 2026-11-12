@@ -2,11 +2,25 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      full:
+        description: Run every validation suite
+        type: boolean
+        default: false
+      base:
+        description: Git revision to compare for affected checks
+        type: string
+        default: HEAD^
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   changes:
@@ -19,7 +33,11 @@ jobs:
       backend_pdf: ${{ steps.select.outputs.backend_pdf }}
       solver: ${{ steps.select.outputs.solver }}
       frontend: ${{ steps.select.outputs.frontend }}
+      frontend_full: ${{ steps.select.outputs.frontend_full }}
+      frontend_files: ${{ steps.select.outputs.frontend_files }}
       browser: ${{ steps.select.outputs.browser }}
+      browser_full: ${{ steps.select.outputs.browser_full }}
+      browser_tests: ${{ steps.select.outputs.browser_tests }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +47,10 @@ jobs:
           python-version: "3.12"
       - name: Test change selection
         run: python -m unittest scripts.test_ci_changed_tests -v
+      - name: Check local shell entrypoints
+        run: |
+          sh -n scripts/test-backend.sh
+          sh -n scripts/dev.sh
       - id: select
         name: Select affected checks
         env:
@@ -37,6 +59,8 @@ jobs:
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           GITHUB_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          GITHUB_FULL_VALIDATION: ${{ inputs.full || 'false' }}
+          GITHUB_DIFF_BASE: ${{ inputs.base || '' }}
         run: python scripts/ci_changed_tests.py --github-output "$GITHUB_OUTPUT"
 
   test:
@@ -47,6 +71,10 @@ jobs:
     env:
       BACKEND_FULL: ${{ needs.changes.outputs.backend_full }}
       BACKEND_TESTS: ${{ needs.changes.outputs.backend_tests }}
+      FRONTEND_FULL: ${{ needs.changes.outputs.frontend_full }}
+      FRONTEND_FILES: ${{ needs.changes.outputs.frontend_files }}
+      BROWSER_FULL: ${{ needs.changes.outputs.browser_full }}
+      BROWSER_TESTS: ${{ needs.changes.outputs.browser_tests }}
     steps:
       - name: Require successful change detection
         if: always() && needs.changes.result != 'success'
@@ -73,15 +101,19 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install -r backend/requirements.lock
+      - name: Build fixed native topology history
+        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.browser == 'true'
+        run: make native-topology-history
       - name: Install frontend dependencies
         if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.browser == 'true'
         run: npm ci --no-audit --no-fund --prefix frontend
       - name: Run backend tests
         if: needs.changes.outputs.backend == 'true'
         run: |
-          if [[ "$BACKEND_FULL" == "true" || -z "$BACKEND_TESTS" ]]; then
+          if [[ "$BACKEND_FULL" == "true" ]]; then
             sh scripts/test-backend.sh -q --tb=short
           else
+            test -n "$BACKEND_TESTS"
             IFS=',' read -r -a test_targets <<< "$BACKEND_TESTS"
             sh scripts/test-backend.sh -q --tb=short "${test_targets[@]}"
           fi
@@ -91,7 +123,14 @@ jobs:
       - name: Run frontend tests
         if: needs.changes.outputs.frontend == 'true'
         working-directory: frontend
-        run: npm test -- --run
+        run: |
+          if [[ "$FRONTEND_FULL" == "true" ]]; then
+            npm test -- --run
+          else
+            test -n "$FRONTEND_FILES"
+            IFS=',' read -r -a source_files <<< "$FRONTEND_FILES"
+            npx vitest related --run --passWithNoTests "${source_files[@]}"
+          fi
       - name: Build frontend
         if: needs.changes.outputs.frontend == 'true'
         working-directory: frontend
@@ -99,10 +138,17 @@ jobs:
       - name: Install Chromium for browser smoke
         if: needs.changes.outputs.browser == 'true'
         run: cd frontend && npx playwright install --with-deps chromium
-      - name: Run browser critical flow
+      - name: Run affected browser flows
         if: needs.changes.outputs.browser == 'true'
         working-directory: frontend
-        run: npm run test:e2e
+        run: |
+          if [[ "$BROWSER_FULL" == "true" ]]; then
+            npm run test:e2e
+          else
+            test -n "$BROWSER_TESTS"
+            IFS=',' read -r -a browser_tests <<< "$BROWSER_TESTS"
+            npm run test:e2e -- "${browser_tests[@]}"
+          fi
       - name: No code tests required
         if: >-
           success() &&
