@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { bindingKey, bindingTargetExists, namedParameterUnits, reservedParameterNames } from "./namedParameters";
 import { validateArcSupport } from "./sketchArc";
 import { manufacturingSettingsSchema, sheetMetalBendDataSchema } from "./materials";
 import { materialSourceSchema } from "./materials";
@@ -100,10 +101,14 @@ export const featureSchema = z.object({
   depends_on: z.array(z.string()),
   target_definition_id: z.string().nullable().default(null),
   topology_origin: topologyOriginSchema.nullable().optional(),
+  suppressed: z.boolean().default(false),
   status: z.string(),
   diagnostics: z.array(z.string()).default([]),
   created_at: z.string(),
   modified_at: z.string(),
+}).superRefine((feature, ctx) => {
+  if (feature.suppressed !== (feature.status === "suppressed"))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["status"], message: "特征抑制状态必须一致" });
 });
 export type Feature = z.infer<typeof featureSchema>;
 export const checkSchema = z.object({
@@ -713,6 +718,7 @@ const brepDatumSourceSchema = z.object({
   reference_id: z.string().regex(/^brep_[a-f0-9]{64}$/),
   fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   design_version: z.number().int().positive(),
+  topology_origin: topologyOriginSchema.nullable().default(null),
   source_key: z.string().regex(/^topo_[a-f0-9]{64}$/).nullable().optional(),
   source_plane: z.object({
     normal: z.tuple([number, number, number]).refine((value) => Math.abs(Math.hypot(...value) - 1) <= 1e-8,
@@ -723,6 +729,8 @@ const brepDatumSourceSchema = z.object({
   point_role: z.enum(["endpoint", "center"]).nullable().optional(),
   endpoint_source_key: z.string().regex(/^topo_[a-f0-9]{64}$/).nullable().optional(),
 }).strict().superRefine((source, ctx) => {
+  if (source.topology_origin && source.topology_origin.design_version !== source.design_version)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["topology_origin"], message: "基准来源版本必须与导入来源审计一致" });
   if (source.kind === "edge" ? !source.point_role
     || (source.point_role === "endpoint" ? !source.endpoint_source_key : source.endpoint_source_key != null)
     : source.point_role != null || source.endpoint_source_key != null)
@@ -965,6 +973,65 @@ export const drawingApprovalSchema = z.object({
   scope: z.literal("design_review"), drawing_sha256: z.string().regex(/^[0-9a-f]{64}$/),
   step_sha256: z.string().regex(/^[0-9a-f]{64}$/), tolerance_mm: number.positive().max(100).nullable(),
 }).strict();
+export const namedParameterSchema = z.object({
+  name: z.string().min(1).max(64).regex(/^[A-Za-z_][A-Za-z0-9_]*$/)
+    .refine((name) => name.trim() === name && !reservedParameterNames.has(name) && !name.startsWith("_dimension_"), "参数名称无效或与保留名称冲突"),
+  expression: z.string().min(1).max(512).refine((value) => value.trim().length > 0, "表达式不能为空"),
+  unit: z.enum(namedParameterUnits), value: number.nullable().default(null),
+}).strict();
+export type NamedParameter = z.infer<typeof namedParameterSchema>;
+export const parameterBindingSchema = z.object({
+  target: z.enum(["feature", "sketch_constraint"]), target_id: identifier, field: identifier,
+  expression: z.string().min(1).max(512).refine((value) => value.trim().length > 0, "表达式不能为空"),
+}).strict();
+export type ParameterBinding = z.infer<typeof parameterBindingSchema>;
+export const namedParameterArgumentsSchema = z.object({
+  parameters: z.array(namedParameterSchema).max(100), bindings: z.array(parameterBindingSchema).max(200),
+}).strict().superRefine((args, ctx) => {
+  const names = new Set<string>(), targets = new Set<string>();
+  args.parameters.forEach((parameter, index) => {
+    if (names.has(parameter.name)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["parameters", index, "name"], message: "参数名称重复" });
+    names.add(parameter.name);
+  });
+  args.bindings.forEach((binding, index) => {
+    const key = bindingKey(binding);
+    if (targets.has(key)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["bindings", index], message: "尺寸绑定重复" });
+    targets.add(key);
+  });
+});
+type FeatureHistory = { features: Feature[]; rollback_before_feature_id?: string | null };
+export function activeFeatures(project: FeatureHistory): Feature[] {
+  const anchor = project.rollback_before_feature_id;
+  const end = anchor == null ? project.features.length : project.features.findIndex((feature) => feature.feature_id === anchor);
+  return project.features.slice(0, Math.max(0, end)).filter((feature) => !feature.suppressed);
+}
+export function evaluationSketchIds(project: FeatureHistory & { sketches: Sketch[] }): Set<string> {
+  if (project.rollback_before_feature_id == null) return new Set(project.sketches.map((sketch) => sketch.sketch_id));
+  const ids = new Set<string>();
+  for (const feature of activeFeatures(project)) {
+    for (const key of ["sketch_id", "profile_sketch_id", "path_sketch_id"])
+      if (typeof feature.parameters[key] === "string") ids.add(feature.parameters[key]);
+    const sections = feature.parameters.section_sketch_ids;
+    if (Array.isArray(sections)) sections.forEach((id) => ids.add(id));
+  }
+  for (const sketch of project.sketches)
+    if (!sketch.datum_id && !sketch.datum_definition_id && !sketch.constraints.some(isModelDerivedConstraint)) ids.add(sketch.sketch_id);
+  return ids;
+}
+export function inactiveDefinitionIds(project: FeatureHistory & { part_definitions: PartDefinition[] }): Set<string> {
+  const features = new Map(project.features.map((feature) => [feature.feature_id, feature]));
+  const active = activeFeatures(project), activeIds = new Set(active.map((feature) => feature.feature_id));
+  const consumed = new Set(active.flatMap((feature) => feature.type === "boolean"
+    ? [feature.parameters.tool_feature_id, ...(feature.parameters.operation === "split" ? [feature.parameters.target_feature_id] : [])] : []));
+  return new Set(project.part_definitions.filter((definition) => {
+    const root = definition.source_part_id ? features.get(definition.source_part_id) : undefined;
+    const inactive = root ? !activeIds.has(root.feature_id) : definition.source_feature_ids.some((id) => {
+      const feature = features.get(id);
+      return feature?.type === "boolean" && feature.parameters.operation === "split" && !activeIds.has(id);
+    });
+    return inactive || (definition.source_part_id !== null && consumed.has(definition.source_part_id));
+  }).map((definition) => definition.definition_id));
+}
 export const projectSchema = z
   .object({
     schema_version: z.literal("1.0"),
@@ -989,7 +1056,10 @@ export const projectSchema = z
         }),
     }).strict(),
     features: z.array(featureSchema),
+    rollback_before_feature_id: identifier.nullable().default(null),
     sketches: z.array(sketchSchema).default([]),
+    named_parameters: z.array(namedParameterSchema).max(100).default([]),
+    parameter_bindings: z.array(parameterBindingSchema).max(200).default([]),
     part_definitions: z.array(partDefinitionSchema).max(1000).default([]),
     instances: z.array(partInstanceSchema).max(128).default([]),
     joints: z.array(jointSchema).max(1000).default([]),
@@ -1005,10 +1075,27 @@ export const projectSchema = z
     ai_paused: z.boolean().default(false),
   })
   .superRefine((project, ctx) => {
+    const active = activeFeatures(project), activeIds = new Set(active.map((feature) => feature.feature_id));
+    const evaluatedSketchIds = evaluationSketchIds(project);
+    const inactive = inactiveDefinitionIds(project);
+    if (project.rollback_before_feature_id !== null && !project.features.some((feature) => feature.feature_id === project.rollback_before_feature_id))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["rollback_before_feature_id"], message: "回滚位置必须引用现有特征" });
+    if (project.geometry && (new Set(project.geometry.sketch_reports.map((report) => report.sketch_id)).size !== project.geometry.sketch_reports.length
+      || project.geometry.sketch_reports.length !== evaluatedSketchIds.size
+      || project.geometry.sketch_reports.some((report) => !evaluatedSketchIds.has(report.sketch_id))))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["geometry", "sketch_reports"], message: "草图求解报告必须完整匹配本版有效草图" });
+    const named = namedParameterArgumentsSchema.safeParse({ parameters: project.named_parameters, bindings: project.parameter_bindings });
+    if (!named.success) named.error.issues.forEach((issue) => ctx.addIssue({ ...issue,
+      path: [issue.path[0] === "parameters" ? "named_parameters" : "parameter_bindings", ...issue.path.slice(1)] }));
+    project.parameter_bindings.forEach((binding, index) => {
+      if (!bindingTargetExists(project, binding)) ctx.addIssue({ code: z.ZodIssueCode.custom,
+        path: ["parameter_bindings", index], message: "尺寸绑定目标不存在或不可驱动" });
+    });
     if (project.geometry && (project.geometry.sketch_reports.some((report) => {
       const sketch = project.sketches.find((item) => item.sketch_id === report.sketch_id);
       return report.reference_dimensions.length > 0 && (!sketch || !referenceDimensionsMatch(sketch, report));
     }) || project.sketches.some((sketch) => {
+      if (!evaluatedSketchIds.has(sketch.sketch_id)) return false;
       if (!sketch.constraints.some((item) => !item.driving)) return false;
       const reports = project.geometry!.sketch_reports.filter((item) => item.sketch_id === sketch.sketch_id);
       return reports.length !== 1 || !referenceDimensionsMatch(sketch, reports[0]);
@@ -1037,7 +1124,7 @@ export const projectSchema = z
         const instance = project.instances.find((item) => item.instance_id === output.instance_id);
         const definition = project.part_definitions.find((item) => item.definition_id === output.definition_id);
         return output.design_version !== project.current_version || !instance || instance.definition_id !== output.definition_id
-          || !definition || definition.kind !== "manufactured" || definition.manufacturing?.process !== "fdm";
+          || !definition || inactive.has(definition.definition_id) || definition.kind !== "manufactured" || definition.manufacturing?.process !== "fdm";
       }))
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["geometry", "part_fdm_exports"], message: "FDM 零件文件必须绑定当前制造实例与修订" });
     const partCncExports = project.geometry?.part_cnc_exports ?? [];
@@ -1046,7 +1133,7 @@ export const projectSchema = z
         const instance = project.instances.find((item) => item.instance_id === output.instance_id);
         const definition = project.part_definitions.find((item) => item.definition_id === output.definition_id);
         return output.design_version !== project.current_version || !instance || instance.definition_id !== output.definition_id
-          || !definition || definition.kind !== "manufactured" || definition.manufacturing?.process !== "cnc";
+          || !definition || inactive.has(definition.definition_id) || definition.kind !== "manufactured" || definition.manufacturing?.process !== "cnc";
       }))
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["geometry", "part_cnc_exports"], message: "CNC 零件文件必须绑定当前制造实例与修订" });
     const partSheetExports = project.geometry?.part_sheet_exports ?? [];
@@ -1055,7 +1142,7 @@ export const projectSchema = z
         const instance = project.instances.find((item) => item.instance_id === output.instance_id);
         const definition = project.part_definitions.find((item) => item.definition_id === output.definition_id);
         return output.design_version !== project.current_version || !instance || instance.definition_id !== output.definition_id
-          || !definition || definition.kind !== "manufactured" || definition.manufacturing?.process !== "sheet_metal";
+          || !definition || inactive.has(definition.definition_id) || definition.kind !== "manufactured" || definition.manufacturing?.process !== "sheet_metal";
       }))
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["geometry", "part_sheet_exports"], message: "钣金零件输出必须绑定当前制造实例与修订" });
     if (
@@ -1071,6 +1158,8 @@ export const projectSchema = z
     const ids = project.features.map((f) => f.feature_id);
     if (new Set(ids).size !== ids.length)
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "重复的特征标识" });
+    if (project.rollback_before_feature_id !== null && project.geometry?.feature_bounds.some((bounds) => ids.includes(bounds.feature_id) && !activeIds.has(bounds.feature_id)))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["geometry", "feature_bounds"], message: "特征范围不能包含未参与本版构建的特征" });
     const annotationTargets = project.drawing_annotations.map((item) =>
       JSON.stringify([item.brep_reference_id ? "brep" : item.feature_id ? "feature" : "sketch",
         item.brep_part_id ?? item.feature_id ?? item.sketch_id,
@@ -1189,13 +1278,24 @@ export const projectSchema = z
     if (definitions.size !== project.part_definitions.length ||
         new Set(project.part_definitions.flatMap((part) => part.source_part_id ? [part.source_part_id] : [])).size !== project.part_definitions.filter((part) => part.source_part_id).length)
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "零件定义标识或 CAD 来源重复" });
+    const evaluationDatums = new Set(project.sketches.filter((sketch) => evaluatedSketchIds.has(sketch.sketch_id) && sketch.datum_id)
+      .map((sketch) => `${sketch.datum_definition_id}:${sketch.datum_id}`));
+    for (const feature of active) {
+      const definition = project.part_definitions.find((part) => part.source_part_id
+        && (part.source_part_id === feature.feature_id || feature.depends_on.includes(part.source_part_id)));
+      for (const key of feature.type === "draft" ? ["axis_datum_id", "neutral_plane_datum_id"] : feature.type === "pattern" ? ["datum_id"] : [])
+        if (definition && typeof feature.parameters[key] === "string") evaluationDatums.add(`${definition.definition_id}:${feature.parameters[key]}`);
+    }
     for (const definition of project.part_definitions) for (const datum of definition.datums) {
       const source = datum.topology_source;
       if (!source || datum.status !== "valid") continue;
+      if (source.topology_origin?.project_id === project.id)
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["part_definitions"], message: "导入基准来源不能声明当前项目为外部来源" });
+      if (project.rollback_before_feature_id !== null && !evaluationDatums.has(`${definition.definition_id}:${datum.datum_id}`)) continue;
       const instance = project.instances.find((item) => item.instance_id === source.part_id);
       const part = project.geometry?.parts.find((item) => item.part_id === source.part_id);
       const reference = part?.topology_refs.find((item) => item.reference_id === source.reference_id);
-      if (instance?.definition_id !== definition.definition_id || source.design_version !== project.current_version
+      if (instance?.definition_id !== definition.definition_id || source.topology_origin !== null || source.design_version !== project.current_version
         || project.geometry?.design_version !== project.current_version || reference?.kind !== source.kind
         || (source.kind === "face" && reference.geometry_type !== "PLANE")
         || (source.kind === "edge" && (!source.source_key || reference.derived_points.filter((derived) =>
@@ -1267,7 +1367,7 @@ export const projectSchema = z
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["features"], message: `选定${label}必须属于目标零件和有效来源修订` });
         continue;
       }
-      if (!origin && designVersion === project.current_version) {
+      if (!origin && designVersion === project.current_version && activeIds.has(feature.feature_id)) {
         const reference = project.geometry?.parts.find((part) => part.part_id === partId)
           ?.topology_refs.find((item) => item.reference_id === referenceId);
         if (project.geometry?.design_version !== project.current_version || reference?.kind !== kind
@@ -1371,7 +1471,8 @@ export const projectSchema = z
     if (project.geometry && project.part_definitions.length) {
       const expected = project.instances.filter((instance) => {
         const definition = definitions.get(instance.definition_id);
-        return definition !== undefined && (definition.source_part_id !== null || definition.source_has_geometry);
+        return definition !== undefined && !inactive.has(instance.definition_id)
+          && (definition.source_part_id !== null || definition.source_has_geometry);
       }).map((instance) => instance.instance_id);
       const actual = project.geometry.parts.map((part) => part.part_id);
       if (new Set(actual).size !== actual.length || new Set(expected).size !== expected.length ||

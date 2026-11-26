@@ -14,7 +14,7 @@ function vertexProject() {
     source_has_geometry: false, manufacturing: null, datums: [{ datum_id: "corner", name: "角点", kind: "point",
       pose: { translation_mm: [21, 17, 8], rotation_xyzw: [0, 0, Math.SQRT1_2, Math.SQRT1_2] },
       topology_source: { kind: "vertex", part_id: part.part_id, reference_id: reference.reference_id,
-        fingerprint: reference.fingerprint, design_version: 1, source_key: reference.source_keys[0], source_point_mm: reference.point_mm },
+        fingerprint: reference.fingerprint, design_version: 1, topology_origin: null, source_key: reference.source_keys[0], source_point_mm: reference.point_mm },
       status: "valid", invalid_reason: null }] }];
   project.instances = [{ instance_id: part.part_id, definition_id: "body", name: "零件实例",
     pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: null }];

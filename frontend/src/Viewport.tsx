@@ -49,6 +49,7 @@ export default function Viewport({
     connected = useDesign((s) => s.connected);
   const staticField = useDesign((s) => s.staticField), staticRun = useDesign((s) => s.staticAnalysisRun);
   const geometry = preview?.geometry ?? project?.geometry;
+  const rollbackEmpty = !preview && !!project && project.rollback_before_feature_id !== null && !geometry;
   const features = preview?.features ?? project?.features;
   const selected = preview ? null : selectedId?.startsWith("instance:") ? selectedId.slice(9) : selectedId,
     hidden = preview ? emptyIds : hiddenIds;
@@ -593,7 +594,7 @@ export default function Viewport({
         <span
           className={geometry?.exact.valid ? "status-dot" : "status-dot idle"}
         />
-        {geometry?.exact.valid ? "精确 B-rep · 内核已验证" : "等待精确几何"}
+        {geometry?.exact.valid ? "精确 B-rep · 内核已验证" : rollbackEmpty ? "此位置没有几何" : "等待精确几何"}
       </div>
       {topologySelectionMode && !preview && (
         <div className="topology-selection-panel" role="status" aria-live="polite">
@@ -641,7 +642,7 @@ export default function Viewport({
           <div className="empty-symbol">
             <Box size={42} />
           </div>
-          <button
+          {(!rollbackEmpty || !connected) && <button
             className="primary"
             onClick={() =>
               connected
@@ -651,7 +652,7 @@ export default function Viewport({
           >
             {connected ? <Plus size={15} /> : <RotateCcw size={15} />}{" "}
             {connected ? "创建结构项目" : "连接本机服务"}
-          </button>
+          </button>}
         </div>
       )}
       {failure && (

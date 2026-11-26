@@ -1,4 +1,4 @@
-"""Welded loft identities follow actual section history without changing solver material."""
+"""Welded lofts adopt only material-qualified sources and preserve rejected legacy material."""
 
 import json
 
@@ -9,8 +9,8 @@ from OCP.BRepOffsetAPI import BRepOffsetAPI_ThruSections
 from OCP.TopExp import TopExp
 from OCP.TopLoc import TopLoc_Location
 
-from app import topology
-from app.cad import _edge_topology_signature, _face_topology_signature, _make_feature, _plane_for_sketch
+from app import step_export, topology
+from app.cad import EPS, _edge_topology_signature, _face_topology_signature, _make_feature, _plane_for_sketch
 from test_coincident_sketch_topology import SHELL, assert_same_solid
 from test_solver_weld_topology import weld_item
 
@@ -114,29 +114,67 @@ def test_actual_two_welded_sections_keep_all_vertex_contributors_and_generated_t
     (tmp_path / "vertex-history.json").write_text(json.dumps(records, indent=2) + "\n")
 
 
-@pytest.mark.parametrize("ruled", [False, True])
-@pytest.mark.parametrize("dimensions", [
-    (10, 8, 10, 8, 8, "XY", (0, 0, 0), False),
-    (12, 9, 12, 9, 11, "XY", (3, -4, 5), True),
-    (10, 8, 6, 5, 8, "XY", (0, 0, 0), True),
-    (10, 8, 6, 5, -8, "XZ", (11, -6, 4), False),
-    (12, 9, 7, 5, 9, "YZ", (-3, 4, 9), True),
-])
-def test_weld_loft_product_sources_material_step_and_inputs_follow_world_variants(ruled, dimensions, tmp_path):
+@pytest.mark.parametrize("ruled", [False, True], ids=["smooth", "ruled"])
+@pytest.mark.parametrize("dimensions,qualified_sources", [
+    ((10, 8, 10, 8, 8, "XY", (0, 0, 0), False), True),
+    ((12, 9, 12, 9, 11, "XY", (3, -4, 5), True), True),
+    ((10, 8, 6, 5, 8, "XY", (0, 0, 0), True), False),
+    ((10, 8, 6, 5, -8, "XZ", (11, -6, 4), False), False),
+    ((12, 9, 7, 5, 9, "YZ", (-3, 4, 9), True), False),
+], ids=["equal-xy-qualified", "equal-shifted-xy-qualified", "tapered-xy-scalar-rejected",
+        "tapered-reverse-xz-scalar-rejected", "tapered-yz-scalar-rejected"])
+def test_weld_loft_world_variants_only_adopt_material_qualified_sources(ruled, dimensions, qualified_sources, tmp_path):
     items = sections(*dimensions)
     before = input_snapshot(items)
     expected = legacy(items, ruled)
     shape = product(items, ruled)
+    candidate_material = None
+    if not qualified_sources:
+        candidate = topology.loft([item[4] for item in items],
+                                  [_plane_for_sketch(item[0], item[2]).location for item in items],
+                                  "weld-loft", ["bottom", "top"], ruled,
+                                  ["feature-stamp", "bottom-stamp", "top-stamp"],
+                                  solver_wires=[item[1][0] for item in items], welded_profiles=[True, True])
+        assert candidate.isValid() and len(candidate.Solids()) == 1
+        assert_cap_sources(candidate)
+        candidate_material = {
+            "scalar_difference_mm3": abs(topology.volume(candidate) - topology.volume(expected)),
+            "extra_mm3": topology.volume(candidate.cut(expected)),
+            "missing_mm3": topology.volume(expected.cut(candidate)),
+        }
+        assert candidate_material["scalar_difference_mm3"] > EPS
+        assert candidate_material["extra_mm3"] <= EPS
+        assert candidate_material["missing_mm3"] <= EPS
+        assert not topology.entries(shape)
+        for member in [*shape.Faces(), *shape.Edges(), *shape.Vertices()]:
+            assert topology.describe(shape, member) == {"source_keys": [], "source_status": "untracked"}
+        for section, role in (("bottom", "start"), ("top", "end")):
+            key = topology.source_key("loft", "weld-loft", section,
+                                      ["feature-stamp", f"{section}-stamp"], "cap", role)
+            assert topology.resolve(shape, "face", key) == ("missing", None)
     path = tmp_path / "product.step"
-    assert_same_solid(shape, expected, path)
-    assert input_snapshot(items) == before
+    assert shape.isValid() and len(shape.Solids()) == 1
+    assert expected.isValid() and len(expected.Solids()) == 1
+    assert shape.Volume() == pytest.approx(expected.Volume(), rel=1e-7)
+    assert shape.cut(expected).Volume() < 1e-6
+    assert expected.cut(shape).Volume() < 1e-6
+    step_export.write_step(shape, path)
     restored = cq.importers.importStep(str(path)).val()
+    assert restored.isValid() and len(restored.Solids()) == 1
+    assert restored.Volume() == pytest.approx(shape.Volume(), rel=1e-7)
+    assert restored.cut(expected).Volume() < 1e-5
+    assert expected.cut(restored).Volume() < 1e-5
+    assert input_snapshot(items) == before
     (tmp_path / "material.json").write_text(json.dumps({
         "valid": shape.isValid(), "solids": len(shape.Solids()), "volume_mm3": shape.Volume(),
         "extra_mm3": shape.cut(expected).Volume(), "missing_mm3": expected.cut(shape).Volume(),
-        "inputs_unchanged": True,
+        "inputs_unchanged": True, "qualified_sources": qualified_sources,
+        "rejected_candidate_material": candidate_material,
     }, indent=2) + "\n")
-    assert_cap_sources(shape, restored=restored)
+    if qualified_sources:
+        assert_cap_sources(shape, restored=restored)
+    else:
+        assert not topology.entries(shape)
 
 
 @pytest.mark.parametrize("ruled", [False, True])

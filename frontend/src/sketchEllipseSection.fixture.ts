@@ -28,7 +28,7 @@ export function ellipseSectionProject(linked?: Sketch) {
   const datum = project.part_definitions[0].datums[0];
   datum.pose.translation_mm = [0, 0, 4];
   datum.pose.rotation_xyzw = [Math.sin(Math.PI / 18), 0, 0, Math.cos(Math.PI / 18)];
-  if (linked) project.sketches.push(structuredClone(linked));
+  if (linked) { project.sketches.push(structuredClone(linked)); project.geometry!.sketch_reports.push(ellipseSectionPreview(linked).report); }
   return parseProject(project);
 }
 

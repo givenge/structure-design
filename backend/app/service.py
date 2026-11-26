@@ -23,7 +23,9 @@ from pydantic import Field, ValidationError, model_validator
 
 from .artifact_files import file_record
 from .domain import derived_edge_point
-from .domain import SketchEntity, SketchProjectionSource, SketchSectionSource, SketchSectionLoopSource
+from .domain import FEATURE_PARAMETER_UNITS, SKETCH_CONSTRAINT_UNITS, ParameterBinding
+from .expressions import NamedParameter, expression_references
+from .domain import SketchEntity, SketchEllipseSectionSource, SketchProjectionSource, SketchSectionSource, SketchSectionLoopSource
 from .dynamics import AnalysisRun, DynamicsRequest, TrajectoryCheck, _rotate, prepare_dynamics, run_chrono
 from .domain import MAX_STEP_IMPORT_BYTES, PARAMETERS, SOLID_ROOT_TYPES, AssemblyMate, Datum, DatumRecovery, DatumSourcePlane, DesignBrief, DrawingAnnotation, ExtractedRequirement, Feature, GeometryResult, Joint, MateSolveReport, ManufacturingRuleSet, ManufacturingSettings, Material, PartDefinition, PartInstance, Pose, Project, SheetMetalBendData, Sketch, SketchSolveReport, Specification, StepImport, StrictModel, TopologyOrigin, analyze_design_brief, brep_reference_id, default_project, invalidated_features, joint_topology, now
 from .materials import material_catalog
@@ -68,11 +70,30 @@ class FeatureInput(StrictModel):
 
 class CreateFeatureArguments(StrictModel):
     feature: FeatureInput
+    before_feature_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class SetFeatureOrderArguments(StrictModel):
+    feature_ids: list[str] = Field(max_length=100)
+
+
+class SetRollbackPositionArguments(StrictModel):
+    before_feature_id: str | None = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class UpdateFeatureArguments(StrictModel):
     feature_id: str
     parameters: dict[str, Any]
+
+
+class SetNamedParametersArguments(StrictModel):
+    parameters: list[NamedParameter] = Field(max_length=100)
+    bindings: list[ParameterBinding] = Field(max_length=200)
+
+
+class SetFeatureSuppressionArguments(StrictModel):
+    feature_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    suppressed: bool
 
 
 class DeleteFeatureArguments(StrictModel):
@@ -109,10 +130,15 @@ class ExportArguments(StrictModel):
     format: Literal["step", "stl", "json", "bom", "dxf", "pdf"]
 
 
+class AnalysisResultArguments(StrictModel):
+    analysis_type: Literal["dynamics", "static"]
+    run_id: str = Field(pattern=r"^[0-9a-f-]{36}$")
+
+
 class DesignChange(StrictModel):
     tool: Literal["update_design_spec", "update_design_brief", "create_sketch", "update_sketch", "delete_sketch", "create_feature", "update_feature_parameters", "delete_feature", "recompute_model",
                   "create_part_instance", "update_part_instance_pose", "delete_part_instance",
-                  "update_part_manufacturing", "set_parameter_locks",
+                  "update_part_manufacturing", "set_parameter_locks", "set_named_parameters", "set_feature_suppression", "set_feature_order", "set_rollback_position",
                   "create_datum", "update_datum", "delete_datum", "create_joint", "update_joint", "delete_joint",
                   "create_mate", "update_mate", "delete_mate",
                   "add_drawing_annotation", "delete_drawing_annotation"]
@@ -156,6 +182,10 @@ class SketchSectionRequest(SketchProjectionRequest):
     definition_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
 
 
+class SketchEllipseSectionRequest(SketchSectionRequest):
+    curve_type: Literal["ellipse"] = "ellipse"
+
+
 class SketchSectionFaceRequest(StrictModel):
     entity_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
     reference_id: str = Field(pattern=r"^brep_[a-f0-9]{64}$")
@@ -183,7 +213,7 @@ class SketchSectionLoopRequest(StrictModel):
 class PreviewSketchArguments(StrictModel):
     sketch: Sketch | SketchProjectionDraft
     projection: SketchProjectionRequest | None = None
-    section: SketchSectionRequest | SketchSectionLoopRequest | None = None
+    section: SketchSectionRequest | SketchEllipseSectionRequest | SketchSectionLoopRequest | None = None
 
     @model_validator(mode="after")
     def projection_draft(self):
@@ -278,11 +308,17 @@ NO_RECOMPUTE_WRITES = MECHANISM_WRITES | {"set_parameter_locks", "update_design_
 TOOL_ARGUMENTS = {
     "get_capabilities": EmptyArguments, "get_design_spec": EmptyArguments, "get_design_brief": EmptyArguments, "list_features": EmptyArguments,
     "inspect_geometry": EmptyArguments, "run_manufacturing_checks": EmptyArguments,
+    "run_dynamics": DynamicsRequest, "run_static_analysis": StaticAnalysisRequest,
+    "get_analysis_result": AnalysisResultArguments,
     "update_design_spec": UpdateSpecArguments, "update_design_brief": UpdateDesignBriefArguments,
     "create_feature": CreateFeatureArguments,
     "update_feature_parameters": UpdateFeatureArguments, "delete_feature": DeleteFeatureArguments,
     "recompute_model": EmptyArguments, "apply_design_changes": ApplyDesignChangesArguments,
     "set_parameter_locks": SetParameterLocksArguments,
+    "set_named_parameters": SetNamedParametersArguments,
+    "set_feature_suppression": SetFeatureSuppressionArguments,
+    "set_feature_order": SetFeatureOrderArguments,
+    "set_rollback_position": SetRollbackPositionArguments,
     "list_sketches": EmptyArguments, "create_sketch": CreateSketchArguments,
     "update_sketch": UpdateSketchArguments, "preview_sketch": PreviewSketchArguments, "delete_sketch": DeleteSketchArguments,
     "list_assembly": EmptyArguments, "create_part_instance": CreatePartInstanceArguments,
@@ -385,7 +421,7 @@ class DesignService:
         if self.worker_task is None:
             self.worker_task = asyncio.create_task(self._work_tasks())
 
-    async def run_dynamics(self, project_id: str, request: DynamicsRequest, actor_user_id: str):
+    async def run_dynamics(self, project_id: str, request: DynamicsRequest, actor_user_id: str, task_context=None):
         project = self.store.assert_version(project_id, request.expected_version)
         run_id = str(uuid4())
         timestamp = now()
@@ -397,7 +433,9 @@ class DesignService:
                           design_version=project.current_version, status="running", request=request,
                           input_sha256=prepared.input_sha256, material_revisions=prepared.material_revisions,
                           created_at=timestamp, updated_at=timestamp)
-        self.store.create_analysis_run(run.model_dump(mode="json"), actor_user_id)
+        saved = self.store.create_analysis_run(run.model_dump(mode="json"), actor_user_id, task_context)
+        if saved["run_id"] != run_id:
+            return AnalysisRun.model_validate(saved)
         self.analysis_tasks[run_id] = asyncio.create_task(self._execute_dynamics(project_id, project.current_version,
                                                                                   run_id, prepared))
         return run
@@ -408,11 +446,11 @@ class DesignService:
             self.store.update_analysis_run(run["project_id"], run_id,
                                            {"status": "cancelled", "input_sha256": run["input_sha256"],
                                             "material_revisions": run["material_revisions"], "result": None,
-                                            "analysis_type": run["analysis_type"],
+                                            "analysis_type": run.get("analysis_type", "dynamics"),
                                             "stale": self.store.load(run["project_id"]).current_version != run["design_version"],
                                             "error": {"code": "cancelled", "message": "分析已取消"}, "updated_at": now()})
 
-    async def run_static_analysis(self, project_id: str, request: StaticAnalysisRequest, actor_user_id: str):
+    async def run_static_analysis(self, project_id: str, request: StaticAnalysisRequest, actor_user_id: str, task_context=None):
         project = self.store.assert_version(project_id, request.expected_version)
         dynamic_snapshot = None
         try:
@@ -436,10 +474,46 @@ class DesignService:
         )
         initial = run.model_dump(mode="json")
         initial["analysis_type"] = "static"
-        self.store.create_analysis_run(initial, actor_user_id)
+        saved = self.store.create_analysis_run(initial, actor_user_id, task_context)
+        if saved["run_id"] != run_id:
+            return StaticAnalysisRun.model_validate(saved)
         self.analysis_tasks[run_id] = asyncio.create_task(
             self._execute_static_analysis(project, request, run_id, initial["material_revisions"], dynamic_snapshot))
         return run
+
+    def get_analysis_result(self, project_id: str, run_id: str, analysis_type: str, actor_user_id: str):
+        user = self.store.user_by_id(actor_user_id) if actor_user_id else None
+        if not user or not (user["is_admin"] or self.store.project_role(project_id, actor_user_id)):
+            raise DesignError("permission_revoked", "项目读取权限已撤销", 403)
+        run = self.store.get_analysis_run(project_id, run_id, analysis_type)
+        schema = AnalysisRun if analysis_type == "dynamics" else StaticAnalysisRun
+        analysis = schema.model_validate(run).model_dump(mode="json", exclude={"user_id"})
+        analysis["analysis_type"] = analysis_type
+        analysis["stale"] = run["stale"] or run["design_version"] != self.store.load(project_id).current_version
+        result = analysis["result"]
+        if result is not None:
+            if (result["design_version"] != analysis["design_version"]
+                    or analysis_type == "static" and result["instance_id"] != analysis["request"]["instance_id"]):
+                raise DesignError("invalid_analysis_result", "分析结果与冻结来源版本或目标零件不一致", 500)
+            if analysis_type == "dynamics":
+                samples = result.pop("samples")
+                result["sample_count"] = len(samples)
+                result["time_range_s"] = [samples[0]["time_s"], samples[-1]["time_s"]]
+                trajectory = result["trajectory"]
+                for key in ("initial_penetrations", "collisions", "near_pairs"):
+                    pairs = trajectory[key]
+                    trajectory[key + "_count"] = len(pairs)
+                    trajectory[key] = pairs[:20]
+            else:
+                snapshot = result.get("dynamics_snapshot")
+                if snapshot:
+                    snapshot["connection_count"] = len(snapshot["connections"])
+                    snapshot["connections"] = snapshot["connections"][:20]
+            result["diagnostics"] = [str(item)[:1000] for item in result.get("diagnostics", [])[:20]]
+        response = {"analysis": analysis}
+        if len(json.dumps(response, ensure_ascii=False, allow_nan=False).encode("utf-8")) > 64 * 1024:
+            raise DesignError("analysis_summary_too_large", "分析摘要超过64KiB；请使用工程分析面板读取完整结果", 422)
+        return response
 
     async def _execute_static_analysis(self, project: Project, request: StaticAnalysisRequest,
                                        run_id: str, material_revisions: dict[str, str], dynamic_snapshot: dict | None):
@@ -517,6 +591,7 @@ class DesignService:
             raise DesignError("analysis_not_running", "静力分析当前不在运行", 409)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        self._cancel_unstarted_analysis(run_id)
 
     async def _check_dynamics_trajectory(self, project: Project, design_version: int, run_id: str,
                                          samples, options: dict[str, float]) -> TrajectoryCheck:
@@ -612,7 +687,8 @@ class DesignService:
 
     async def _work_tasks(self):
         while True:
-            task = self.store.claim_task(self.worker_id)
+            worker_id = f"{self.worker_id}:{uuid4()}"
+            task = self.store.claim_task(worker_id)
             if task is None:
                 self.work_available.clear()
                 try:
@@ -620,7 +696,7 @@ class DesignService:
                 except asyncio.TimeoutError:
                     pass
                 continue
-            heartbeat = asyncio.create_task(self._renew_lease(task["id"]))
+            heartbeat = asyncio.create_task(self._renew_lease(task["id"], worker_id))
             try:
                 from .agent import TaskInterrupted, run_agent
                 project = self.store.load(task["project_id"])
@@ -628,24 +704,25 @@ class DesignService:
                     raise DesignError("ai_paused", "人工接管已暂停 AI；请先恢复项目再继续任务", 409)
                 result = await run_agent(self, task["project_id"], project.current_version,
                                          task["payload"]["message"], user_id=task["user_id"],
-                                         task_id=task["id"], worker_id=self.worker_id,
+                                         task_id=task["id"], worker_id=worker_id,
                                          conversation_state=task["conversation"],
                                          attempt=task["payload"].get("attempt", 0),
                                          attachment_bundle_id=task["payload"].get("attachment_bundle_id"))
-                self.store.finish_task(task["id"], self.worker_id, "completed", result=result)
+                self.store.finish_task(task["id"], worker_id, "completed", result=result)
             except TaskInterrupted:
                 pass
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 error = {"code": exc.code, "message": exc.message} if isinstance(exc, DesignError) else {"code": "internal_error", "message": "任务执行失败；当前有效设计版本已保留"}
-                self.store.finish_task(task["id"], self.worker_id, "failed", error=error)
+                self.store.finish_task(task["id"], worker_id, "failed", error=error)
             finally:
                 heartbeat.cancel()
                 try:
                     await heartbeat
                 except asyncio.CancelledError:
                     pass
+                self.store.release_worker_tasks(worker_id)
                 if task["payload"].get("attachment_bundle_id"):
                     try:
                         if self.store.get_task(task["project_id"], task["id"])["status"] in ("completed", "failed", "cancelled"):
@@ -654,29 +731,35 @@ class DesignService:
                     except DesignError:
                         pass
 
-    async def _renew_lease(self, task_id):
+    async def _renew_lease(self, task_id, worker_id):
         while True:
             await asyncio.sleep(5)
-            if not self.store.renew_task_lease(task_id, self.worker_id):
+            if not self.store.renew_task_lease(task_id, worker_id):
                 return
 
     async def compute(self, project: Project, dirty: list[str], input_files: dict[str, Path] | None = None,
                       *, initialize_datum_sources: bool = False) -> tuple[Project, Path]:
         directory = self.store.artifacts / str(uuid4())
         directory.mkdir()
-        payload = project.model_dump()
-        payload["invalidated_feature_ids"] = dirty
-        if initialize_datum_sources:
-            payload["_initialize_datum_sources"] = True
         try:
-            if not project.features and not project.step_imports:
+            if not project.active_features and not project.step_imports:
                 for sketch in project.sketches:
+                    if sketch.sketch_id not in project.evaluation_sketch_ids:
+                        continue
                     preview = await self._solve_sketch_preview(project, sketch)
                     if preview["report"]["status"] in ("contradictory", "invalid_geometry"):
                         raise DesignError("geometry_failure", "草图求解失败；已保留最近有效版本",
                                           diagnostics=preview["report"]["diagnostics"])
                 project.geometry, project.checks, project.assembly = None, [], []
+                for feature in project.features:
+                    feature.status, feature.diagnostics = "suppressed" if feature.suppressed else "dirty", []
                 return Project.model_validate(project.model_dump()), directory
+            # CAD needs new native roots' material snapshots; existing generated parts survive until post-CAD sync.
+            self._sync_part_instances(project, {}, prune=False)
+            payload = project.model_dump()
+            payload["invalidated_feature_ids"] = dirty
+            if initialize_datum_sources:
+                payload["_initialize_datum_sources"] = True
             for imported_file in project.step_imports:
                 destination = directory / imported_file.file_name
                 source = (input_files or {}).get(imported_file.file_name)
@@ -714,7 +797,12 @@ class DesignService:
                 geometry = GeometryResult.model_validate(geometry).model_dump(exclude_none=True)
                 self._refresh_projection_sketches(project, geometry.pop("projection_sketches"))
                 reports = geometry["sketch_reports"]
+                if (len(reports) != len(project.evaluation_sketch_ids)
+                        or {report["sketch_id"] for report in reports} != project.evaluation_sketch_ids):
+                    raise ValueError("CAD must report exactly every evaluated sketch once")
                 for sketch in project.sketches:
+                    if sketch.sketch_id not in project.evaluation_sketch_ids:
+                        continue
                     matching = [report for report in reports if report["sketch_id"] == sketch.sketch_id]
                     if any(not item.driving for item in sketch.constraints) and len(matching) != 1:
                         raise ValueError("Reference dimensions require exactly one current sketch report")
@@ -745,7 +833,8 @@ class DesignService:
                 imported.source_units = record["source_units"]
                 imported.unit_assumed = record["unit_assumed"]
             for feature in project.features:
-                feature.status, feature.diagnostics = "valid", []
+                feature.status, feature.diagnostics = ("suppressed" if feature.suppressed else
+                    "valid" if feature in project.active_features else "dirty"), []
             project.rule_set.wall_range = project.spec.wall_range.model_copy(deep=True)
             project.rule_set.material = project.spec.material.name
             project.assembly = [{"part_id": p["part_id"], "feature_ids": p["feature_ids"], "kind": p["kind"],
@@ -781,11 +870,9 @@ class DesignService:
         return ManufacturingSettings(process=process, material=material) if material is not None else None
 
     @staticmethod
-    def _sync_part_instances(project: Project, geometry: dict, imported_nodes: list[dict] | None = None):
-        consumed = {feature.parameters["tool_feature_id"] for feature in project.features if feature.type == "boolean"}
-        consumed.update(feature.parameters["target_feature_id"] for feature in project.features
-                        if feature.type == "boolean" and feature.parameters["operation"] == "split")
-        root_features = [feature for feature in project.features if feature.feature_id not in consumed and (
+    def _sync_part_instances(project: Project, geometry: dict, imported_nodes: list[dict] | None = None,
+                             *, prune: bool = True):
+        root_features = [feature for feature in project.features if (
             feature.type in ("shell", "lid", "component", "stock")
             or feature.type == "sheet_blank" and feature.target_definition_id is None
             or feature.type in SOLID_ROOT_TYPES and feature.parameters.get("operation", "add") == "add"
@@ -799,8 +886,16 @@ class DesignService:
         source_names = {feature.feature_id: feature.name for feature in root_features}
         source_kinds = {feature.feature_id: ("reference" if feature.type == "component" else "manufactured")
                         for feature in root_features}
-        split_features = {feature.feature_id: feature for feature in project.features
+        split_features = {feature.feature_id: feature for feature in project.active_features
                           if feature.type == "boolean" and feature.parameters["operation"] == "split"}
+        if not prune:
+            represented_roots = {split.parameters[key] for definition in project.part_definitions
+                                 for source_id in definition.source_feature_ids
+                                 if (split := split_features.get(source_id)) is not None
+                                 for key in ("target_feature_id", "tool_feature_id")}
+            for source_id in represented_roots:
+                source_names.pop(source_id, None)
+                source_kinds.pop(source_id, None)
         split_sources = {}
         for part in geometry.get("parts", []):
             split_id = next((feature_id for feature_id in part.get("feature_ids", [])
@@ -816,14 +911,18 @@ class DesignService:
                 source_names[source_id] = f"{split_features[split_id].name} · {index}"
                 source_kinds[source_id] = "manufactured"
         for definition in project.part_definitions:
+            if definition.definition_id in project.inactive_definition_ids:
+                source_names.setdefault(definition.source_part_id, definition.name)
+                source_kinds[definition.source_part_id] = definition.kind
             if (definition.source_part_id and any(item in split_features for item in definition.source_feature_ids)
                     and not any(instance.definition_id == definition.definition_id for instance in project.instances)):
                 source_names.setdefault(definition.source_part_id, definition.name)
                 source_kinds[definition.source_part_id] = "manufactured"
-        project.part_definitions = [item for item in project.part_definitions
-                                    if item.source_part_id is None or item.source_part_id in source_names]
-        surviving = {item.definition_id for item in project.part_definitions}
-        project.instances = [item for item in project.instances if item.definition_id in surviving]
+        if prune:
+            project.part_definitions = [item for item in project.part_definitions
+                                        if item.source_part_id is None or item.source_part_id in source_names]
+            surviving = {item.definition_id for item in project.part_definitions}
+            project.instances = [item for item in project.instances if item.definition_id in surviving]
         definitions = {item.definition_id: item for item in project.part_definitions}
         for source_id, name in source_names.items():
             definition = next((item for item in project.part_definitions if item.source_part_id == source_id), None)
@@ -903,6 +1002,11 @@ class DesignService:
         for annotation in project.drawing_annotations:
             if annotation.brep_reference_id is not None and annotation.topology_origin is None:
                 annotation.topology_origin = TopologyOrigin(project_id=project.id, design_version=project.current_version)
+        for definition in project.part_definitions:
+            for datum in definition.datums:
+                source = datum.topology_source
+                if source is not None and source.topology_origin is None:
+                    source.topology_origin = TopologyOrigin(project_id=project.id, design_version=source.design_version)
         for sketch in project.sketches:
             for constraint in sketch.constraints:
                 source = constraint.projection_source or constraint.section_source
@@ -1001,7 +1105,7 @@ class DesignService:
         dirty = invalidated_features(project.features, set(changed))
         for f in project.features:
             if f.feature_id in dirty:
-                f.status = "dirty"
+                f.status = "suppressed" if f.suppressed else "dirty"
         event = {"version": project.current_version, "at": now(), "actor": actor, "tool": tool, "message": message, "invalidated_feature_ids": dirty}
         if history_extra:
             event.update(history_extra)
@@ -1010,7 +1114,7 @@ class DesignService:
         if recompute:
             project, directory = await self.compute(project, dirty, input_files=input_files)
         else:
-            if project.geometry is None and (project.features or project.step_imports):
+            if project.geometry is None and (project.active_features or project.step_imports):
                 raise DesignError("geometry_missing", "当前项目没有可绑定到新版本的有效 CAD 几何", 409)
             if project.geometry is None:
                 directory = self.store.artifacts / str(uuid4())
@@ -1035,6 +1139,9 @@ class DesignService:
                     for datum in definition.datums:
                         source = datum.topology_source
                         if source is None or datum.status != "valid":
+                            continue
+                        if (project.rollback_before_feature_id is not None
+                                and (definition.definition_id, datum.datum_id) not in project.evaluation_datum_ids):
                             continue
                         rebound = references.get((source.part_id, source.reference_id))
                         if source.design_version == expected_version and rebound:
@@ -1143,6 +1250,13 @@ class DesignService:
                           if sketch.sketch_id == args.sketch.sketch_id), None)
             if index is None:
                 raise DesignError("sketch_not_found", "指定草图不存在", 404)
+            bound_ids = {item.field for item in project.parameter_bindings
+                         if item.target == "sketch_constraint" and item.target_id == args.sketch.sketch_id}
+            incoming = {item.constraint_id: item for item in args.sketch.constraints}
+            if any(item.constraint_id in bound_ids and (item.constraint_id not in incoming
+                   or item.model_dump() != incoming[item.constraint_id].model_dump())
+                   for item in project.sketches[index].constraints):
+                raise DesignError("parameter_bound", "该草图尺寸由表达式驱动，请先修改或移除命名参数绑定", 409)
             self._validate_sketch_datum(project, args.sketch)
             self._validate_sketch_projections(project, args.sketch, project.sketches[index])
             project.sketches[index] = args.sketch.model_copy(update={
@@ -1159,6 +1273,21 @@ class DesignService:
             if any(item.sketch_id == args.sketch_id for item in project.drawing_annotations):
                 raise DesignError("sketch_in_use", "草图仍被图纸标注引用，请先删除引用标注", 409)
             project.sketches = [sketch for sketch in project.sketches if sketch.sketch_id != args.sketch_id]
+        elif tool == "set_named_parameters":
+            project.named_parameters = [item.model_copy(deep=True) for item in args.parameters]
+            project.parameter_bindings = [item.model_copy(deep=True) for item in args.bindings]
+        elif tool == "set_feature_suppression":
+            feature = next((item for item in project.features if item.feature_id == args.feature_id), None)
+            if feature is None:
+                raise DesignError("feature_not_found", "指定特征不存在", 404)
+            if feature.suppressed != args.suppressed:
+                affected = set(invalidated_features(project.features, {feature.feature_id})) | set(feature.depends_on)
+                if actor == "ai" and any(path.split(".", 1)[0] in affected for path in project.locked_parameters):
+                    raise DesignError("parameter_locked", "抑制状态影响已锁定特征", 409)
+                feature.suppressed = args.suppressed
+                feature.status = "suppressed" if args.suppressed else "dirty"
+                feature.modified_at = now()
+                changed.update(affected)
         elif tool == "set_parameter_locks":
             if actor != "user":
                 raise DesignError("confirmation_required", "只有用户可以锁定或解锁参数", 403)
@@ -1201,6 +1330,30 @@ class DesignService:
                 if args.annotation.brep_source_key and args.annotation.brep_source_key != key:
                     raise DesignError("invalid_brep_reference", "图纸来源身份与选定拓扑不一致", 422)
                 args.annotation.brep_source_key = key
+            if args.annotation.datum_ids:
+                definitions = {item.definition_id: item for item in project.part_definitions}
+                if args.annotation.feature_id is not None:
+                    target = next((item for item in project.features if item.feature_id == args.annotation.feature_id), None)
+                    owners = [item for item in project.part_definitions
+                              if target and target.feature_id in item.source_feature_ids]
+                    definition = definitions.get(target.target_definition_id) if target and target.target_definition_id else (
+                        owners[0] if len(owners) == 1 else None)
+                else:
+                    instance = next((item for item in project.instances if item.instance_id == args.annotation.brep_part_id), None)
+                    definition = definitions.get(instance.definition_id) if instance else next(
+                        (item for item in project.part_definitions if item.source_part_id == args.annotation.brep_part_id), None)
+                datums = {item.datum_id: item for item in definition.datums} if definition else {}
+                if definition is None:
+                    raise DesignError("invalid_annotation_datum", "图纸基准必须属于目标零件", 422)
+                if definition.definition_id in project.inactive_definition_ids:
+                    raise DesignError("inactive_annotation_datum", "当前历史中未生成图纸基准所属零件", 409)
+                for datum_id in args.annotation.datum_ids:
+                    datum = datums.get(datum_id)
+                    if datum is None or datum.status != "valid":
+                        raise DesignError("invalid_annotation_datum", "图纸基准不存在或已失效", 422)
+                    if datum.topology_source and (datum.topology_source.topology_origin is not None
+                            or datum.topology_source.design_version != project.current_version):
+                        raise DesignError("stale_annotation_datum", "图纸基准来源属于旧修订，请重新选择", 409)
             if any(item.annotation_id == args.annotation.annotation_id for item in project.drawing_annotations):
                 raise DesignError("annotation_exists", "该图纸标注 ID 已存在", 409)
             project.drawing_annotations.append(args.annotation)
@@ -1216,8 +1369,42 @@ class DesignService:
             feature = Feature.model_validate(args.feature.model_dump(exclude_none=True))
             self._validate_feature_sketch_datums(project, feature)
             self._validate_feature_topology(project, feature)
-            project.features.append(feature)
-            changed.add(feature.feature_id)
+            index = len(project.features)
+            before_feature_id = args.before_feature_id or project.rollback_before_feature_id
+            if before_feature_id is not None:
+                index = next((i for i, item in enumerate(project.features)
+                              if item.feature_id == before_feature_id), None)
+                if index is None:
+                    raise DesignError("feature_not_found", "插入位置的特征不存在", 404)
+            if project.rollback_before_feature_id is not None and index > len(project.history_features):
+                raise DesignError("invalid_rollback_position", "只能在当前有效历史或回滚位置之前插入特征", 422)
+            project.features.insert(index, feature)
+            if before_feature_id is not None:
+                self._validate_feature_order(project)
+                self._validate_history_locks(project, project.features[index:], actor)
+            changed.update(item.feature_id for item in project.features[index:])
+        elif tool == "set_rollback_position":
+            if args.before_feature_id is not None and not any(
+                    item.feature_id == args.before_feature_id for item in project.features):
+                raise DesignError("feature_not_found", "回滚位置的特征不存在", 404)
+            previous = {item.feature_id for item in project.history_features}
+            project.rollback_before_feature_id = args.before_feature_id
+            affected = previous.symmetric_difference(item.feature_id for item in project.history_features)
+            affected.update(item for feature in project.features if feature.feature_id in affected
+                            for item in feature.depends_on)
+            self._validate_history_locks(project, [item for item in project.features if item.feature_id in affected], actor)
+            changed.update(affected)
+        elif tool == "set_feature_order":
+            by_id = {item.feature_id: item for item in project.features}
+            if len(args.feature_ids) != len(by_id) or set(args.feature_ids) != set(by_id):
+                raise DesignError("invalid_feature_order", "特征顺序必须包含全部特征，且每个标识只出现一次", 422)
+            previous = [item.feature_id for item in project.features]
+            project.features = [by_id[feature_id] for feature_id in args.feature_ids]
+            self._validate_feature_order(project)
+            first = next((index for index, (before, after) in enumerate(zip(previous, args.feature_ids))
+                          if before != after), len(previous))
+            self._validate_history_locks(project, project.features[first:], actor)
+            changed.update(item.feature_id for item in project.features[first:])
         elif tool in ("update_feature_parameters", "delete_feature"):
             feature = next((f for f in project.features if f.feature_id == args.feature_id), None)
             if not feature:
@@ -1228,9 +1415,17 @@ class DesignService:
                     raise DesignError("confirmation_required", "AI 不可自行确认删除，请由用户在编辑器中确认", 403)
                 if any(feature.feature_id in f.depends_on for f in project.features):
                     raise DesignError("has_dependents", "该特征被其他特征依赖；不能删除")
+                if project.rollback_before_feature_id == feature.feature_id:
+                    index = project.features.index(feature)
+                    project.rollback_before_feature_id = (project.features[index + 1].feature_id
+                        if index + 1 < len(project.features) else None)
                 project.features.remove(feature)
                 project.locked_parameters = [path for path in project.locked_parameters if not path.startswith(f"{feature.feature_id}.")]
             else:
+                bound = {item.field for item in project.parameter_bindings
+                         if item.target == "feature" and item.target_id == feature.feature_id}
+                if any(name in bound and feature.parameters.get(name) != value for name, value in args.parameters.items()):
+                    raise DesignError("parameter_bound", "该特征尺寸由表达式驱动，请先修改或移除命名参数绑定", 409)
                 locked = [name for name, value in args.parameters.items()
                           if name in feature.parameters and f"{feature.feature_id}.{name}" in project.locked_parameters
                           and feature.parameters[name] != value]
@@ -1252,6 +1447,90 @@ class DesignService:
         return changed
 
     @staticmethod
+    def _validate_history_locks(project, affected, actor):
+        if actor == "ai":
+            ids = {item.feature_id for item in affected} | {parent for item in affected for parent in item.depends_on}
+            if any(path.split(".", 1)[0] in ids for path in project.locked_parameters):
+                raise DesignError("parameter_locked", "历史顺序影响已锁定特征", 409)
+
+    @staticmethod
+    def _validate_feature_order(project):
+        positions = {item.feature_id: index for index, item in enumerate(project.features)}
+        sketches = {item.sketch_id: item for item in project.sketches}
+        definitions = {item.definition_id: item for item in project.part_definitions}
+        instances = {item.instance_id: item for item in project.instances}
+        for feature in project.features:
+            parameters = feature.parameters
+            sources = set(feature.depends_on)
+            sources.update(parameters.get(key) for key in ("target_feature_id", "tool_feature_id")
+                           if parameters.get(key) in positions)
+            sketch_ids = [parameters.get(key) for key in ("sketch_id", "profile_sketch_id", "path_sketch_id")]
+            sketch_ids.extend(parameters.get("section_sketch_ids", []))
+            datums = []
+            for sketch_id in sketch_ids:
+                sketch = sketches.get(sketch_id)
+                if sketch is None:
+                    continue
+                sources.update((item.projection_source or item.section_source).source_feature_id
+                               for item in sketch.constraints if item.projection_source or item.section_source)
+                definition = definitions.get(sketch.datum_definition_id)
+                if definition:
+                    datums.extend(item for item in definition.datums if item.datum_id == sketch.datum_id)
+            for definition in project.part_definitions:
+                if definition.definition_id == feature.target_definition_id or definition.source_part_id in feature.depends_on:
+                    datums.extend(item for item in definition.datums if item.datum_id in
+                                  [parameters.get(key) for key in ("datum_id", "axis_datum_id", "neutral_plane_datum_id")])
+            for datum in datums:
+                instance = instances.get(datum.topology_source.part_id) if datum.topology_source else None
+                definition = definitions.get(instance.definition_id) if instance else None
+                if definition and definition.source_part_id in positions:
+                    sources.add(definition.source_part_id)
+            for source in sources:
+                if source in positions and positions[source] >= positions[feature.feature_id]:
+                    raise DesignError("invalid_feature_order", "几何来源必须位于消费特征之前", 422,
+                                      diagnostics=[f"feature:{feature.feature_id} -> feature:{source}"])
+
+    @staticmethod
+    def _validate_suppression(project):
+        try:
+            project.validate_suppression()
+        except ValueError as exc:
+            raise DesignError("suppressed_dependency", "被抑制的来源仍被引用，请先处理依赖",
+                              422, diagnostics=[str(exc)]) from None
+
+    @staticmethod
+    def _resolve_parameter_changes(project, source, actor):
+        if source is None:
+            return set()
+        try:
+            project.resolve_parameters(apply=True)
+        except ValueError as exc:
+            raise DesignError("invalid_named_parameters", str(exc), 422) from None
+        previous_features = {item.feature_id: item for item in source.features}
+        previous_sketches = {item.sketch_id: item for item in source.sketches}
+        changed_sketches = {item.sketch_id for item in project.sketches
+                            if item.sketch_id not in previous_sketches
+                            or item.model_dump() != previous_sketches[item.sketch_id].model_dump()}
+        changed = set()
+        for feature in project.features:
+            previous = previous_features.get(feature.feature_id)
+            altered = [name for name, value in feature.parameters.items()
+                       if previous is None or previous.parameters.get(name) != value]
+            consumed = {feature.parameters.get(name) for name in ("sketch_id", "profile_sketch_id", "path_sketch_id")}
+            consumed.update(feature.parameters.get("section_sketch_ids", []))
+            sketch_changed = bool(consumed & changed_sketches)
+            if actor == "ai" and any(f"{feature.feature_id}.{name}" in source.locked_parameters
+                                     for name in (feature.parameters if sketch_changed else altered)):
+                raise DesignError("parameter_locked", f"表达式修改影响已锁定特征：{feature.name}", 409)
+            if altered or sketch_changed:
+                feature.modified_at = now()
+                changed.add(feature.feature_id)
+        for sketch in project.sketches:
+            if sketch.sketch_id in changed_sketches:
+                sketch.modified_at = now()
+        return changed
+
+    @staticmethod
     def _validate_sketch_datum(project, sketch):
         if sketch.datum_id is None:
             return
@@ -1260,7 +1539,10 @@ class DesignService:
         datum = next((item for item in definition.datums if item.datum_id == sketch.datum_id), None) if definition else None
         if definition is None or definition.kind == "reference" or datum is None or datum.kind != "plane" or datum.status != "valid":
             raise DesignError("invalid_sketch_datum", "局部草图平面不存在或已失效，请重新选择基准面", 409)
-        if datum.topology_source is not None and datum.topology_source.design_version != project.current_version:
+        if definition.definition_id in project.inactive_definition_ids:
+            raise DesignError("inactive_sketch_datum", "局部草图平面属于当前历史中未生成的零件", 409)
+        if datum.topology_source is not None and (datum.topology_source.topology_origin is not None
+                or datum.topology_source.design_version != project.current_version):
             raise DesignError("stale_sketch_datum", "局部草图平面的 B-rep 来源属于旧修订，请重新选择基准面", 409)
 
     @staticmethod
@@ -1304,7 +1586,12 @@ class DesignService:
 
     @classmethod
     def _validate_projection_reports(cls, project, reports):
+        evaluation_ids = getattr(project, "evaluation_sketch_ids", None)
+        if evaluation_ids is None:
+            evaluation_ids = {item.sketch_id for item in project.sketches}
         for sketch in project.sketches:
+            if sketch.sketch_id not in evaluation_ids:
+                continue
             if not any(item.kind in ("model_projection", "model_section") for item in sketch.constraints):
                 continue
             matching = [item for item in reports if item["sketch_id"] == sketch.sketch_id]
@@ -1443,6 +1730,8 @@ class DesignService:
                     raise ValueError("Section proposal changed its entity/Face selection pairs")
             elif isinstance(source, SketchSectionLoopSource):
                 raise ValueError("Section proposal changed its source type")
+            elif isinstance(source, SketchEllipseSectionSource) != isinstance(proposal, SketchEllipseSectionRequest):
+                raise ValueError("Section proposal changed its curve type")
             keys = ("source_feature_id", "part_id", "design_version") + (() if loop else ("reference_id", "fingerprint")) + (("definition_id",) if section else ())
             if any(getattr(source, key) != getattr(proposal, key) for key in keys):
                 raise ValueError("Projection proposal changed the selected source")
@@ -1450,7 +1739,8 @@ class DesignService:
             if source.topology_origin is not None or definition.definition_id != resolved.datum_definition_id:
                 raise ValueError("Projection proposal changed its source context or target definition")
             added_ids = added.entity_ids
-            added_type = "line" if loop else "circle" if section else "line" if reference["geometry_type"] == "LINE" else "arc" if endpoints else "circle"
+            added_type = ("line" if loop else "ellipse" if isinstance(source, SketchEllipseSectionSource) else "circle"
+                          if section else "line" if reference["geometry_type"] == "LINE" else "arc" if endpoints else "circle")
         elif resolved.constraints != expected:
             raise ValueError("Projection preview changed its immutable source relationships")
         for constraint in resolved.constraints:
@@ -1464,7 +1754,8 @@ class DesignService:
                             or any(item.endpoint_source_key != _line_loop_key(sketch_value, source_value, constraint.constraint_id, "vertex", item.source_axial_edge_key)
                                    for item in source.endpoints)):
                         raise ValueError("Section preview changed its shared operation or parent/target creation identities")
-                elif source.component_source_key != section_component_key(sketch_value, source_value, constraint.constraint_id):
+                elif source.component_source_key != section_component_key(sketch_value, source_value, constraint.constraint_id,
+                                                                        curve_type="ellipse" if isinstance(source, SketchEllipseSectionSource) else "circle"):
                     raise ValueError("Section preview changed its operation or target creation identity")
         if entities != [item.model_dump() for item in resolved.entities]:
             raise ValueError("Projection preview entities differ from its resolved sketch")
@@ -1482,8 +1773,12 @@ class DesignService:
 
     @staticmethod
     def _refresh_projection_sketches(project, recoveries):
+        evaluation_ids = getattr(project, "evaluation_sketch_ids", None)
+        if evaluation_ids is None:
+            evaluation_ids = {item.sketch_id for item in project.sketches}
         expected = {item.sketch_id: item for item in project.sketches
-                    if any(constraint.kind in ("model_projection", "model_section") for constraint in item.constraints)}
+                    if item.sketch_id in evaluation_ids
+                    and any(constraint.kind in ("model_projection", "model_section") for constraint in item.constraints)}
         resolved = {item["sketch_id"]: Sketch.model_validate(item) for item in recoveries}
         if len(resolved) != len(recoveries) or set(resolved) != set(expected):
             raise ValueError("CAD must resolve exactly every linked sketch once")
@@ -1496,6 +1791,7 @@ class DesignService:
                 raise ValueError("CAD changed projection sketch entities")
             for old, current in zip(original.entities, updated.entities):
                 excluded = {"line": {"start", "end"}, "circle": {"center", "radius"},
+                            "ellipse": {"center", "major_radius", "minor_radius", "rotation_degrees"},
                             "arc": {"start", "through", "end", "support_circle"}}.get(old.type, set()) if old.entity_id in projected else set()
                 if old.model_dump(exclude=excluded) != current.model_dump(exclude=excluded):
                     raise ValueError("CAD changed ordinary authored geometry or projected entity identity")
@@ -1712,6 +2008,9 @@ class DesignService:
                 source = datum.topology_source
                 if source is None or datum.status != "valid":
                     continue
+                if (project.rollback_before_feature_id is not None
+                        and (definition.definition_id, datum.datum_id) not in project.evaluation_datum_ids):
+                    continue
                 part = parts.get(source.part_id)
                 instance = instances.get(source.part_id)
                 references = [item for item in (part or {}).get("topology_refs", []) if item.get("kind") == source.kind]
@@ -1747,8 +2046,9 @@ class DesignService:
                          and project.geometry.get("design_version") == project.current_version)
                 if not valid:
                     sketches = [item.sketch_id for item in project.sketches
-                                if item.datum_definition_id == definition.definition_id and item.datum_id == datum.datum_id]
-                    features = [item.feature_id for item in project.features if any(
+                                if item.sketch_id in project.evaluation_sketch_ids
+                                and item.datum_definition_id == definition.definition_id and item.datum_id == datum.datum_id]
+                    features = [item.feature_id for item in project.active_features if any(
                         item.parameters.get(key) in sketches for key in ("sketch_id", "profile_sketch_id", "path_sketch_id"))
                         or any(key in sketches for key in item.parameters.get("section_sketch_ids", []))
                         or (definition.source_part_id in item.depends_on and any(
@@ -1775,6 +2075,7 @@ class DesignService:
                 source.reference_id = matches[0]["reference_id"]
                 source.fingerprint = matches[0]["fingerprint"]
                 source.design_version = project.current_version
+                source.topology_origin = None
                 if source.source_key:
                     if source.kind == "face":
                         plane = DatumSourcePlane.model_validate(recovery["source_plane"])
@@ -1833,10 +2134,14 @@ class DesignService:
                 raise DesignError("part_definition_not_found", "指定零件定义不存在", 404)
             if definition.kind == "reference":
                 raise DesignError("part_geometry_missing", "基准只能属于有实体的零件", 409)
+            if tool in ("create_datum", "update_datum") and definition.definition_id in project.inactive_definition_ids:
+                raise DesignError("part_geometry_missing", "当前历史中未生成该零件，不能建立新基准", 409)
             datum_id = args.datum.datum_id if hasattr(args, "datum") else args.datum_id
             existing = next((item for item in definition.datums if item.datum_id == datum_id), None)
             if tool in ("create_datum", "update_datum") and args.datum.topology_source is not None:
                 source = args.datum.topology_source
+                if source.topology_origin is not None:
+                    raise DesignError("invalid_datum_reference", "新基准必须选择当前项目来源，不能声明外部项目上下文", 422)
                 part = next((item for item in (project.geometry or {}).get("parts", [])
                              if item.get("part_id") == source.part_id), None)
                 reference = next((item for item in (part or {}).get("topology_refs", [])
@@ -1907,6 +2212,7 @@ class DesignService:
             joint = args.joint
             if joint.status != "valid":
                 raise DesignError("invalid_joint", "用户创建或编辑的关节必须有效", 422)
+            cls._validate_mechanism_sources(project, joint)
             existing = next((item for item in project.joints if item.joint_id == joint.joint_id), None)
             if tool == "create_joint":
                 if existing is not None:
@@ -1922,6 +2228,7 @@ class DesignService:
             mate = args.mate
             if mate.status != "valid":
                 raise DesignError("invalid_mate", "用户创建或编辑的配合必须有效", 422)
+            cls._validate_mechanism_sources(project, mate)
             existing = next((item for item in project.mates if item.mate_id == mate.mate_id), None)
             if tool == "create_mate":
                 if existing is not None:
@@ -1947,6 +2254,21 @@ class DesignService:
         if existing is None:
             raise DesignError("joint_not_found", "指定关节不存在", 404)
         project.joints.remove(existing)
+
+    @staticmethod
+    def _validate_mechanism_sources(project, item):
+        instances = {instance.instance_id: instance for instance in project.instances}
+        definitions = {definition.definition_id: definition for definition in project.part_definitions}
+        for side in ("parent", "child"):
+            instance = instances.get(getattr(item, f"{side}_instance_id"))
+            definition = definitions.get(instance.definition_id) if instance else None
+            if definition is not None and definition.definition_id in project.inactive_definition_ids:
+                raise DesignError("inactive_mechanism_source", "配合或关节不能使用当前历史中未生成的零件", 409)
+            datum = next((datum for datum in definition.datums
+                          if datum.datum_id == getattr(item, f"{side}_datum_id")), None) if definition else None
+            if datum and datum.topology_source and (datum.topology_source.topology_origin is not None
+                    or datum.topology_source.design_version != project.current_version):
+                raise DesignError("stale_mechanism_source", "配合或关节基准来源属于旧修订，请重新选择", 409)
 
     @staticmethod
     def _apply_part_instance_change(project, tool, args, actor):
@@ -2068,6 +2390,8 @@ class DesignService:
             if project.current_version != expected_version:
                 raise DesignError("version_conflict", "设计已被其他操作修改，请加载最新版本", 409,
                                   current_version=project.current_version)
+            parameter_source = project.model_copy(deep=True) if (project.named_parameters or project.parameter_bindings
+                or any(tool == "set_named_parameters" for tool, _ in parsed)) else None
             for change_tool, change_args in parsed:
                 if change_tool not in ("create_sketch", "update_sketch"):
                     continue
@@ -2094,6 +2418,16 @@ class DesignService:
                 changed.update(self._apply_change(project, tool, change_args, actor,
                                                   ai_authorized_component_deletions,
                                                   reference_instances=reference_instances))
+            changed.update(self._resolve_parameter_changes(project, parameter_source, actor))
+            self._validate_suppression(project)
+            try:
+                project.validate_rollback()
+            except ValueError as exc:
+                raise DesignError("rollback_dependency", "当前有效历史仍引用回滚位置之后的几何来源", 422,
+                                  diagnostics=[str(exc)]) from None
+            if any(tool == "set_feature_order" or tool == "create_feature" and change_args.before_feature_id is not None
+                   for tool, change_args in parsed):
+                self._validate_feature_order(project)
             if actor == "user":
                 project.ai_paused = True
             if recompute:
@@ -2355,6 +2689,13 @@ class DesignService:
                 message = exc.message if isinstance(exc, DesignError) else "候选方案未提交，当前版本保持不变"
                 self.store.log(project_id, actor, tool, expected_version, "failed", message)
                 raise
+        if tool == "get_analysis_result":
+            project = self.store.assert_version(project_id, expected_version)
+            if actor == "ai" and project.ai_paused:
+                raise DesignError("ai_paused", "AI 已暂停，请从当前最新版本恢复后再执行", 409)
+            result = self.get_analysis_result(project_id, args.run_id, args.analysis_type, actor_user_id)
+            self.store.log(project_id, actor, tool, expected_version, "success", "读取版本关联分析摘要")
+            return project, result
         if actor_user_id and not self.store.can_write_project(project_id, actor_user_id):
             raise DesignError("permission_revoked", "项目写入权限已撤销", 403)
         if actor == "ai":
@@ -2366,11 +2707,27 @@ class DesignService:
             self.store.log(project_id, actor, tool, expected_version, "success", "读取当前版本的设计数据或检查结果")
             return project, result
         try:
+            if tool in ("run_dynamics", "run_static_analysis"):
+                if args.expected_version != expected_version:
+                    raise DesignError("version_conflict", "分析工况版本必须与工具来源版本相同", 409,
+                                      current_version=project.current_version)
+                submit = self.run_dynamics if tool == "run_dynamics" else self.run_static_analysis
+                run = await submit(project_id, args, actor_user_id, task_context)
+                result = {"run_id": run.run_id, "analysis_type": "dynamics" if tool == "run_dynamics" else "static",
+                          "design_version": run.design_version, "status": "running"}
+                return project, result
             if tool == "get_capabilities":
                 hidden_tools = {"delete_part_instance", "delete_datum", "delete_joint", "delete_mate", "solve_assembly_mates",
                                 "set_parameter_locks", "update_part_manufacturing",
                                 "add_drawing_annotation", "delete_drawing_annotation"}
                 return read_result({"features": {name: parameters.model_json_schema() for name, parameters in sorted(PARAMETERS.items())},
+                                    "named_parameters": {"feature_units": FEATURE_PARAMETER_UNITS,
+                                                         "sketch_constraint_units": SKETCH_CONSTRAINT_UNITS,
+                                                         "dimension_reference_syntax": ["${feature:<feature_id>.<field>}", "${sketch:<sketch_id>.<constraint_id>}"],
+                                                         "parameters": [item.model_dump() for item in project.named_parameters],
+                                                         "bindings": [item.model_dump() for item in project.parameter_bindings]},
+                                    "feature_history": {"insert_before": True, "reorder": True, "suppression": True,
+                                                        "rollback_position": True},
                                     "tools": [name for name in TOOL_ARGUMENTS if name not in hidden_tools and
                                               (name != "delete_feature" or actor == "ai" and ai_authorized_component_deletions)]})
             if tool == "get_design_spec":
@@ -2440,6 +2797,9 @@ class DesignService:
                                         "maximum_angle_error_degrees": 0, "residuals": [], "diagnostics": ["项目尚未定义装配配合"]})
                 from .assembly_mates import solve_assembly_mates
 
+                for mate in project.mates:
+                    if mate.status == "valid":
+                        self._validate_mechanism_sources(project, mate)
                 try:
                     solution = solve_assembly_mates(project, args.locked_instance_ids)
                 except ValueError as exc:
@@ -2461,13 +2821,16 @@ class DesignService:
                 return project, report.model_dump(mode="json")
             if tool in ("create_sketch", "update_sketch"):
                 await self._validate_new_projection_bindings(project, args.sketch)
-                self._apply_change(project, tool, args, actor)
+                parameter_source = project.model_copy(deep=True) if (project.named_parameters or project.parameter_bindings) else None
+                changed = self._apply_change(project, tool, args, actor)
+                changed.update(self._resolve_parameter_changes(project, parameter_source, actor))
+                project.geometry = None
                 project = Project.model_validate(project.model_dump())
                 if actor == "user":
                     project.ai_paused = True
                 result = {"sketch_id": args.sketch.sketch_id, "version": expected_version + 1}
                 commit_context = None if task_context is None else {**task_context, "result": result}
-                project = await self.commit(project, expected_version, set(), tool, actor, args.sketch.name,
+                project = await self.commit(project, expected_version, changed, tool, actor, args.sketch.name,
                                             actor_user_id=actor_user_id, task_context=commit_context)
                 return project, result
             if tool in MECHANISM_WRITES:
@@ -2513,7 +2876,21 @@ class DesignService:
                 return project, result
             if tool == "export_model":
                 return read_result({"url": f"/api/v1/projects/{project_id}/export/{args.format}?version={expected_version}", "version": expected_version})
+            parameter_source = project.model_copy(deep=True) if (project.named_parameters or project.parameter_bindings
+                or tool == "set_named_parameters") else None
+            changes_boolean = (tool == "create_feature" and args.feature.type == "boolean"
+                or tool in ("update_feature_parameters", "delete_feature") and any(
+                    item.feature_id == args.feature_id and item.type == "boolean" for item in project.features))
             changed = self._apply_change(project, tool, args, actor, ai_authorized_component_deletions)
+            changed.update(self._resolve_parameter_changes(project, parameter_source, actor))
+            if tool in ("set_feature_suppression", "set_rollback_position") or changes_boolean:
+                project.geometry = None
+            self._validate_suppression(project)
+            try:
+                project.validate_rollback()
+            except ValueError as exc:
+                raise DesignError("rollback_dependency", "当前有效历史仍引用回滚位置之后的几何来源", 422,
+                                  diagnostics=[str(exc)]) from None
             if actor == "user":
                 project.ai_paused = True
             project = Project.model_validate(project.model_dump())
@@ -2666,6 +3043,11 @@ class DesignService:
         shell = next(f for f in project.features if f.type == "shell")
         s = shell.parameters
         variables = {}
+        bound_parameters = {(item.target_id, item.field) for item in project.parameter_bindings if item.target == "feature"}
+        # Search only independent dimensions until candidates support expression-driven variable ranges.
+        for item in [*project.named_parameters, *project.parameter_bindings]:
+            bound_parameters.update(tuple(ref.removeprefix("feature:").split("."))
+                                    for ref in expression_references(item.expression) if ref.startswith("feature:"))
         components = [feature.parameters for feature in project.features if feature.type == "component"]
         clearance = project.spec.min_clearance + 1
         minimum_length = max(s["length"] * .95,
@@ -2679,6 +3061,8 @@ class DesignService:
                              s["floor_thickness"] + 1)
 
         def add_variable(feature, name, lower, upper):
+            if (feature.feature_id, name) in bound_parameters:
+                return
             value = feature.parameters[name]
             bounds = [round(lower, 3), round(upper, 3)]
             if (math.isfinite(lower) and math.isfinite(upper) and math.isfinite(value)

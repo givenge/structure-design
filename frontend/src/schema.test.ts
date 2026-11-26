@@ -1,9 +1,10 @@
 import { authorSketchArc } from "./sketchGeometry";
 import { describe, expect, it } from "vitest";
-import { parseProject, optimizationSchema, featureSchema, jointSchema, specSchema, dynamicsRunSchema, staticAnalysisRunSchema, drawingAnnotationSchema, sketchSchema, sketchSolveReportSchema } from "./schema";
+import { activeFeatures, datumSchema, evaluationSketchIds, inactiveDefinitionIds, parseProject, optimizationSchema, featureSchema, jointSchema, specSchema, dynamicsRunSchema, staticAnalysisRunSchema, drawingAnnotationSchema, sketchSchema, sketchSolveReportSchema } from "./schema";
 import { manufacturingSettingsSchema, sheetMetalBendDataSchema } from "./materials";
 import { compareProjects } from "./compare";
-import { projectFixture } from "./schema.fixture";
+import { projectFixture, sketchReportFixture } from "./schema.fixture";
+import { projectionProject, projectionSketch } from "./sketchProjection.fixture";
 describe("parameterized sketch input contract", () => {
   const sketch = {
     sketch_id: "editable-sketch", name: "编辑草图", plane: "XY" as const, origin: [0, 0, 0] as [number, number, number],
@@ -70,7 +71,7 @@ describe("versioned CAD response boundary", () => {
       source_has_geometry: false, manufacturing: null, datums: [{ datum_id: "floor-plane", name: "底面",
         kind: "plane", pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] },
         topology_source: { kind: "face", part_id: part.part_id, reference_id: reference.reference_id,
-          fingerprint: reference.fingerprint, design_version: 1 }, status: "valid", invalid_reason: null }] }];
+          fingerprint: reference.fingerprint, design_version: 1, topology_origin: null }, status: "valid", invalid_reason: null }] }];
     project.instances = [{ instance_id: part.part_id, definition_id: "shell-definition", name: "下壳",
       pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: null }];
     project.sketches = [{ sketch_id: "floor-cut-sketch", name: "底面切除", plane: "XY", origin: [0, 0, 0],
@@ -79,8 +80,9 @@ describe("versioned CAD response boundary", () => {
       constraints: [], created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z" }];
     project.features.push({ feature_id: "face-cut", name: "底面切除", type: "cut",
       parameters: { sketch_id: "floor-cut-sketch", length: 1, reverse: true }, depends_on: ["shell"],
-      target_definition_id: null, status: "valid", diagnostics: [],
+      target_definition_id: null, suppressed: false, status: "valid", diagnostics: [],
       created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z" });
+    project.geometry!.sketch_reports = project.sketches.map(sketchReportFixture);
     expect(parseProject(project).sketches[0].datum_id).toBe("floor-plane");
   });
   it("accepts source-tracked drawing tolerances only for current features", () => {
@@ -146,7 +148,7 @@ describe("versioned CAD response boundary", () => {
     project.features.push({
       feature_id: "cnc-hole", name: "通孔", type: "hole",
       parameters: { sketch_id: "hole-sketch", length: 10, reverse: false }, depends_on: [],
-      target_definition_id: "cnc-part", status: "valid", diagnostics: [],
+      target_definition_id: "cnc-part", suppressed: false, status: "valid", diagnostics: [],
       created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
     });
     project.sketches = [{
@@ -166,7 +168,7 @@ describe("versioned CAD response boundary", () => {
     project.features.push({
       feature_id: "cnc-cut", name: "矩形切槽", type: "cut",
       parameters: { sketch_id: "slot-sketch", length: 10, reverse: false }, depends_on: [],
-      target_definition_id: "cnc-part", status: "valid", diagnostics: [],
+      target_definition_id: "cnc-part", suppressed: false, status: "valid", diagnostics: [],
       created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
     });
     project.sketches.push({
@@ -213,7 +215,7 @@ describe("versioned CAD response boundary", () => {
     project.features.push({
       feature_id: "cnc-arc-cut", name: "半圆切口", type: "cut",
       parameters: { sketch_id: "arc-sketch", length: 10, reverse: false }, depends_on: [],
-      target_definition_id: "cnc-part", status: "valid", diagnostics: [],
+      target_definition_id: "cnc-part", suppressed: false, status: "valid", diagnostics: [],
       created_at: "2026-10-15T00:00:00Z", modified_at: "2026-10-15T00:00:00Z",
     });
     project.sketches.push({
@@ -473,6 +475,74 @@ describe("versioned CAD response boundary", () => {
     project.instances[0].pose.rotation_xyzw = [0, 0, 0, 2];
     expect(() => parseProject(project)).toThrow("单位长度");
   });
+  it("keeps feature suppression and status consistent", () => {
+    const feature = projectFixture().features[0];
+    expect(feature.suppressed).toBe(false);
+    expect(featureSchema.parse({ ...feature, suppressed: true, status: "suppressed" }).suppressed).toBe(true);
+    for (const value of [{ ...feature, suppressed: true }, { ...feature, status: "suppressed" },
+      { ...feature, suppressed: "true", status: "suppressed" }])
+      expect(featureSchema.safeParse(value).success).toBe(false);
+  });
+  it("retains suppressed root instances and rejects their old geometry", () => {
+    const project = projectFixture();
+    project.part_definitions = [{ definition_id: "shell", name: "下壳", kind: "manufactured", source_part_id: "shell",
+      source_feature_ids: ["shell"], import_id: null, source_node_id: null, source_has_geometry: false, manufacturing: null, datums: [] }];
+    project.instances = [{ instance_id: "part-shell", definition_id: "shell", name: "下壳",
+      pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: null }];
+    Object.assign(project.features[0], { suppressed: true, status: "suppressed" });
+    expect(() => parseProject(project)).toThrow("几何零件必须与当前生成零件实例一致");
+    project.geometry!.parts = [];
+    Object.assign(project.geometry!.exact, { solid_count: 0, volume_mm3: 0 });
+    expect(parseProject(project).instances[0].instance_id).toBe("part-shell");
+    Object.assign(project.features[0], { suppressed: false, status: "valid" });
+    expect(() => parseProject(project)).toThrow("几何零件必须与当前生成零件实例一致");
+  });
+  it("excludes retained outputs of a suppressed split Boolean from expected geometry", () => {
+    const project = projectFixture();
+    project.features.push(featureSchema.parse({ ...project.features[0], feature_id: "split", type: "boolean",
+      parameters: { operation: "split" }, depends_on: ["shell"], suppressed: true, status: "suppressed" }));
+    project.part_definitions = [{ definition_id: "shell", name: "下壳", kind: "manufactured", source_part_id: "shell",
+      source_feature_ids: ["shell"], import_id: null, source_node_id: null, source_has_geometry: false, manufacturing: null, datums: [] },
+    { definition_id: "split-part", name: "分割输出", kind: "manufactured", source_part_id: "split-output",
+      source_feature_ids: ["split"], import_id: null, source_node_id: null, source_has_geometry: false, manufacturing: null, datums: [] }];
+    project.instances = [{ instance_id: "part-shell", definition_id: "shell", name: "下壳",
+      pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: null },
+    { instance_id: "part-split", definition_id: "split-part", name: "分割输出",
+      pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: null }];
+    expect(parseProject(project).instances).toHaveLength(2);
+    Object.assign(project.features[1], { suppressed: false, status: "valid" });
+    expect(() => parseProject(project)).toThrow("几何零件必须与当前生成零件实例一致");
+  });
+  it.each(["union", "cut", "intersect", "split"])("keeps consumed %s operands and expects their geometry only while Boolean is suppressed", (operation) => {
+    const project = projectFixture(), originalPart = structuredClone(projectFixture().geometry!.parts[0]);
+    project.features[0].type = "extrude";
+    project.features[0].parameters = { sketch_id: "target-profile", length: 10, reverse: false };
+    project.features.push(featureSchema.parse({ ...project.features[0], feature_id: "tool",
+      parameters: { sketch_id: "tool-profile", length: 10, reverse: false } }),
+    featureSchema.parse({ ...project.features[0], feature_id: "boolean", type: "boolean",
+      parameters: { operation, target_feature_id: "shell", tool_feature_id: "tool" }, depends_on: ["shell", "tool"] }));
+    project.sketches = ["target-profile", "tool-profile"].map((sketch_id) => sketchSchema.parse({ sketch_id, name: sketch_id,
+      plane: "XY", origin: [0, 0, 0], entities: [{ entity_id: "circle", type: "circle", center: [0, 0], radius: 5,
+        construction: false }], constraints: [], created_at: project.created_at, modified_at: project.created_at }));
+    project.part_definitions = ["shell", "tool", ...(operation === "split" ? ["split-output"] : [])].map((source_part_id) => ({
+      definition_id: source_part_id, name: source_part_id, kind: "manufactured", source_part_id,
+      source_feature_ids: [source_part_id === "split-output" ? "boolean" : source_part_id], import_id: null,
+      source_node_id: null, source_has_geometry: false, manufacturing: null, datums: [],
+    }));
+    project.instances = project.part_definitions.map((definition) => ({ instance_id: `part-${definition.definition_id}`,
+      definition_id: definition.definition_id, name: definition.name, parent_instance_id: null,
+      pose: { translation_mm: [3, 2, 1], rotation_xyzw: [0, 0, 0, 1] } }));
+    if (operation === "split") Object.assign(project.geometry!.parts[0], { part_id: "part-split-output", feature_ids: ["boolean"] });
+    project.geometry!.sketch_reports = project.sketches.map(sketchReportFixture);
+    const active = parseProject(project);
+    expect(active.instances).toEqual(project.instances);
+    expect(active.part_definitions).toEqual(project.part_definitions);
+    Object.assign(project.features[2], { suppressed: true, status: "suppressed" });
+    expect(() => parseProject(project)).toThrow("几何零件必须与当前生成零件实例一致");
+    project.geometry!.parts = [originalPart, { ...structuredClone(originalPart), part_id: "part-tool", feature_ids: ["tool"] }];
+    Object.assign(project.geometry!.exact, { solid_count: 2, volume_mm3: 2000 });
+    expect(parseProject(project).instances).toEqual(active.instances);
+  });
   it("rejects assembly instances that do not match generated geometry", () => {
     const project = projectFixture();
     project.part_definitions = [{
@@ -531,7 +601,7 @@ describe("versioned CAD response boundary", () => {
     project.features = [{
       feature_id: "cut", name: "孔", type: "cut",
       parameters: { sketch_id: "profile", length: 10, reverse: false }, depends_on: [],
-      target_definition_id: "part", status: "valid", diagnostics: [],
+      target_definition_id: "part", suppressed: false, status: "valid", diagnostics: [],
       created_at: "2026-10-20T00:00:00Z", modified_at: "2026-10-20T00:00:00Z",
     }];
     project.spec.product_category = "mechanical_assembly";
@@ -711,7 +781,91 @@ describe("optimization boundary", () => {
     })).toThrow("可行候选缺少通过的同版动力学约束");
   });
 });
+describe("feature rollback contract", () => {
+  it("defaults to the end, rejects an unknown anchor and accepts a first-feature empty version", () => {
+    const project = projectFixture();
+    expect(project.rollback_before_feature_id).toBeNull();
+    expect(() => parseProject({ ...project, rollback_before_feature_id: "missing" })).toThrow("回滚位置必须引用现有特征");
+    Object.assign(project, { rollback_before_feature_id: "shell", geometry: null, checks: [] });
+    expect(activeFeatures(parseProject(project))).toEqual([]);
+    expect(project.features[0].suppressed).toBe(false);
+  });
+  it("evaluates only the unsuppressed prefix while retaining full history and ordinary sketches", () => {
+    const project = projectionProject();
+    project.features.push({ ...project.features[0], feature_id: "tail", depends_on: ["root"],
+      parameters: { sketch_id: "target", length: 1 } });
+    project.sketches.push(projectionSketch());
+    project.rollback_before_feature_id = "tail";
+    expect(activeFeatures(project).map((feature) => feature.feature_id)).toEqual(["root"]);
+    expect([...evaluationSketchIds(project)]).toEqual(["source"]);
+    expect(parseProject(project).features).toHaveLength(2);
+    project.features[0].suppressed = true; project.features[0].status = "suppressed";
+    expect(activeFeatures(project)).toEqual([]);
+    expect([...evaluationSketchIds(project)]).toEqual(["source"]);
+  });
+  it("requires exact evaluated reports and rejects dormant reports copied from another position", () => {
+    const project = projectionProject();
+    expect(() => parseProject({ ...project, geometry: { ...project.geometry!, sketch_reports: [] } })).toThrow("草图求解报告必须完整匹配");
+    expect(() => parseProject({ ...project, geometry: { ...project.geometry!, sketch_reports: [...project.geometry!.sketch_reports, ...project.geometry!.sketch_reports] } })).toThrow("草图求解报告必须完整匹配");
+    project.features.push({ ...project.features[0], feature_id: "tail", depends_on: ["root"], parameters: { sketch_id: "target", length: 1 } });
+    project.sketches.push(projectionSketch()); project.rollback_before_feature_id = "tail";
+    project.geometry!.sketch_reports.push(sketchReportFixture(project.sketches[1]));
+    expect(() => parseProject(project)).toThrow("草图求解报告必须完整匹配");
+  });
+  it("preserves a dormant Datum source until its consumer re-enters evaluation", () => {
+    const project = projectionProject();
+    project.current_version = 2; project.geometry!.design_version = 2;
+    project.geometry!.parts[0].topology_refs[0].design_version = 2;
+    project.checks.forEach((check) => { check.design_version = 2; });
+    project.part_definitions[0].datums[0].topology_source = { kind: "face", part_id: "native-instance",
+      reference_id: `brep_${"f".repeat(64)}`, fingerprint: "f".repeat(64), design_version: 1, topology_origin: null };
+    project.features.push({ ...project.features[0], feature_id: "tail", type: "cut", status: "dirty", depends_on: ["root"],
+      parameters: { sketch_id: "target", length: 1 } });
+    project.sketches.push(projectionSketch()); project.rollback_before_feature_id = "tail";
+    expect(parseProject(project).part_definitions[0].datums[0].topology_source?.design_version).toBe(1);
+    project.rollback_before_feature_id = null; project.geometry!.sketch_reports.push(sketchReportFixture(project.sketches[1]));
+    expect(() => parseProject(project)).toThrow("有效局部基准必须引用自身零件上的唯一当前");
+  });
+  it("retains dormant native definitions while imported geometry remains active", () => {
+    const project = projectionProject(); project.rollback_before_feature_id = "root";
+    expect([...inactiveDefinitionIds(project)]).toEqual(["native"]);
+    expect(() => parseProject(project)).toThrow("几何零件必须与当前生成零件实例一致");
+    project.part_definitions.push({ ...project.part_definitions[0], definition_id: "imported", source_part_id: null,
+      source_feature_ids: [], source_has_geometry: true, import_id: "import", source_node_id: "node" });
+    expect([...inactiveDefinitionIds(project)]).toEqual(["native"]);
+  });
+  it("retains dormant foreign Datum audit and rejects a mismatched or same-project origin", () => {
+    const project = projectionProject(); Object.assign(project, { rollback_before_feature_id: "root", geometry: null, checks: [] });
+    const datum = project.part_definitions[0].datums[0];
+    datum.topology_source = { kind: "face", part_id: "native-instance", reference_id: `brep_${"f".repeat(64)}`,
+      fingerprint: "f".repeat(64), design_version: 8, topology_origin: { project_id: "source-project", design_version: 8 } };
+    expect(parseProject(project).part_definitions[0].datums[0].topology_source?.topology_origin?.project_id).toBe("source-project");
+    expect(() => datumSchema.parse({ ...datum, topology_source: { ...datum.topology_source, topology_origin: { project_id: "source-project", design_version: 7 } } }))
+      .toThrow("基准来源版本必须与导入来源审计一致");
+    datum.topology_source.topology_origin!.project_id = project.id;
+    expect(() => parseProject(project)).toThrow("导入基准来源不能声明当前项目为外部来源");
+    datum.topology_source.topology_origin!.project_id = "source-project";
+    project.rollback_before_feature_id = null; project.current_version = 8;
+    expect(() => parseProject(project)).toThrow("有效局部基准必须引用自身零件上的唯一当前");
+  });
+  it("rejects a copied dormant feature bound even when the active part is current", () => {
+    const project = projectionProject();
+    project.features.push({ ...project.features[0], feature_id: "tail", depends_on: ["root"] }); project.rollback_before_feature_id = "tail";
+    project.geometry!.feature_bounds = [{ feature_id: "tail", part_id: "native-instance", bbox: project.geometry!.parts[0].bbox }];
+    expect(() => parseProject(project)).toThrow("特征范围不能包含未参与本版构建的特征");
+  });
+});
 describe("design version comparison", () => {
+  it("compares the rollback anchor without changing authored feature values", () => {
+    const before = projectFixture(), after = structuredClone(before); after.rollback_before_feature_id = "shell";
+    expect(compareProjects(before, after)).toEqual([{ path: "回滚位置", before: "null", after: "shell" }]);
+  });
+  it("reports history order independently of unchanged feature values", () => {
+    const before = projectFixture();
+    before.features.push({ ...before.features[0], feature_id: "detail" });
+    const after = structuredClone(before); after.features.reverse();
+    expect(compareProjects(before, after)).toEqual([{ path: "特征顺序", before: '["shell","detail"]', after: '["detail","shell"]' }]);
+  });
   it("compares parameter values while ignoring recompute metadata", () => {
     const before = projectFixture(),
       after = projectFixture();
@@ -735,6 +889,7 @@ describe("design version comparison", () => {
     expect(result.map((r) => r.path)).toEqual([
       "需求.min_clearance",
       "特征.shell",
+      "特征顺序",
     ]);
     expect(result[1].after).toBe("—");
   });
@@ -760,13 +915,15 @@ describe("design version comparison", () => {
       kind: "linear", value: 0.1, symbol: null, datum_ids: [], source_kind: "user_instruction", source_reference: "用户" }];
     after.locked_parameters = ["shell.wall_thickness"];
     after.features[0].modified_at = "2026-10-15T02:00:00Z";
+    after.features[0].suppressed = true;
+    after.features[0].status = "suppressed";
     after.geometry!.exact.volume_mm3 = 2000;
     after.checks[0].message = "重算检查";
     after.history.push({ version: 2 });
 
     const paths = compareProjects(before, after).map((item) => item.path);
     for (const path of ["项目.name", "需求说明.request_text", "制造规则.material", "草图.profile",
-      "零件定义.generated", "实例.instance", "关节.hinge", "STEP来源.step", "图纸标注.tolerance", "参数锁"])
+      "零件定义.generated", "实例.instance", "关节.hinge", "STEP来源.step", "图纸标注.tolerance", "参数锁", "特征.shell.suppressed"])
       expect(paths).toContain(path);
     expect(paths).not.toContain("current_version");
     expect(paths).not.toContain("geometry");

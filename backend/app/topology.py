@@ -21,7 +21,7 @@ from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCone, BRepPrimA
 from OCP.BRepTools import BRepTools_ReShape, BRepTools_WireExplorer
 from OCP.ElCLib import ElCLib
 from OCP.GeomAbs import GeomAbs_Arc, GeomAbs_Ellipse
-from OCP.Geom2d import Geom2d_Circle, Geom2d_Ellipse, Geom2d_Line
+from OCP.Geom2d import Geom2d_BSplineCurve, Geom2d_Circle, Geom2d_Ellipse, Geom2d_Line
 from OCP.GeomConvert import GeomConvert
 from OCP.GProp import GProp_GProps
 from OCP.ShapeBuild import ShapeBuild_ReShape
@@ -31,6 +31,8 @@ from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 from OCP.TopAbs import TopAbs_FORWARD, TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX
 from OCP.TopExp import TopExp
 from OCP.TopLoc import TopLoc_Location
+from OCP.TColgp import TColgp_Array1OfPnt2d
+from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
 from OCP.TopoDS import TopoDS, TopoDS_Wire
 from OCP.TopTools import TopTools_DataMapOfShapeShape, TopTools_HSequenceOfShape, TopTools_ListOfShape, TopTools_IndexedMapOfShape
 from OCP.gp import gp_Ax1, gp_Ax2, gp_Ax22d, gp_Dir, gp_Dir2d, gp_Pnt, gp_Pnt2d, gp_Trsf
@@ -307,8 +309,103 @@ def _ellipse_pcurve_matches(face, edge):
     return math.isfinite(bound) and bound <= 1e-9
 
 
+def _cylindrical_ellipse_pcurve(face, edge):
+    """Build a bounded-error pcurve when an ellipse's radial projection is the cylinder circle."""
+    curve = BRepAdaptor_Curve(edge.wrapped)
+    ellipse = curve.Ellipse()
+    cylinder = BRepAdaptor_Surface(face.wrapped).Cylinder()
+    origin = cq.Vector(*cylinder.Location().Coord())
+    x, y, axis = (cq.Vector(*item.Direction().Coord()) for item in
+                  (cylinder.XAxis(), cylinder.YAxis(), cylinder.Axis()))
+    center = cq.Vector(*ellipse.Location().Coord()) - origin
+    avec = cq.Vector(*ellipse.XAxis().Direction().Coord()) * ellipse.MajorRadius()
+    bvec = cq.Vector(*ellipse.YAxis().Direction().Coord()) * ellipse.MinorRadius()
+    ax, ay, bx, by = avec.dot(x), avec.dot(y), bvec.dot(x), bvec.dot(y)
+    radius = cylinder.Radius()
+    if not math.isfinite(radius) or radius <= 0:
+        return None
+    radial_errors = (abs(math.hypot(ax, ay) - radius), abs(math.hypot(bx, by) - radius),
+                     abs(ax * bx + ay * by) / radius, abs(center.dot(x)), abs(center.dot(y)))
+    if not all(math.isfinite(value) for value in radial_errors) or math.fsum(radial_errors) > 1e-9:
+        return None
+
+    first, last = curve.FirstParameter(), curve.LastParameter()
+    if (not all(math.isfinite(value) for value in (first, last))
+            or not 0 < last - first <= math.tau + 1e-9 / radius
+            or not curve.IsPeriodic() or abs(curve.Period() - math.tau) * radius > 1e-9
+            or len(edge.Vertices()) != (1 if edge.IsClosed() else 2)):
+        return None
+
+    determinant = ax * by - ay * bx
+    if not math.isfinite(determinant) or determinant == 0:
+        return None
+    sign = 1 if determinant > 0 else -1
+    offset = math.atan2(ay, ax)
+    try:
+        old_first = BRepAdaptor_Curve2d(edge.wrapped, face.wrapped).Value(first).X()
+    except RuntimeError:
+        old_first = None
+    if old_first is not None and math.isfinite(old_first):
+        offset += math.tau * round((old_first - offset - sign * first) / math.tau)
+
+    cv, av, bv = center.dot(axis), avec.dot(axis), bvec.dot(axis)
+    degree, segments = 7, max(1, math.ceil((last - first) / .05))
+    boundaries = [first + (last - first) * i / segments for i in range(segments + 1)]
+    points, remainder = [], 0.0
+    for lo, hi in zip(boundaries, boundaries[1:]):
+        mid, span = (lo + hi) / 2, hi - lo
+        coefficients = [math.fsum(
+            (av * math.cos(mid + k * math.pi / 2) + bv * math.sin(mid + k * math.pi / 2))
+            / math.factorial(k) * span ** k * math.comb(k, j) * (-.5) ** (k - j)
+            for k in range(j, degree + 1)) + (cv if j == 0 else 0.0) for j in range(degree + 1)]
+        ordinates = [math.fsum(coefficients[j] * math.comb(i, j) / math.comb(degree, j)
+                               for j in range(i + 1)) for i in range(degree + 1)]
+        ordinates[0] = cv + av * math.cos(lo) + bv * math.sin(lo)
+        ordinates[-1] = cv + av * math.cos(hi) + bv * math.sin(hi)
+        block = [(offset + sign * (lo + span * i / degree), value)
+                 for i, value in enumerate(ordinates)]
+        points.extend(block if not points else block[1:])
+        remainder = max(remainder, math.hypot(av, bv) * (span / 2) ** 8 / math.factorial(8))
+
+    scale = max(1.0, radius, abs(cv), abs(av), abs(bv),
+                *(abs(value) for value in (*origin.toTuple(), *ellipse.Location().Coord())))
+    error_bound = remainder + 1024 * math.ulp(1.0) * scale
+    if not math.isfinite(error_bound) or error_bound > 1e-9:
+        raise ValueError("cylindrical ellipse pcurve exceeds the support error budget")
+
+    poles = TColgp_Array1OfPnt2d(1, len(points))
+    for index, point in enumerate(points, 1):
+        poles.SetValue(index, gp_Pnt2d(*point))
+    knots = TColStd_Array1OfReal(1, len(boundaries))
+    multiplicities = TColStd_Array1OfInteger(1, len(boundaries))
+    for index, value in enumerate(boundaries, 1):
+        knots.SetValue(index, value)
+        multiplicities.SetValue(index, degree + 1 if index in (1, len(boundaries)) else degree)
+    return Geom2d_BSplineCurve(poles, knots, multiplicities, degree)
+
+
+def _cylindrical_ellipse_pcurve_matches(face, edge):
+    try:
+        pcurve = BRepAdaptor_Curve2d(edge.wrapped, face.wrapped)
+    except RuntimeError:
+        return False
+    curve = BRepAdaptor_Curve(edge.wrapped)
+    first, last = curve.FirstParameter(), curve.LastParameter()
+    if BRep_Tool.Range_s(edge.wrapped) != (pcurve.FirstParameter(), pcurve.LastParameter()):
+        return False
+    surface, maximum = BRepAdaptor_Surface(face.wrapped), 0.0
+    for index in range(4097):
+        parameter = first + (last - first) * index / 4096
+        uv = pcurve.Value(parameter)
+        residual = curve.Value(parameter).Distance(surface.Value(uv.X(), uv.Y()))
+        if not math.isfinite(residual):
+            return False
+        maximum = max(maximum, residual)
+    return maximum <= 1e-9
+
+
 def precise_planar_ellipses(shape):
-    """Restore exact face pcurves on native Copy descendants; return shape and actual member map."""
+    """Restore precise planar/cylindrical ellipse pcurves; return shape and actual member map."""
     plans = []
     for face in shape.Faces():
         if face.geomType() == "PLANE":
@@ -316,7 +413,13 @@ def precise_planar_ellipses(shape):
                 if edge.geomType() == "ELLIPSE":
                     pcurve = _ellipse_pcurve(face, edge)
                     if not _ellipse_pcurve_matches(face, edge):
-                        plans.append((face, edge, pcurve))
+                        plans.append((face, edge, pcurve, "planar"))
+        elif face.geomType() == "CYLINDER":
+            for edge in face.Edges():
+                if edge.geomType() == "ELLIPSE" and not _cylindrical_ellipse_pcurve_matches(face, edge):
+                    pcurve = _cylindrical_ellipse_pcurve(face, edge)
+                    if pcurve is not None:
+                        plans.append((face, edge, pcurve, "cylindrical"))
     if not plans:
         return shape, {}
     if not shape.isValid():
@@ -373,16 +476,18 @@ def precise_planar_ellipses(shape):
                 if {mapped[item] for item in _native_copy_members(parent, kind)} != set(_native_copy_members(child, kind)):
                     raise ValueError("ellipse pcurve copy changed native incidence")
     builder = BRep_Builder()
-    for face, edge, pcurve in plans:
+    for face, edge, pcurve, support_kind in plans:
         target_face, target_edge = mapped[face], mapped[edge]
         tolerance, interval = BRep_Tool.Tolerance_s(edge.wrapped), BRep_Tool.Range_s(edge.wrapped)
         if not math.isfinite(tolerance) or tolerance < 0:
-            raise ValueError("planar ellipse has an invalid native tolerance")
+            raise ValueError(f"{support_kind} ellipse has an invalid native tolerance")
         builder.UpdateEdge(target_edge.wrapped, pcurve, target_face.wrapped, tolerance)
         builder.Range(target_edge.wrapped, target_face.wrapped, *interval)
+        matches = (_ellipse_pcurve_matches(target_face, target_edge) if support_kind == "planar"
+                   else _cylindrical_ellipse_pcurve_matches(target_face, target_edge))
         if (BRep_Tool.Tolerance_s(target_edge.wrapped) != tolerance
                 or BRep_Tool.Range_s(target_edge.wrapped) != interval
-                or not _ellipse_pcurve_matches(target_face, target_edge)):
+                or not matches):
             raise ValueError("restored ellipse pcurve failed exact support validation")
     if not copied.isValid():
         raise ValueError("restored ellipse pcurve produced an invalid shape")

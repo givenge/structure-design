@@ -32,6 +32,7 @@ jobs:
       backend_tests: ${{ steps.select.outputs.backend_tests }}
       backend_pdf: ${{ steps.select.outputs.backend_pdf }}
       solver: ${{ steps.select.outputs.solver }}
+      solver_tests: ${{ steps.select.outputs.solver_tests }}
       frontend: ${{ steps.select.outputs.frontend }}
       frontend_full: ${{ steps.select.outputs.frontend_full }}
       frontend_files: ${{ steps.select.outputs.frontend_files }}
@@ -71,6 +72,7 @@ jobs:
     env:
       BACKEND_FULL: ${{ needs.changes.outputs.backend_full }}
       BACKEND_TESTS: ${{ needs.changes.outputs.backend_tests }}
+      SOLVER_TESTS: ${{ needs.changes.outputs.solver_tests }}
       FRONTEND_FULL: ${{ needs.changes.outputs.frontend_full }}
       FRONTEND_FILES: ${{ needs.changes.outputs.frontend_files }}
       BROWSER_FULL: ${{ needs.changes.outputs.browser_full }}
@@ -117,9 +119,14 @@ jobs:
             IFS=',' read -r -a test_targets <<< "$BACKEND_TESTS"
             sh scripts/test-backend.sh -q --tb=short "${test_targets[@]}"
           fi
-      - name: Run solver baselines
+      - name: Run affected solver baseline tests
         if: needs.changes.outputs.solver == 'true'
-        run: .venv/bin/python -m unittest discover -s scripts/solvers -p 'test_baselines.py'
+        run: |
+          test -n "$SOLVER_TESTS"
+          IFS=',' read -r -a solver_tests <<< "$SOLVER_TESTS"
+          for solver_test in "${solver_tests[@]}"; do
+            .venv/bin/python -m unittest discover -s scripts/solvers -p "$solver_test"
+          done
       - name: Run frontend tests
         if: needs.changes.outputs.frontend == 'true'
         working-directory: frontend

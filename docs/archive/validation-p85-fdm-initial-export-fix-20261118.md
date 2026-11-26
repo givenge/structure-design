@@ -1,0 +1,23 @@
+## 2026-11-18：P4.1正拔模方向修正与FDM真实首建缺陷
+
+P4.1修正重新验收完成：长宽为最大外包络，正角内外壁向+Z扩大、水平厚保持wall；盖/孔销/开孔/卡扣/同版STEP图纸跟随真实壁位置。耗尽圆角含EPS邻域明确拒绝，真实API两路径保留旧版本及所有工件；微角关联消费者共用零有效斜率。57不同功能节点与独立源码审阅通过；最终cad fbc14c26/drawing3bde3a22。完整原命令、源码、失败及探针已[归档](validation-p85-molding-draft-fix-20261118.md)，[最终收据](../../.artifacts/p85-molding-draft-fix-20261118/final-receipt.json)。没有重跑无关全量或真实模具。
+
+实际末轮命令`sh scripts/test-backend.sh backend/tests/test_shell_pull_direction.py::test_subthreshold_shell_consumers_match_zero_draft_geometry_and_drawing --basetemp .artifacts/p85-molding-draft-fix-20261118/pytest-consumers-01 -q`为4passed/7.02s；H1000/lid100微角两侧的7种实体与零角一致，两真实STEP OCP读回、壁/开口图纸映射和微角不作实际角标均通过。既有core-03为7passed、references-01为18passed、attachments-03为10passed，其余合格节点保留原源码时点，不冒充全部在最终SHA重跑。
+
+随后真实`.venv/bin/python .artifacts/p85-real-model-fdm-20261118/run_fdm.py .artifacts/p85-real-model-fdm-20261118/run-01` exit1，UTC06:40:29–06:41:15，gpt-6-luna/0.2，7个实际provider请求，v2 task completed；真实invalid_tool_arguments后模型自行改正，单原子步骤先设置FDM/PLA再创建60×40×20wall/floor2R0draft0 shell。B-rep/global定向/材料快照/整体STL、STEP、BOM工具成功，但geometry.part_fdm_exports=[]且没有part FDM规则，工程门失败。原[任务、项目、模型回复与失败收据](../../.artifacts/p85-real-model-fdm-20261118/run-01/runner-receipt.json)保留。旧runner在下载前断言，未保存STEP/STL原字节；临时库已清理，不能伪造其下载证据。已调整runner先保全整体下载并明确报错，新产品修正/真实API验收尚在进行，P4.6重开，不计FDM/P8.5通过。全部配置副本/临时库清理，正式库未打开，凭据未输出。
+
+## 2026-11-18：首次FDM原生零件导出修复验收
+
+修复只涉及 backend/app/service.py 和 backend/tests/test_requirements.py。首次原子变更设置FDM材料并创建原生shell时，在CAD输入序列化前非剪枝补齐缺失原生根定义和默认实例；实际CAD后仍执行权威同步。已存在的定义、材料、pose、副本、datum和人工删除实例保持。active split来源不生成ghost根；抑制/回滚后重新活跃原根正常补齐。独立[源码审阅](../../.artifacts/p85-fdm-initial-export-fix-20261118/review.md)结论Ship。
+
+12个不同节点已有合格证据，原[source receipt](../../.artifacts/p85-fdm-initial-export-fix-20261118/final-receipt.json)、[逐节点映射](../../.artifacts/p85-fdm-initial-export-fix-20261118/qualified-nodeids.json)、[交接](../../.artifacts/p85-fdm-initial-export-fix-20261118/HANDOFF.md)保留每次argv/UTC/SHA与原失败。before-01真实HTTP复现part exports缺失；after-01测试误用第二shell撞领域限制，且完整前移sync预案会剪掉split快照，已改非剪枝；after-03新增恢复fixture保留旧v1 checks而在CAD前失败，修fixture清旧几何/检查/装配后仅重验这两参数，产品未改。
+
+| 原执行收据 | 实际命令与结果 |
+| --- | --- |
+| [after-02.json](../../.artifacts/p85-fdm-initial-export-fix-20261118/after-02.json) | `sh scripts/test-backend.sh backend/tests/test_requirements.py::test_first_atomic_fdm_shell_has_version_bound_part_export_checks_and_bom backend/tests/test_requirements.py::test_first_fdm_shell_cad_failure_keeps_snapshot_and_all_artifacts backend/tests/test_requirements.py::test_fdm_split_batch_recompute_preserves_material_pose_copies_and_datums backend/tests/test_requirements.py::test_blank_cnc_stock_pocket_and_counterbore_produce_real_step --basetemp .artifacts/p85-fdm-initial-export-fix-20261118/pytest-after-02 -q`；5 passed, 1 warning in 9.43s，exit0，命令总耗时10.111s。 |
+| [after-03.json](../../.artifacts/p85-fdm-initial-export-fix-20261118/after-03.json) | `sh scripts/test-backend.sh backend/tests/test_requirements.py::test_fdm_split_history_reactivation_exports_missing_native_roots backend/tests/test_feature_rollback_api.py::test_split_deleted_instance_stays_deleted_across_cursor_transitions backend/tests/test_requirements.py::test_project_keeps_multiple_parametric_bodies_owned_recomputable_and_exported_separately backend/tests/test_requirements.py::test_fdm_print_orientation_closed_stl_and_user_threshold_checks backend/tests/test_materials.py::test_current_catalog_part_selection_and_bom_are_version_bound backend/tests/test_api.py::test_http_batch_changes_recompute_and_commit_one_real_cad_version --basetemp .artifacts/p85-fdm-initial-export-fix-20261118/pytest-after-03 -q`；2 failed, 5 passed, 1 warning in 42.04s，exit1，命令总耗时42.742s。 |
+| [after-04.json](../../.artifacts/p85-fdm-initial-export-fix-20261118/after-04.json) | `sh scripts/test-backend.sh backend/tests/test_requirements.py::test_fdm_split_history_reactivation_exports_missing_native_roots --basetemp .artifacts/p85-fdm-initial-export-fix-20261118/pytest-after-04 -q`；2 passed, 1 warning in 3.02s，exit0，命令总耗时3.624s。 |
+
+最终service SHA `cee57e27d3d7b083ebf615870e8667335514e8437d8696c11ec6ec8592869751`，test_requirements SHA `a4a9975086ee88e4ccbde2b6f54018431902be5dcb06e8bb5995c7fde046788d`。各批源码时点分别记录；最终active split过滤仅影响来源判定，未将先前5节点冒称最终SHA重跑。真实API首FDM的同版零件STL1484bytes/28三角面、闭合边、bbox60×40×20、STEP单solid/V11712mm³、BOM14.52288g通过。
+
+已有service→test_requirements和store→test_tasks选择器映射覆盖这些新增节点；没有新增未知路径，不需修改CI映射。未全量测试、重新导入旧STEP矩阵或真实模型；后续真实FDM run-02见[四工艺验收](validation-p85-real-model-four-processes-20261118.md)。原生首建修复不涵盖首次新boolean split结果的零件FDM出口，也未新增同batch先建根再设置该新definition工艺/副本能力；这些限制保留在当前计划，不能由本收据宣称支持。

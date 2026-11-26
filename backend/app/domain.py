@@ -11,6 +11,7 @@ from uuid import uuid4
 from pydantic import Field, model_serializer, model_validator
 
 from .base import StrictModel
+from .expressions import NamedParameter, Quantity, UNITS, expression_references, resolve_parameter_expressions
 from .arc_geometry import validate_arc_support
 from .materials import ManufacturingSettings, SheetMetalBendData
 
@@ -644,6 +645,7 @@ class BrepDatumSource(StrictModel):
     reference_id: str = Field(min_length=69, max_length=69, pattern=r"^brep_[a-f0-9]{64}$")
     fingerprint: str = Field(min_length=64, max_length=64, pattern=r"^[a-f0-9]{64}$")
     design_version: int = Field(ge=1)
+    topology_origin: TopologyOrigin | None = None
     kind: Literal["face", "vertex", "edge"] = "face"
     source_key: TopologySourceKey | None = None
     source_plane: DatumSourcePlane | None = None
@@ -653,6 +655,8 @@ class BrepDatumSource(StrictModel):
 
     @model_validator(mode="after")
     def attachment_kind(self):
+        if self.topology_origin is not None and self.topology_origin.design_version != self.design_version:
+            raise ValueError("Datum source origin must identify its saved source revision")
         if (self.kind == "face" and self.source_point_mm is not None
                 or self.kind != "face" and self.source_plane is not None):
             raise ValueError("A datum attachment contains only the geometry of its source kind")
@@ -1232,6 +1236,27 @@ PARAMETERS = {
     "sweep": SweepParameters, "loft": LoftParameters,
 }
 
+FEATURE_PARAMETER_UNITS = {
+    kind: {name: ("deg" if name in ("draft_angle", "angle_degrees") else
+                  "scalar" if name in ("count", "row_count", "channel_expected_port_count") else "mm")
+           for name, schema in model.model_json_schema()["properties"].items()
+           if name not in ("topology_design_version", "face_topology_design_version")
+           and any(option.get("type") in ("number", "integer")
+                   for option in schema.get("anyOf", [schema]))}
+    for kind, model in PARAMETERS.items()
+}
+SKETCH_CONSTRAINT_UNITS = {
+    **dict.fromkeys(("length", "distance", "horizontal_distance", "vertical_distance", "radius", "diameter", "offset"), "mm"),
+    **dict.fromkeys(("angle", "orientation", "arc_angle"), "deg"), "fixed_point": "scalar",
+}
+
+
+class ParameterBinding(StrictModel):
+    target: Literal["feature", "sketch_constraint"]
+    target_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    field: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    expression: str = Field(min_length=1, max_length=512)
+
 SOLID_ROOT_TYPES = frozenset(("extrude", "revolve", "sweep", "loft"))
 
 
@@ -1412,6 +1437,10 @@ class SketchSectionSource(StrictModel):
         return self
 
 
+class SketchEllipseSectionSource(SketchSectionSource):
+    curve_type: Literal["ellipse"] = "ellipse"
+
+
 class SketchSectionLoopComponent(StrictModel):
     entity_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
     source_face_key: TopologySourceKey
@@ -1494,7 +1523,7 @@ class SketchConstraint(StrictModel):
     driving: bool = True
     pattern: Union[SketchLinearPattern, SketchCircularPattern, SketchRectangularPattern] | None = None
     projection_source: SketchProjectionSource | None = None
-    section_source: SketchSectionSource | SketchSectionLoopSource | None = None
+    section_source: SketchSectionSource | SketchEllipseSectionSource | SketchSectionLoopSource | None = None
 
     @model_serializer(mode="wrap")
     def serialize(self, handler):
@@ -1612,8 +1641,10 @@ class Sketch(StrictModel):
             if constraint.kind == "model_projection" and (types[0] not in ("line", "circle", "arc")
                     or len(constraint.projection_source.endpoint_source_keys) != (0 if types[0] == "circle" else 2)):
                 raise ValueError("Model projection binds one circle without endpoints or one finite line/arc with two endpoints")
-            if constraint.kind == "model_section" and types != (["line"] * 4 if isinstance(constraint.section_source, SketchSectionLoopSource) else ["circle"]):
-                raise ValueError("Model section binds one complete Circle or one four-LINE closed loop")
+            section_kind = ("line" if isinstance(constraint.section_source, SketchSectionLoopSource)
+                            else "ellipse" if isinstance(constraint.section_source, SketchEllipseSectionSource) else "circle")
+            if constraint.kind == "model_section" and types != (["line"] * 4 if section_kind == "line" else [section_kind]):
+                raise ValueError("Model section binds one complete Circle, one complete Ellipse or one four-LINE closed loop")
             if isinstance(constraint.section_source, SketchSectionLoopSource):
                 coordinates = {}
                 for component in constraint.section_source.components:
@@ -1633,7 +1664,8 @@ class Sketch(StrictModel):
                 if any(entity.type == "line" and math.dist(entity.start, entity.end) <= 1e-9
                        for entity in self.entities if entity.entity_id in sources):
                     raise ValueError(f"{constraint.kind.replace('_', ' ').capitalize()} source line cannot be degenerate")
-            if any(item in types for item in ("ellipse", "spline")) and constraint.kind != "fixed":
+            if any(item in types for item in ("ellipse", "spline")) and constraint.kind != "fixed" and not (
+                    constraint.kind == "model_section" and section_kind == "ellipse"):
                 raise ValueError("Ellipses and periodic splines currently support only fixed constraints")
             if "point" in types and constraint.kind not in ("fixed", "coincident", "distance", "horizontal_distance", "vertical_distance", "midpoint", "point_on_line", "symmetry"):
                 raise ValueError("A reference point supports only fixed, coincident, distance, horizontal_distance, vertical_distance, midpoint, point_on_line and symmetry constraints")
@@ -1733,13 +1765,16 @@ class Feature(StrictModel):
     depends_on: list[str] = Field(default_factory=list)
     target_definition_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     topology_origin: TopologyOrigin | None = None
-    status: Literal["dirty", "valid", "failed"] = "dirty"
+    suppressed: bool = False
+    status: Literal["dirty", "valid", "failed", "suppressed"] = "dirty"
     diagnostics: list[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=now)
     modified_at: str = Field(default_factory=now)
 
     @model_validator(mode="after")
     def validate_parameters(self):
+        if self.suppressed != (self.status == "suppressed"):
+            raise ValueError("Feature suppression must match its status")
         if self.type not in PARAMETERS:
             raise ValueError(f"unsupported_feature: {self.type}")
         validated_parameters = PARAMETERS[self.type].model_validate(self.parameters)
@@ -1858,7 +1893,10 @@ class Project(StrictModel):
     spec: Specification = Field(default_factory=Specification)
     rule_set: ManufacturingRuleSet = Field(default_factory=ManufacturingRuleSet)
     features: list[Feature] = Field(default_factory=list, max_length=100)
+    rollback_before_feature_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
     sketches: list[Sketch] = Field(default_factory=list, max_length=100)
+    named_parameters: list[NamedParameter] = Field(default_factory=list, max_length=100)
+    parameter_bindings: list[ParameterBinding] = Field(default_factory=list, max_length=200)
     part_definitions: list[PartDefinition] = Field(default_factory=list, max_length=1000)
     instances: list[PartInstance] = Field(default_factory=list, max_length=128)
     joints: list[Joint] = Field(default_factory=list, max_length=1000)
@@ -1873,8 +1911,182 @@ class Project(StrictModel):
     locked_parameters: list[str] = Field(default_factory=list)
     ai_paused: bool = False
 
+    @property
+    def history_features(self):
+        if self.rollback_before_feature_id is None:
+            return self.features
+        position = next((index for index, item in enumerate(self.features)
+                         if item.feature_id == self.rollback_before_feature_id), None)
+        if position is None:
+            raise ValueError("invalid_rollback_position: 回滚位置的特征不存在")
+        return self.features[:position]
+
+    @property
+    def active_features(self):
+        return [item for item in self.history_features if not item.suppressed]
+
+    @property
+    def evaluation_sketch_ids(self):
+        if self.rollback_before_feature_id is None:
+            return {item.sketch_id for item in self.sketches}
+        referenced = {feature.parameters.get(key) for feature in self.active_features
+                      for key in ("sketch_id", "profile_sketch_id", "path_sketch_id")}
+        referenced.update(value for feature in self.active_features for value in feature.parameters.get("section_sketch_ids", []))
+        return {item.sketch_id for item in self.sketches if item.sketch_id in referenced or (
+            item.datum_id is None and not any(constraint.projection_source or constraint.section_source
+                                             for constraint in item.constraints))}
+
+    @property
+    def evaluation_datum_ids(self):
+        keys = {(item.datum_definition_id, item.datum_id) for item in self.sketches
+                if item.sketch_id in self.evaluation_sketch_ids and item.datum_id is not None}
+        for feature in self.active_features:
+            for definition in self.part_definitions:
+                if definition.definition_id == feature.target_definition_id or definition.source_part_id in feature.depends_on:
+                    keys.update((definition.definition_id, feature.parameters[key])
+                                for key in ("datum_id", "axis_datum_id", "neutral_plane_datum_id")
+                                if feature.parameters.get(key))
+        return keys
+
+    @property
+    def suppressed_definition_ids(self):
+        by_id = {item.feature_id: item for item in self.features}
+        return {item.definition_id for item in self.part_definitions if (
+            item.source_part_id in by_id and by_id[item.source_part_id].suppressed
+            or item.source_part_id not in by_id and any(
+                source in by_id and by_id[source].suppressed and by_id[source].type == "boolean"
+                and by_id[source].parameters["operation"] == "split" for source in item.source_feature_ids))}
+
+    @property
+    def inactive_definition_ids(self):
+        by_id = {item.feature_id: item for item in self.features}
+        rolled_back = set(by_id) - {item.feature_id for item in self.history_features}
+        dormant = {item.definition_id for item in self.part_definitions if item.source_part_id in rolled_back or (
+            item.source_part_id not in by_id and any(source in rolled_back and by_id[source].type == "boolean"
+                and by_id[source].parameters["operation"] == "split" for source in item.source_feature_ids))}
+        consumed = {item.parameters["tool_feature_id"] for item in self.active_features if item.type == "boolean"}
+        consumed.update(item.parameters["target_feature_id"] for item in self.active_features
+                        if item.type == "boolean" and item.parameters["operation"] == "split")
+        return self.suppressed_definition_ids | dormant | {item.definition_id for item in self.part_definitions
+                                                if item.source_part_id in consumed}
+
+    def validate_rollback(self):
+        if self.rollback_before_feature_id is None:
+            return
+        dormant = {item.feature_id for item in self.features} - {item.feature_id for item in self.history_features}
+        for feature in self.active_features:
+            missing = dormant.intersection([*feature.depends_on,
+                feature.parameters.get("target_feature_id"), feature.parameters.get("tool_feature_id")])
+            if missing:
+                raise ValueError(f"rollback_dependency: {feature.feature_id} -> {', '.join(sorted(missing))}")
+        for sketch in self.sketches:
+            if sketch.sketch_id not in self.evaluation_sketch_ids:
+                continue
+            for constraint in sketch.constraints:
+                source = constraint.projection_source or constraint.section_source
+                if source and source.source_feature_id in dormant:
+                    raise ValueError(f"rollback_dependency: sketch:{sketch.sketch_id} -> {source.source_feature_id}")
+
+    def validate_suppression(self):
+        suppressed = {item.feature_id for item in self.features if item.suppressed}
+        if not suppressed:
+            return
+        for feature in self.active_features:
+            missing = suppressed.intersection([*feature.depends_on,
+                feature.parameters.get("target_feature_id"), feature.parameters.get("tool_feature_id")])
+            if missing:
+                raise ValueError(f"suppressed_dependency: {feature.feature_id} -> {', '.join(sorted(missing))}")
+        for item in [*self.named_parameters, *self.parameter_bindings]:
+            for ref in expression_references(item.expression):
+                if ref.startswith("feature:") and ref.split(":", 1)[1].split(".", 1)[0] in suppressed:
+                    raise ValueError(f"suppressed_parameter_source: {ref}")
+        for sketch in self.sketches:
+            if sketch.sketch_id not in self.evaluation_sketch_ids:
+                continue
+            for constraint in sketch.constraints:
+                source = constraint.projection_source or constraint.section_source
+                if source and source.source_feature_id in suppressed:
+                    raise ValueError(f"suppressed_dependency: sketch:{sketch.sketch_id} -> {source.source_feature_id}")
+        inactive = self.suppressed_definition_ids
+        instances = {item.instance_id: item for item in self.instances}
+        for definition in self.part_definitions:
+            for datum in definition.datums:
+                instance = instances.get(datum.topology_source.part_id) if datum.topology_source else None
+                if (definition.definition_id, datum.datum_id) not in self.evaluation_datum_ids and self.rollback_before_feature_id is not None:
+                    continue
+                if datum.status == "valid" and datum.topology_source and (
+                    definition.definition_id in inactive or instance and instance.definition_id in inactive):
+                    raise ValueError(f"suppressed_dependency: datum:{datum.datum_id}")
+        for item in [*self.joints, *self.mates]:
+            if item.status == "valid" and any(instances.get(key) and instances[key].definition_id in inactive
+                for key in (item.parent_instance_id, item.child_instance_id)):
+                raise ValueError("suppressed_dependency: 有效配合或关节仍使用被抑制零件")
+        for annotation in self.drawing_annotations:
+            instance = instances.get(annotation.brep_part_id)
+            if annotation.feature_id in suppressed or instance and instance.definition_id in inactive:
+                raise ValueError(f"suppressed_dependency: annotation:{annotation.annotation_id}")
+
+    def resolve_parameters(self, *, apply=False):
+        definitions = {item.name: (item.expression, item.unit) for item in self.named_parameters}
+        if len(definitions) != len(self.named_parameters):
+            raise ValueError("duplicate_parameter: 命名参数名称须唯一")
+        targets = set()
+        features = {item.feature_id: item for item in self.features}
+        dimensions = {}
+        for feature in self.features:
+            for field, unit in FEATURE_PARAMETER_UNITS.get(feature.type, {}).items():
+                value = feature.parameters.get(field)
+                if type(value) in (int, float):
+                    dimensions[f"feature:{feature.feature_id}.{field}"] = (value, unit)
+        for sketch in self.sketches:
+            for constraint in sketch.constraints:
+                unit = SKETCH_CONSTRAINT_UNITS.get(constraint.kind) if constraint.driving else None
+                if unit and constraint.value is not None:
+                    dimensions[f"sketch:{sketch.sketch_id}.{constraint.constraint_id}"] = (constraint.value, unit)
+        feature_updates, sketch_updates = {}, {}
+        for binding in self.parameter_bindings:
+            key = (binding.target, binding.target_id, binding.field)
+            context = f"{binding.target}:{binding.target_id}.{binding.field}"
+            if key in targets:
+                raise ValueError(f"duplicate_parameter_binding: {context}")
+            targets.add(key)
+            reference = f"{'feature' if binding.target == 'feature' else 'sketch'}:{binding.target_id}.{binding.field}"
+            if binding.target == "feature":
+                feature = features.get(binding.target_id)
+                unit = FEATURE_PARAMETER_UNITS.get(feature.type, {}).get(binding.field) if feature else None
+                if unit:
+                    dimensions.setdefault(reference, (feature.parameters.get(binding.field), unit))
+            if reference not in dimensions:
+                raise ValueError(f"invalid_parameter_target: {context}，请选择现有特征数值或驱动草图尺寸")
+            definitions[reference] = (binding.expression, dimensions[reference][1])
+        values = resolve_parameter_expressions(definitions, {
+            name: Quantity(value, UNITS[unit].dimension) for name, (value, unit) in dimensions.items()
+            if type(value) in (int, float)})
+        for binding in self.parameter_bindings:
+            reference = f"{'feature' if binding.target == 'feature' else 'sketch'}:{binding.target_id}.{binding.field}"
+            previous, _ = dimensions[reference]
+            value = values[reference].value
+            if not apply and previous != value:
+                raise ValueError(f"stale_parameter_value: {reference} 的尺寸与表达式不一致")
+            if binding.target == "feature":
+                feature_updates.setdefault(binding.target_id, {}).update({binding.field: value})
+            else:
+                sketch_updates.setdefault(binding.target_id, {}).update({binding.field: value})
+        for item in self.named_parameters:
+            item.value = values[item.name].value / UNITS[item.unit].value
+        if apply:
+            self.features = [Feature.model_validate({**item.model_dump(), "parameters": {
+                **item.parameters, **feature_updates[item.feature_id]}}) if item.feature_id in feature_updates else item
+                for item in self.features]
+            self.sketches = [Sketch.model_validate({**item.model_dump(), "constraints": [
+                {**constraint.model_dump(), "value": sketch_updates[item.sketch_id].get(constraint.constraint_id, constraint.value)}
+                for constraint in item.constraints]}) if item.sketch_id in sketch_updates else item for item in self.sketches]
+
     @model_validator(mode="after")
     def graph(self):
+        self.validate_rollback()
+        self.validate_suppression()
+        self.resolve_parameters()
         dependency_order(self.features)
         if len({sketch.sketch_id for sketch in self.sketches}) != len(self.sketches):
             raise ValueError("Sketch IDs must be unique within the project")
@@ -1950,7 +2162,7 @@ class Project(StrictModel):
                 datum = next((item for item in definition.datums if item.datum_id == sketch.datum_id), None) if definition else None
                 entity = next(item for item in sketch.entities if item.entity_id == constraint.entity_ids[0])
                 profile_types = sorted(item.type for item in profile.entities) if profile else []
-                expected_profile = {"line": ["line"] * 4, "circle": ["circle"], "arc": ["arc", "line"]}[entity.type]
+                expected_profile = {"line": ["line"] * 4, "circle": ["circle"], "ellipse": ["circle"], "arc": ["arc", "line"]}[entity.type]
                 if (producer is None or producer.type != "extrude" or producer.depends_on
                         or producer.created_at != source.source_feature_created_at
                         or definition is None or definition.import_id is not None
@@ -1968,7 +2180,8 @@ class Project(StrictModel):
                                             for item in source.components) and all(
                                         item.endpoint_source_key == _line_loop_key(raw_sketch, raw_source, constraint.constraint_id, "vertex", item.source_axial_edge_key)
                                         for item in source.endpoints)) if isinstance(source, SketchSectionLoopSource) else (
-                                            source.component_source_key == section_component_key(raw_sketch, raw_source, constraint.constraint_id))
+                                            source.component_source_key == section_component_key(raw_sketch, raw_source, constraint.constraint_id,
+                                                                                             curve_type=source.curve_type if isinstance(source, SketchEllipseSectionSource) else "circle"))
                     if (definition.kind != "manufactured" or producer.target_definition_id is not None
                             or datum.topology_source is not None or not identities_match):
                         raise ValueError("Section requires its new component identity and an independent native plane context")
@@ -2036,12 +2249,17 @@ class Project(StrictModel):
                 datum = next((item for item in owner_definitions[0].datums if item.datum_id == datum_id), None)
                 if datum is None or datum.kind != expected_kind or datum.status != "valid":
                     raise ValueError(f"Feature requires a valid {expected_kind} datum on its target body")
-                if datum.topology_source is not None and datum.topology_source.design_version != self.current_version:
+                if (feature in self.active_features and self.geometry is not None and datum.topology_source is not None
+                        and datum.topology_source.design_version != self.current_version):
                     raise ValueError("Datum-driven feature cannot use a stale topology datum")
         for definition in self.part_definitions:
             for datum in definition.datums:
                 source = datum.topology_source
                 if source is None or datum.status != "valid" or self.geometry is None:
+                    continue
+                if (self.rollback_before_feature_id is not None
+                        and (source.design_version != self.current_version or source.topology_origin is not None)
+                        and (definition.definition_id, datum.datum_id) not in self.evaluation_datum_ids):
                     continue
                 part = next((item for item in self.geometry.get("parts", []) if item.get("part_id") == source.part_id), None)
                 reference = next((item for item in (part or {}).get("topology_refs", [])
@@ -2402,8 +2620,9 @@ class Project(StrictModel):
                     raise ValueError("Sheet metal export must match a current manufactured instance")
         if self.geometry and self.part_definitions:
             expected_instances = {instance.instance_id for instance in self.instances
-                                  if definitions[instance.definition_id].source_part_id is not None
-                                  or definitions[instance.definition_id].source_has_geometry}
+                                  if instance.definition_id not in self.inactive_definition_ids and (
+                                      definitions[instance.definition_id].source_part_id is not None
+                                      or definitions[instance.definition_id].source_has_geometry)}
             part_ids = [part.get("part_id") for part in self.geometry.get("parts", [])]
             if len(part_ids) != len(set(part_ids)) or set(part_ids) != expected_instances:
                 raise ValueError("CAD geometry parts must match the current generated and imported part instances")
@@ -2490,7 +2709,7 @@ class Project(StrictModel):
             consumed_roots = set()
             # shortcut: Boolean operands are native freeform roots and tools have no modifiers; add body snapshots to extend this.
             for feature in self.features:
-                if feature.type != "boolean":
+                if feature.type != "boolean" or feature.suppressed:
                     continue
                 target_id = feature.parameters["target_feature_id"]
                 tool_id = feature.parameters["tool_feature_id"]
@@ -2504,7 +2723,7 @@ class Project(StrictModel):
                 consumed_tools[tool_id] = feature.feature_id
                 if feature.parameters["operation"] == "split":
                     consumed_roots.add(target_id)
-                for other in self.features:
+                for other in self.active_features:
                     if other is not feature and tool_id in other.depends_on:
                         raise ValueError("A boolean tool body must not have dependent features")
                     if (feature.parameters["operation"] == "split" and other is not feature

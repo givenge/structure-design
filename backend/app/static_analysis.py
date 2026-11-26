@@ -312,6 +312,7 @@ def validate_static_request(project: Project, request: StaticAnalysisRequest):
     part = next((GeometryPart.model_validate(item) for item in geometry.get("parts", [])
                  if item.get("part_id") == request.instance_id), None)
     if (instance is None or definition is None or definition.kind != "manufactured"
+            or instance.definition_id in project.inactive_definition_ids
             or definition.manufacturing is None or part is None or part.kind != "manufactured"):
         raise ValueError("Static analysis requires one current manufactured part with a material snapshot")
     material = definition.manufacturing.material

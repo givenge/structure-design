@@ -77,12 +77,12 @@ def original_opening(project):
     wall, width = shell["wall_thickness"], shell["width"]
     draft = math.tan(math.radians(shell["draft_angle"]))
     if p["side"] == "front":
-        bottom, top = wall + p["z"] * draft + EPS, wall + (p["z"] + p["height"]) * draft + EPS
+        bottom, top = wall + (shell["height"] - p["z"]) * draft + EPS, wall + (shell["height"] - p["z"] - p["height"]) * draft + EPS
         points = ((-EPS, p["z"]), (bottom, p["z"]), (top, p["z"] + p["height"]),
                   (-EPS, p["z"] + p["height"]))
     else:
-        bottom = width - wall - p["z"] * draft - EPS
-        top = width - wall - (p["z"] + p["height"]) * draft - EPS
+        bottom = width - wall - (shell["height"] - p["z"]) * draft - EPS
+        top = width - wall - (shell["height"] - p["z"] - p["height"]) * draft - EPS
         points = ((bottom, p["z"]), (width + EPS, p["z"]),
                   (width + EPS, p["z"] + p["height"]), (top, p["z"] + p["height"]))
     wire = cq.Wire.makePolygon([cq.Vector(0, y, z) for y, z in points], close=True)
@@ -99,7 +99,7 @@ def assert_tool_roles(project, shape):
     shell = feature(project, "shell")["parameters"]
     x, xmax, z, zmax = p["x"], p["x"] + p["width"], p["z"], p["z"] + p["height"]
     draft = math.tan(math.radians(shell["draft_angle"]))
-    lower_depth, upper_depth = (shell["wall_thickness"] + level * draft + 2 * EPS for level in (z, zmax))
+    lower_depth, upper_depth = (shell["wall_thickness"] + (shell["height"] - level) * draft + 2 * EPS for level in (z, zmax))
     outer = -EPS if p["side"] == "front" else shell["width"] + EPS
     lower_inner = outer + lower_depth if p["side"] == "front" else outer - lower_depth
     upper_inner = outer + upper_depth if p["side"] == "front" else outer - upper_depth

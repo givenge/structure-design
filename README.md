@@ -4,13 +4,13 @@
 
 **继续开发先读 [开发计划与接续记录](docs/development-plan.md)**。其中保存已确认范围、可勾选任务、完成证据、阻塞和下一步；根目录 [AGENTS.md](AGENTS.md) 规定新会话如何核对状态并接续实施。
 
-通用机械 CAD、独立二维制图及专业工作台的现状、缺口和优先级见 [CAD 能力差距分析](docs/cad-gap-analysis.md)；P9–P14 中未勾选的能力仍待实现与验收。
+[2026 年 11 月初 CAD 能力差距复核](docs/cad-gap-analysis.md) 保留通用机械 CAD、独立二维制图及专业工作台的立项依据。
 
 现有技术栈：React + TypeScript + Three.js 编辑器，FastAPI 业务服务，独立进程中的 CadQuery/OCP/OCCT 真实几何内核。参数是设计源，渲染网格由实体离散产生。
 
 文档导航见 [文档索引](docs/README.md)，历史交接与旧验收流水见 [归档索引](docs/archive/README.md)。当前开发状态以开发计划顶部为准；[工程图验收矩阵](docs/drawing-acceptance.md) 保留已验收范围和回归入口。
 
-当前是第一轮可验证的工程基础版本，**不是生产交付或模具设计软件**。详细范围见 [架构与阶段计划](docs/architecture.md)、[接口契约](docs/contract.md)、[CAD 内核调研](docs/cad-kernel.md) 和 [实际验证记录](docs/validation.md)。
+当前是第一轮可验证的工程基础版本，**不是生产交付或模具设计软件**。详细范围见 [架构](docs/architecture.md)、[接口契约](docs/contract.md)、[CAD 内核调研](docs/cad-kernel.md) 和 [实际验证记录](docs/validation.md)。
 
 ## 本地运行
 

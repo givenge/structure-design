@@ -23,7 +23,8 @@ describe("four LINE model Section group", () => {
         driving: true, value: null, positions: null });
     }
     expect(sketchSchema.parse(JSON.parse(JSON.stringify(sketch)))).toEqual(sketch);
-    expect(parseProject({ ...lineSectionProject(), sketches: [...lineSectionProject().sketches, sketch] }).sketches.at(-1)).toEqual(sketch);
+    const project = lineSectionProject(); project.sketches.push(sketch); project.geometry!.sketch_reports.push(lineSectionPreview(sketch).report);
+    expect(parseProject(project).sketches.at(-1)).toEqual(sketch);
   });
   it.each(["components-order", "endpoints-order", "entity-order", "duplicate-face", "duplicate-edge", "duplicate-axis", "duplicate-ref",
     "missing-endpoint", "disconnected", "parent-key", "parent-role-overlap", "shared-coordinate", "third-type", "unknown-field"]) ("rejects malformed %s", (fault) => {

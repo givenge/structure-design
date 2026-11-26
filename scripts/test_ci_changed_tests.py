@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts.ci_changed_tests import (
-    APP_TESTS, ROOT, changed_paths_from_environment, local_changed_paths, run_selected, select,
+    APP_TESTS, ROOT, changed_paths_from_environment, local_changed_paths, main, run_selected, select,
 )
 
 
@@ -25,6 +25,12 @@ class ChangedTestSelection(unittest.TestCase):
                 self.assertEqual(selected["backend_tests"], {
                     "backend/tests/test_api.py", "backend/tests/test_attachments.py",
                     "backend/tests/test_tasks.py", "backend/tests/test_requirements.py",
+                    "backend/tests/test_named_parameters_api.py",
+                    "backend/tests/test_feature_suppression_api.py", "backend/tests/test_feature_suppression_boundaries.py",
+                    "backend/tests/test_feature_history_order.py", "backend/tests/test_feature_history_order_api.py",
+                    "backend/tests/test_feature_rollback_contract.py", "backend/tests/test_feature_rollback_api.py",
+                    "backend/tests/test_feature_rollback_cad.py",
+                    "backend/tests/test_agent_analysis.py",
                 })
                 self.assertFalse(any(selected[key] for key in ("full", "backend_full", "solver", "frontend", "browser")))
 
@@ -61,17 +67,138 @@ class ChangedTestSelection(unittest.TestCase):
         self.assertIn("backend/tests/test_domain_service.py", selected["backend_tests"])
         self.assertNotIn("backend/tests/test_static_analysis.py", selected["backend_tests"])
 
+    def test_named_parameter_changes_select_expression_and_public_consumers(self):
+        selected = select(["backend/app/expressions.py"])
+        self.assertEqual(selected["backend_tests"], {
+            "backend/tests/test_expressions.py", "backend/tests/test_named_parameters_api.py",
+        })
+        self.assertEqual(selected["browser_tests"], {"e2e/named-parameters.pw.ts"})
+        self.assertFalse(any(selected[key] for key in ("full", "backend_full", "solver", "frontend", "browser_full")))
+        for module in ("domain.py", "service.py", "agent.py"):
+            with self.subTest(module=module):
+                selected = select(["backend/app/" + module])
+                self.assertIn("backend/tests/test_named_parameters_api.py", selected["backend_tests"])
+                self.assertIn("e2e/named-parameters.pw.ts", selected["browser_tests"])
+                self.assertFalse(selected["backend_full"])
+
     def test_backend_route_change_also_runs_browser_regression(self):
         selected = select(["backend/app/main.py"])
         self.assertTrue(selected["backend"])
         self.assertTrue(selected["browser"])
         self.assertFalse(selected["frontend"])
 
+    def test_model_analysis_tools_keep_explicit_backend_boundaries(self):
+        for module in ("agent.py", "service.py", "store.py"):
+            with self.subTest(module=module):
+                selected = select(["backend/app/" + module])
+                self.assertIn("backend/tests/test_agent_analysis.py", selected["backend_tests"])
+                if module == "store.py":
+                    self.assertIn("backend/tests/test_analysis_task_receipts.py", selected["backend_tests"])
+                self.assertFalse(any(selected[key] for key in ("full", "backend_full", "solver", "frontend", "browser_full")))
+        selected = select(["backend/tests/test_agent_analysis.py", "backend/tests/test_analysis_task_receipts.py"])
+        self.assertEqual(selected["backend_tests"], {
+            "backend/tests/test_agent_analysis.py", "backend/tests/test_analysis_task_receipts.py",
+        })
+        self.assertFalse(any(selected[key] for key in ("full", "solver", "frontend", "browser")))
+
+    def test_shell_pull_correction_selects_exact_step_and_template_consumers(self):
+        selected = select(["backend/app/cad.py"])
+        self.assertTrue({"backend/tests/test_shell_pull_direction.py", "backend/tests/test_template_topology.py",
+                         "backend/tests/test_template_references.py", "backend/tests/test_lid_topology.py",
+                         "backend/tests/test_opening_topology.py", "backend/tests/test_opening_references.py",
+                         "backend/tests/test_locator_topology.py", "backend/tests/test_locator_references.py"}
+                        <= selected["backend_tests"])
+        self.assertFalse(any(selected[key] for key in ("full", "backend_full", "solver", "frontend", "browser_full")))
+        selected = select(["backend/tests/test_shell_pull_direction.py"])
+        self.assertEqual(selected["backend_tests"], {"backend/tests/test_shell_pull_direction.py"})
+        self.assertFalse(any(selected[key] for key in ("full", "solver", "frontend", "browser")))
+
+    def test_suppression_selects_real_geometry_and_public_boundaries(self):
+        for module in ("domain.py", "service.py", "agent.py", "cad.py", "store.py", "rules.py", "bom.py", "dynamics.py"):
+            with self.subTest(module=module):
+                selected = select(["backend/app/" + module])
+                self.assertTrue({"backend/tests/test_feature_suppression_api.py",
+                                 "backend/tests/test_feature_suppression_boundaries.py"} <= selected["backend_tests"])
+                self.assertIn("e2e/feature-suppression.pw.ts", selected["browser_tests"])
+                self.assertFalse(any(selected[key] for key in ("full", "backend_full", "solver", "browser_full")))
+
     def test_solver_only_change_skips_application_tests(self):
         selected = select(["scripts/solvers/chrono_worker.py"])
         self.assertTrue(selected["solver"])
+        self.assertEqual(selected["solver_tests"], {"test_baselines.py", "test_pendulum_baseline.py"})
         self.assertFalse(selected["backend"])
         self.assertFalse(selected["frontend"])
+
+    def test_pendulum_changes_select_only_the_new_solver_tests(self):
+        for path in ("scripts/solvers/chrono_pendulum_baseline.py", "scripts/solvers/test_pendulum_baseline.py"):
+            with self.subTest(path=path):
+                selected = select([path])
+                self.assertEqual(selected["solver_tests"], {"test_pendulum_baseline.py"})
+                self.assertTrue(selected["solver"])
+                self.assertFalse(any(selected[key] for key in ("full", "backend", "frontend", "browser")))
+
+    def test_existing_solver_boundaries_stay_targeted_and_unknown_helpers_fail(self):
+        for path in ("scripts/solvers/static_analysis_worker.py", "scripts/solvers/chrono-linux-64.lock"):
+            with self.subTest(path=path):
+                selected = select([path])
+                self.assertEqual(selected["solver_tests"], {"test_baselines.py"})
+                self.assertFalse(selected["full"])
+        with self.assertRaisesRegex(ValueError, "SOLVER_TESTS"):
+            select(["scripts/solvers/new_helper.py"])
+        self.assertFalse(select(["scripts/solvers/test_deleted_baseline.py"])["solver"])
+
+    def test_pendulum_cad_and_solver_changes_select_each_subsystem_target(self):
+        selected = select(["scripts/solvers/chrono_pendulum_baseline.py", "scripts/solvers/test_pendulum_baseline.py",
+                           "backend/tests/test_p85_pendulum_cad.py"])
+        self.assertEqual(selected["solver_tests"], {"test_pendulum_baseline.py"})
+        self.assertEqual(selected["backend_tests"], {"backend/tests/test_p85_pendulum_cad.py"})
+        self.assertFalse(any(selected[key] for key in ("full", "backend_full", "frontend", "browser")))
+
+    def test_solver_targets_are_serialized_to_github_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            with patch("sys.argv", ["ci_changed_tests.py", "--files", "scripts/solvers/chrono_worker.py",
+                                    "--github-output", str(output)]):
+                main()
+            values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+            self.assertEqual(values["solver_tests"], "test_baselines.py,test_pendulum_baseline.py")
+            self.assertEqual(values["solver"], "true")
+            self.assertEqual(values["full"], "false")
+
+    def test_suppression_drawing_boundary_uses_pdf_runtime(self):
+        for path in ("backend/app/drawing.py", "backend/tests/test_feature_suppression_boundaries.py"):
+            with self.subTest(path=path):
+                selected = select([path])
+                self.assertIn("backend/tests/test_feature_suppression_boundaries.py", selected["backend_tests"])
+                self.assertTrue(selected["backend_pdf"])
+                self.assertFalse(selected["backend_full"])
+
+    def test_feature_history_selects_order_material_and_public_regressions(self):
+        for module in ("cad.py", "domain.py", "service.py", "agent.py"):
+            with self.subTest(module=module):
+                selected = select(["backend/app/" + module])
+                self.assertTrue({"backend/tests/test_feature_history_order.py",
+                                 "backend/tests/test_feature_history_order_api.py"} <= selected["backend_tests"])
+                self.assertIn("e2e/feature-history-order.pw.ts", selected["browser_tests"])
+                self.assertFalse(any(selected[key] for key in ("full", "backend_full", "solver", "browser_full")))
+
+    def test_rollback_selects_cursor_geometry_and_delivery_boundaries(self):
+        for module in ("cad.py", "domain.py", "service.py", "agent.py", "store.py"):
+            with self.subTest(module=module):
+                selected = select(["backend/app/" + module])
+                self.assertTrue({"backend/tests/test_feature_rollback_contract.py",
+                                 "backend/tests/test_feature_rollback_api.py",
+                                 "backend/tests/test_feature_rollback_cad.py"} <= selected["backend_tests"])
+                self.assertIn("e2e/feature-rollback.pw.ts", selected["browser_tests"])
+                self.assertFalse(any(selected[key] for key in ("full", "backend_full", "solver", "browser_full")))
+        for module in ("drawing.py", "sketch_projection.py", "rules.py", "bom.py", "dynamics.py",
+                       "static_analysis.py", "static_loads.py"):
+            with self.subTest(module=module):
+                selected = select(["backend/app/" + module])
+                self.assertIn("backend/tests/test_feature_rollback_boundaries.py", selected["backend_tests"])
+                self.assertTrue(selected["backend_pdf"])
+                self.assertIn("e2e/feature-rollback.pw.ts", selected["browser_tests"])
+                self.assertFalse(selected["backend_full"])
 
     def test_ci_and_local_runner_changes_only_run_infrastructure_checks(self):
         selected = select([".github/workflows/ci.yml", "Makefile", "scripts/ci_changed_tests.py",
@@ -129,6 +256,8 @@ class ChangedTestSelection(unittest.TestCase):
         self.assertTrue(force_full)
         selected = select(paths, force_full)
         self.assertTrue(all(selected[key] for key in ("full", "backend_full", "frontend_full", "browser_full", "solver")))
+        self.assertEqual(selected["solver_tests"], {path.name for path in (ROOT / "scripts/solvers").glob("test_*.py")})
+        self.assertIn("test_pendulum_baseline.py", selected["solver_tests"])
 
     def test_missing_ci_base_fails_instead_of_expanding_to_full(self):
         with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push", "GITHUB_EVENT_BEFORE": "0" * 40,
@@ -293,11 +422,21 @@ class ChangedTestSelection(unittest.TestCase):
         self.assertEqual(commands[1], ["npx", "vitest", "related", "--run", "--passWithNoTests", "src/sketchEllipse.ts"])
         self.assertEqual(commands[-1], ["npm", "run", "test:e2e", "--", "e2e/sketch-ellipse.pw.ts"])
 
+    def test_solver_runner_executes_only_selected_patterns(self):
+        for path, targets in (("scripts/solvers/chrono_pendulum_baseline.py", ["test_pendulum_baseline.py"]),
+                              ("scripts/solvers/chrono_worker.py", ["test_baselines.py", "test_pendulum_baseline.py"])):
+            with self.subTest(path=path), patch("scripts.ci_changed_tests.subprocess.run") as run:
+                run_selected(select([path]))
+                self.assertEqual([call.args[0] for call in run.call_args_list], [
+                    [str(ROOT / ".venv/bin/python"), "-m", "unittest", "discover", "-s", "scripts/solvers", "-p", target]
+                    for target in targets])
+                self.assertTrue(all(call.kwargs == {"cwd": ROOT, "check": True} for call in run.call_args_list))
+
     def test_runner_never_treats_empty_selection_as_full(self):
         with patch("scripts.ci_changed_tests.subprocess.run") as run:
             run_selected(select([]))
             run.assert_not_called()
-            for job in ("backend", "frontend", "browser"):
+            for job in ("backend", "solver", "frontend", "browser"):
                 selected = select([])
                 selected[job] = True
                 with self.subTest(job=job), self.assertRaisesRegex(ValueError, "no .*targets|no related files"):

@@ -307,6 +307,8 @@ def _world_datum_frame(instance, datum, instances, pivot) -> dict:
 
 
 def build_worker_input(project: Project, request: DynamicsRequest, run_id: str) -> tuple[dict, dict[str, str]]:
+    if request.expected_version != project.current_version:
+        raise ValueError("Dynamics must use the current requested design version")
     geometry = project.geometry
     if (geometry is None or geometry.get("status") not in ("success", "rule_failure")
             or geometry.get("design_version") != project.current_version
@@ -318,6 +320,8 @@ def build_worker_input(project: Project, request: DynamicsRequest, run_id: str) 
     bodies, material_revisions = [], {}
     for instance in project.instances:
         definition = definitions[instance.definition_id]
+        if instance.definition_id in project.inactive_definition_ids:
+            continue
         part = parts.get(instance.instance_id)
         if definition.kind == "reference":
             continue
@@ -347,6 +351,9 @@ def build_worker_input(project: Project, request: DynamicsRequest, run_id: str) 
         if (instance is None or instance_id not in body_ids or datum is None or datum.status != "valid"
                 or datum.kind not in allowed):
             raise ValueError("Dynamics datum must reference a valid named frame on a physical instance")
+        if datum.topology_source is not None and (datum.topology_source.topology_origin is not None
+                or datum.topology_source.design_version != project.current_version):
+            raise ValueError("Dynamics datum requires a current CAD topology source")
         pivot = None
         if datum.topology_source is not None and definition.source_part_id is not None:
             part = parts[instance_id]

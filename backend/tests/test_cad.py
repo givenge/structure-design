@@ -233,7 +233,7 @@ def test_drafted_shell_bosses_ribs_and_lid_holes_round_trip(enclosure, tmp_path)
         slab = cq.Solid.makeBox(width, height, 0.001, cq.Vector(x, y, z))
         return solid.intersect(slab).BoundingBox()
 
-    assert section_bbox(shell, 5, -1, -1, 152, 102).xlen > section_bbox(shell, 30, -1, -1, 152, 102).xlen
+    assert section_bbox(shell, 5, -1, -1, 152, 102).xlen < section_bbox(shell, 30, -1, -1, 152, 102).xlen
     assert section_bbox(shell, 3, 5, 5, 10, 10).xlen > section_bbox(shell, 10, 5, 5, 10, 10).xlen
     assert section_bbox(shell, 3, 20, 79, 80, 4).ylen > section_bbox(shell, 7, 20, 79, 80, 4).ylen
     shank_check = cq.Solid.makeCylinder(1.2, 2, cq.Vector(10, 10, 40.2))
@@ -264,7 +264,7 @@ def test_seal_groove_and_matched_lid_locators_round_trip(enclosure, tmp_path):
                   for key in ref["source_keys"]}
     for locator in locators:
         assert topology.source_key("generated", locator["feature_id"], "Edge", [top_key]) in shell_keys
-    center_y = 40 * math.tan(math.radians(2)) + 1
+    center_y = 1
     shell_hole = cq.Solid.makeCylinder(0.6, 3.3, cq.Vector(50, center_y, 36.7))
     assert shell.intersect(shell_hole).Volume() <= 1e-5
     pin_probe = cq.Solid.makeCylinder(0.2, 0.2, cq.Vector(50, center_y, 38))
@@ -274,14 +274,17 @@ def test_seal_groove_and_matched_lid_locators_round_trip(enclosure, tmp_path):
     no_groove["features"][1]["parameters"].update({"seal_groove_width": 0, "seal_groove_depth": 0})
     plain = build_geometry(no_groove, tmp_path / "plain")
     assert plain["status"] == "success", plain["diagnostics"]
-    outer_len, outer_width = 150 - 2 * 40 * math.tan(math.radians(2)) - 30, 100 - 2 * 40 * math.tan(math.radians(2)) - 30
+    outer_len, outer_width = 150 - 30, 100 - 30
     inner_len, inner_width = outer_len - 2, outer_width - 2
     expected_groove_volume = (outer_len * outer_width - inner_len * inner_width) * 0.5
     assert plain["exact"]["volume_mm3"] - result["exact"]["volume_mm3"] == pytest.approx(expected_groove_volume, abs=1e-4)
 
 
 @pytest.mark.parametrize("side", ["front", "back"])
-def test_simple_snap_fit_has_a_real_clear_window_and_lid_hook(enclosure, tmp_path, side):
+@pytest.mark.parametrize("draft", [0, 1])
+def test_simple_snap_fit_has_a_real_clear_window_and_lid_hook(enclosure, tmp_path, side, draft):
+    shell_parameters = enclosure["features"][0]["parameters"]
+    shell_parameters["draft_angle"] = draft
     snap_id = f"snap-{side}"
     enclosure["features"].append({
         "feature_id": snap_id, "name": "悬臂卡扣", "type": "snap_fit",
@@ -302,12 +305,22 @@ def test_simple_snap_fit_has_a_real_clear_window_and_lid_hook(enclosure, tmp_pat
     bottom = next(ref for ref in next(p for p in result["parts"] if p["part_id"] == "shell")["topology_refs"]
                   if bottom_key in ref["source_keys"])
     assert bottom["source_status"] == "unique"
-    z0 = 40.2 - 8
-    shell_probe = cq.Solid.makeBox(1, 4, 1, cq.Vector(74.5, -0.1 if side == "front" else 96.1, z0 + 0.2))
+    snap = enclosure["features"][-1]["parameters"]
+    height, width = shell_parameters["height"], shell_parameters["width"]
+    slope = math.tan(math.radians(draft))
+    z0 = height + enclosure["features"][1]["parameters"]["gap"] - snap["beam_length"]
+    probe_z = z0 + 0.2
+    outer_y = (height - probe_z - 1) * slope
+    inner_y = shell_parameters["wall_thickness"] + (height - probe_z) * slope
+    probe_y = outer_y - 0.1 if side == "front" else width - inner_y - 0.1
+    shell_probe = cq.Solid.makeBox(1, inner_y - outer_y + 0.2, 1,
+                                   cq.Vector(snap["position"] - 0.5, probe_y, probe_z))
     assert shell.intersect(shell_probe).Volume() <= 1e-5
-    inner_y = 2 + (z0 + 0.75) * math.tan(math.radians(1))
+    inner_y = shell_parameters["wall_thickness"] + (height - z0 - snap["hook_height"]) * slope
+    hook_y = (inner_y + snap["clearance"] + snap["hook_depth"] / 2 - 0.25 if side == "front"
+              else width - inner_y - snap["clearance"] - snap["hook_depth"] / 2 - 0.25)
     hook_probe = cq.Solid.makeBox(0.5, 0.5, 0.5,
-                                  cq.Vector(74.75, inner_y + 0.35 if side == "front" else 100 - inner_y - 0.85, z0 + 0.5))
+                                  cq.Vector(snap["position"] - 0.25, hook_y, z0 + 0.5))
     assert lid.intersect(hook_probe).Volume() > 0
 
 
@@ -512,13 +525,15 @@ def test_boolean_consumption_syncs_definitions_and_split_creates_stable_parts(tm
     split_project.geometry = split_geometry
     split_project = Project.model_validate(split_project.model_dump())
     split_ids = [item.source_part_id for item in split_project.part_definitions]
-    assert len(split_ids) == 2 and len(set(split_ids)) == 2
-    assert "target" not in split_ids and "tool" not in split_ids
-    assert len(split_project.instances) == 2
+    assert len(split_ids) == 4 and len(set(split_ids)) == 4
+    assert {"target", "tool"} <= set(split_ids)
+    assert len(split_project.instances) == 4
+    assert split_project.inactive_definition_ids == {"target", "tool"}
 
     repeated = build_geometry(split_project.model_dump(), tmp_path / "split-repeat")
     assert repeated["status"] == "success", repeated["diagnostics"]
-    assert {part["part_id"] for part in repeated["parts"]} == {item.instance_id for item in split_project.instances}
+    assert {part["part_id"] for part in repeated["parts"]} == {
+        item.instance_id for item in split_project.instances if item.definition_id not in split_project.inactive_definition_ids}
     split_project.instances.pop()
     removed = build_geometry(split_project.model_dump(), tmp_path / "split-one-instance")
     assert removed["status"] == "success", removed["diagnostics"]
@@ -538,8 +553,9 @@ def test_boolean_consumption_syncs_definitions_and_split_creates_stable_parts(tm
     DesignService._sync_part_instances(fuse_project, fused)
     fuse_project.geometry = fused
     fuse_project = Project.model_validate(fuse_project.model_dump())
-    assert [item.source_part_id for item in fuse_project.part_definitions] == ["target"]
-    assert [item.instance_id for item in fuse_project.instances] == ["target"]
+    assert [item.source_part_id for item in fuse_project.part_definitions] == ["target", "tool"]
+    assert [item.instance_id for item in fuse_project.instances] == ["target", "tool"]
+    assert fuse_project.inactive_definition_ids == {"tool"}
 
 
 def test_boolean_rejects_noop_cut_and_reused_tool(tmp_path):

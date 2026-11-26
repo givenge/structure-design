@@ -99,7 +99,7 @@ def assert_lower_consumers(client, project, key, local_xy, rotated=False):
          world_xy[0] + 0.3, world_xy[1] + 0.3, world_z], abs=1e-6)
     assert shape.intersect(cq.Solid.makeCylinder(0.2, 0.4, cq.Vector(*world_xy, world_z - 0.45))).Volume() < 1e-7
     assert shape.isInside(cq.Vector(world_xy[0] + 0.6, world_xy[1], world_z - 0.25), 1e-7)
-    draft = z * math.tan(math.radians(shell["draft_angle"]))
+    draft = (shell["height"] - z) * math.tan(math.radians(shell["draft_angle"]))
     y0, y1 = ((draft, shell["wall_thickness"] + draft) if opening["side"] == "front"
               else (shell["width"] - shell["wall_thickness"] - draft, shell["width"] - draft))
     x0, x1 = opening["x"], opening["x"] + opening["width"]

@@ -16,6 +16,17 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK_PATHS = {"Makefile", "scripts/ci_changed_tests.py", "scripts/test_ci_changed_tests.py"}
+SOLVER_TESTS = {name: {"test_baselines.py"} for name in (
+    "chrono_baseline.py", "chrono_mechanism_baseline.py", "run_chrono_container.py",
+    "static_mesh_worker.py", "static_analysis_worker.py", "gmsh_calculix_baseline.py",
+    "run_static_container.py", "chrono-linux-64.lock", "chrono-linux-aarch64.lock",
+    "calculix-linux-64.lock", "calculix-osx-arm64.lock", "gmsh-native-linux-64.lock",
+    "gmsh-requirements.txt",
+)}
+SOLVER_TESTS.update({
+    "chrono_worker.py": {"test_baselines.py", "test_pendulum_baseline.py"},
+    "chrono_pendulum_baseline.py": {"test_pendulum_baseline.py"},
+})
 PDF_TESTS = {
     "test_api.py", "test_drawing.py", "test_drawing_gdt.py", "test_drawing_integrity.py",
     "test_drawing_sources.py", "test_p93_multi_loft_references.py",
@@ -32,6 +43,7 @@ APP_TESTS = {
     "drawing.py": {"test_drawing.py", "test_drawing_gdt.py", "test_drawing_integrity.py",
                    "test_drawing_sources.py", "test_sketch_features.py", "test_step_import.py"},
     "dynamics.py": {"test_dynamics.py", "test_static_analysis.py", "test_drawing_integrity.py"},
+    "expressions.py": {"test_expressions.py", "test_named_parameters_api.py"},
     "main.py": {"test_api.py", "test_auth.py", "test_attachments.py", "test_dynamics.py", "test_static_analysis.py",
                 "test_step_import.py", "test_tasks.py", "test_project_management.py", "test_user_management.py"},
     "materials.py": {"test_materials.py", "test_requirements.py"},
@@ -92,8 +104,30 @@ for _module in ("cad.py", "topology.py"):
 APP_TESTS["cad.py"].add("test_solver_weld_sweep_guards.py")
 APP_TESTS["cad.py"].add("test_topology_signature_rounding.py")
 APP_TESTS["drawing.py"].update({"test_step_line_drawing.py", "test_step_bezier_drawing.py"})
+APP_TESTS["drawing.py"].add("test_feature_suppression_boundaries.py")
+PDF_TESTS.add("test_feature_suppression_boundaries.py")
+for _module in ("domain.py", "service.py", "agent.py"):
+    APP_TESTS[_module].add("test_named_parameters_api.py")
+for _module in ("domain.py", "service.py", "agent.py", "cad.py", "store.py", "rules.py", "bom.py", "dynamics.py"):
+    APP_TESTS[_module].update({"test_feature_suppression_api.py", "test_feature_suppression_boundaries.py"})
 for _module in ("cad.py", "topology.py"):
-    APP_TESTS[_module].add("test_circle_weld_sweep_sources.py")
+    APP_TESTS[_module].update({"test_circle_weld_sweep_sources.py", "test_precise_planar_ellipse.py",
+                              "test_precise_planar_ellipse_guards.py"})
+for _module in ("cad.py", "domain.py", "service.py", "agent.py"):
+    APP_TESTS[_module].update({"test_feature_history_order.py", "test_feature_history_order_api.py"})
+for _module in ("cad.py", "domain.py", "service.py", "agent.py", "store.py"):
+    APP_TESTS[_module].update({"test_feature_rollback_contract.py", "test_feature_rollback_api.py",
+                              "test_feature_rollback_cad.py"})
+for _module in ("cad.py", "domain.py", "service.py", "store.py", "drawing.py", "sketch_projection.py",
+                "rules.py", "bom.py", "dynamics.py", "static_analysis.py", "static_loads.py"):
+    APP_TESTS[_module].add("test_feature_rollback_boundaries.py")
+PDF_TESTS.add("test_feature_rollback_boundaries.py")
+for _module in ("agent.py", "service.py", "store.py"):
+    APP_TESTS[_module].add("test_agent_analysis.py")
+APP_TESTS["store.py"].add("test_analysis_task_receipts.py")
+APP_TESTS["cad.py"].update({"test_shell_pull_direction.py", "test_template_topology.py", "test_template_references.py",
+                          "test_lid_topology.py", "test_opening_topology.py", "test_opening_references.py",
+                          "test_locator_topology.py", "test_locator_references.py"})
 ENCLOSURE_TESTS = {"test_boss_topology.py", "test_cad.py", "test_cnc_topology.py", "test_drawing.py",
                    "test_flange_topology.py", "test_lid_topology.py", "test_opening_topology.py", "test_rib_topology.py"}
 BROWSER_APP_TESTS = {
@@ -104,12 +138,22 @@ BROWSER_APP_TESTS = {
     "arc_geometry.py": {"sketch-arc-curve-boundaries"},
     "sketch_solver.py": {"critical-flow"},
     "sketch_projection.py": {"sketch-model-projection", "sketch-curve-model-projection", "sketch-model-section"},
-    "sketch_section.py": {"sketch-model-section", "sketch-line-section", "sketch-oblique-line-section"},
+    "sketch_section.py": {"sketch-model-section", "sketch-line-section", "sketch-oblique-line-section", "sketch-ellipse-section"},
+    "expressions.py": {"named-parameters"},
 }
+for _module in ("domain.py", "service.py", "agent.py"):
+    BROWSER_APP_TESTS.setdefault(_module, set()).add("named-parameters")
+for _module in ("domain.py", "service.py", "agent.py", "cad.py", "store.py", "rules.py", "bom.py", "dynamics.py"):
+    BROWSER_APP_TESTS.setdefault(_module, set()).add("feature-suppression")
 BROWSER_APP_TESTS["cad.py"].add("circle-weld-sweep")
 BROWSER_APP_TESTS["topology.py"].add("circle-weld-sweep")
+for _module in ("cad.py", "domain.py", "service.py", "agent.py", "store.py", "drawing.py", "sketch_projection.py",
+                "rules.py", "bom.py", "dynamics.py", "static_analysis.py", "static_loads.py"):
+    BROWSER_APP_TESTS.setdefault(_module, set()).add("feature-rollback")
 for _module in ("cad.py", "topology.py", "step_export.py", "step_chart.py", "drawing.py"):
     BROWSER_APP_TESTS.setdefault(_module, set()).add("multi-weld-loft")
+for _module in ("cad.py", "domain.py", "service.py", "agent.py"):
+    BROWSER_APP_TESTS.setdefault(_module, set()).add("feature-history-order")
 
 
 def backend_test_consumers(names: set[str]) -> set[str]:
@@ -149,13 +193,14 @@ def browser_test_consumers(path: str) -> set[str]:
 def select(paths: list[str], force_full: bool = False) -> dict[str, object]:
     result = {
         "full": False, "backend": False, "backend_full": False, "backend_tests": set(),
-        "backend_pdf": False, "solver": False, "frontend": False, "browser": False,
+        "backend_pdf": False, "solver": False, "solver_tests": set(), "frontend": False, "browser": False,
         "checks": False, "frontend_full": False, "frontend_files": set(),
         "browser_full": False, "browser_tests": set(),
     }
     if force_full:
         result.update(full=True, backend=True, backend_full=True, backend_pdf=True,
                       solver=True, frontend=True, browser=True, checks=True, frontend_full=True, browser_full=True)
+        result["solver_tests"] = {path.name for path in (ROOT / "scripts/solvers").glob("test_*.py")}
         return result
 
     tests = set()
@@ -202,7 +247,14 @@ def select(paths: list[str], force_full: bool = False) -> dict[str, object]:
             tests.add("test_backup.py")
             continue
         if path.startswith("scripts/solvers/"):
-            result["solver"] = True
+            name = path.removeprefix("scripts/solvers/")
+            if name.startswith("test_") and name.endswith(".py"):
+                if (ROOT / path).is_file():
+                    result["solver_tests"].add(name)
+            elif name in SOLVER_TESTS:
+                result["solver_tests"].update(SOLVER_TESTS[name])
+            else:
+                raise ValueError(f"No affected-test mapping for {path}; add its consumers to SOLVER_TESTS")
             continue
         if path in {"scripts/dev.sh", ".gitignore"}:
             result["checks"] = True
@@ -248,6 +300,10 @@ def select(paths: list[str], force_full: bool = False) -> dict[str, object]:
     missing = [name for name in tests if not (ROOT / "backend/tests" / name).is_file()]
     if missing:
         raise ValueError(f"Mapped tests no longer exist; update APP_TESTS: {', '.join(sorted(missing))}")
+    missing_solver = [name for name in result["solver_tests"] if not (ROOT / "scripts/solvers" / name).is_file()]
+    if missing_solver:
+        raise ValueError(f"Mapped solver tests no longer exist; update SOLVER_TESTS: {', '.join(sorted(missing_solver))}")
+    result["solver"] = bool(result["solver_tests"])
     result["backend_tests"] = {f"backend/tests/{name}" for name in tests}
     if changed_tests:
         result["backend_tests"].update(backend_test_consumers(changed_tests))
@@ -306,7 +362,11 @@ def run_selected(selection: dict[str, object]) -> None:
             raise ValueError("Selected backend validation has no test targets")
         commands.append((["sh", "scripts/test-backend.sh", *targets, "-q", "--tb=short"], ROOT))
     if selection["solver"]:
-        commands.append(([str(ROOT / ".venv/bin/python"), "-m", "unittest", "discover", "-s", "scripts/solvers", "-p", "test_baselines.py"], ROOT))
+        targets = sorted(selection["solver_tests"])
+        if not targets:
+            raise ValueError("Selected solver validation has no test targets")
+        for target in targets:
+            commands.append(([str(ROOT / ".venv/bin/python"), "-m", "unittest", "discover", "-s", "scripts/solvers", "-p", target], ROOT))
     if selection["frontend"]:
         targets = sorted(selection["frontend_files"])
         if not selection["frontend_full"] and not targets:

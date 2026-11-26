@@ -17,6 +17,8 @@ from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism, BRepPrimAPI_MakeSphere
 from OCP.BRepTools import BRepTools
 from OCP.Geom import Geom_Plane
 from OCP.Geom2d import Geom2d_Ellipse
+from OCP.Interface import Interface_Static
+from OCP.STEPCAFControl import STEPCAFControl_Reader
 from OCP.TopAbs import TopAbs_EDGE
 from OCP.TopExp import TopExp
 from OCP.TopLoc import TopLoc_Location
@@ -76,6 +78,13 @@ def independent_face(a=A, b=B, center=(0, 0, 0), normal=(0, 0, 1), x=(1, 0, 0)):
 def independent_prism(length=1, **kwargs):
     return cq.Shape.cast(BRepPrimAPI_MakePrism(independent_face(**kwargs).wrapped,
                                              cq.Vector(0, 0, length).wrapped, True).Shape())
+
+
+def oblique_cylinder_cut(radius=8.0, height=20.0, slope=0.5, offset=10.0):
+    cylinder = cq.Solid.makeCylinder(radius, height)
+    plane = cq.Plane(origin=(0, 0, offset), xDir=(1, 0, 0), normal=(0, -slope, 1))
+    cutter = cq.Workplane(plane).rect(100, 100).extrude(50).val()
+    return cylinder.intersect(cutter)
 
 
 def assert_pcurves(shape):
@@ -329,6 +338,71 @@ def test_hidden_null_sphere_edges_and_equal_radii_native_ellipses(evidence):
             SketchEllipse(entity_id="e", type="ellipse", center=[0, 0], major_radius=a, minor_radius=8)
 
 
+def test_cylindrical_ellipse_repair_preserves_material_sources_and_input(evidence):
+    radius, height, offset = 8.0, 20.0, 10.0
+    source = oblique_cylinder_cut(radius=radius, height=height, offset=offset)
+    edge = next(edge for face in source.Faces() if face.geomType() == "CYLINDER"
+                for edge in face.Edges() if edge.geomType() == "ELLIPSE")
+    key = topology.source_key("cylinder-ellipse", "edge")
+    topology.attach(source, {edge: (frozenset({key}), False)})
+    before = brep_bytes(source)
+
+    fixed, mapped = topology.precise_planar_ellipses(source)
+
+    expected = math.pi * radius * radius * (height - offset)
+    assert fixed.isValid() and len(fixed.Solids()) == 1
+    assert topology.volume(fixed) == pytest.approx(expected, abs=1e-8)
+    assert before == brep_bytes(source)
+    assert mapped[edge] in fixed.Edges()
+    assert topology.entries(fixed)[mapped[edge]][0] == frozenset({key})
+    assert all(topology._cylindrical_ellipse_pcurve_matches(face, candidate)
+               for face in fixed.Faces() if face.geomType() == "CYLINDER"
+               for candidate in face.Edges() if candidate.geomType() == "ELLIPSE")
+    write_record(evidence, "cylindrical-ellipse-repair.json", {
+        "signed_volume_error_mm3": topology.volume(fixed) - expected,
+        "copied_members": len(mapped), "source_identity_preserved": key in topology.entries(fixed)[mapped[edge]][0],
+        "input_brep_unchanged": before == brep_bytes(source),
+    })
+
+
+def test_stepcaf_import_scopes_strict_options_and_recovers_cylindrical_ellipse(tmp_path):
+    source = oblique_cylinder_cut()
+    step_path = tmp_path / "oblique-cylinder.step"
+    cq.exporters.export(source, str(step_path))
+    original_step = step_path.read_bytes()
+    STEPCAFControl_Reader()
+    getters = {"read.precision.mode": ("int", Interface_Static.IVal_s),
+               "read.precision.val": ("real", Interface_Static.RVal_s),
+               "read.surfacecurve.mode": ("int", Interface_Static.IVal_s),
+               "read.stepcaf.subshapes.name": ("int", Interface_Static.IVal_s),
+               "xstep.cascade.unit": ("string", Interface_Static.CVal_s)}
+    setters = {"int": Interface_Static.SetIVal_s, "real": Interface_Static.SetRVal_s,
+               "string": Interface_Static.SetCVal_s}
+    original = {name: (kind, getter(name)) for name, (kind, getter) in getters.items()}
+    sentinels = {"read.precision.mode": 0, "read.precision.val": 1e-4,
+                 "read.surfacecurve.mode": 0, "read.stepcaf.subshapes.name": 0,
+                 "xstep.cascade.unit": "INCH"}
+    try:
+        for name, value in sentinels.items():
+            assert setters[original[name][0]](name, value)
+        assembly, units = cad._read_step_assembly(step_path, "MM")
+        assert units == ["millimetre"]
+        assert {name: getter(name) for name, (_, getter) in getters.items()} == sentinels
+        nodes, shapes = cad._step_nodes(assembly, "oblique")
+        repaired = next(iter(shapes.values()))
+        expected = math.pi * 8**2 * 10
+        assert len(nodes) == 2 and len(shapes) == 1
+        assert repaired.isValid() and len(repaired.Solids()) == 1
+        assert topology.volume(repaired) == pytest.approx(expected, abs=1e-8)
+        assert original_step == step_path.read_bytes()
+        assert any(topology._cylindrical_ellipse_pcurve_matches(face, edge)
+                   for face in repaired.Faces() if face.geomType() == "CYLINDER"
+                   for edge in face.Edges() if edge.geomType() == "ELLIPSE")
+    finally:
+        for name, (kind, value) in original.items():
+            assert setters[kind](name, value)
+
+
 def solved(sketch_id, center=(0, 0), plane="XY", origin=(0, 0, 0), line=False):
     entity = ({"entity_id": "path", "type": "line", "start": [0, 0], "end": [0, 1]} if line else
               {"entity_id": "ellipse", "type": "ellipse", "center": list(center), "major_radius": A,
@@ -455,7 +529,9 @@ def test_actual_second_transfer_in_fresh_process():
     assert path.read_bytes() == before
 ''')
     argv = ["sh", "scripts/test-backend.sh", str(fresh_test), "--junitxml=" + str(evidence / "fresh-junit.xml")]
-    environment = dict(os.environ, ELLIPSE_FRESH_STEP=str(second_step))
+    environment = dict(os.environ, ELLIPSE_FRESH_STEP=str(second_step),
+                       PYTHONPATH=os.pathsep.join(filter(None, (str(Path(__file__).resolve().parents[1]),
+                                                                os.environ.get("PYTHONPATH", "")))))
     process = subprocess.run(argv, capture_output=True, text=True, env=environment, timeout=60)
     (evidence / "fresh.stdout.txt").write_text(process.stdout)
     (evidence / "fresh.stderr.txt").write_text(process.stderr)

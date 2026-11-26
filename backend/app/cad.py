@@ -123,7 +123,31 @@ def _ordered_features(project: dict) -> list[dict]:
             raise GeometryFailure("invalid_feature_id: IDs must be unique non-empty strings")
         if feature.get("type") not in _PARAMETERS:
             raise GeometryFailure(f"unsupported_feature: {feature.get('type')}", fid)
+        if type(feature.get("suppressed", False)) is not bool:
+            raise GeometryFailure("invalid_suppression: expected a boolean", fid)
         by_id[fid] = feature
+        _parameters(feature)
+    for feature in features:
+        deps = feature.get("depends_on", [])
+        if (not isinstance(deps, list) or any(not isinstance(d, str) for d in deps)
+                or len(deps) != len(set(deps)) or any(d not in by_id for d in deps)):
+            raise GeometryFailure("invalid_dependencies: missing or repeated dependency", feature["feature_id"])
+        if not feature.get("suppressed", False) and any(by_id[d].get("suppressed", False) for d in deps):
+            raise GeometryFailure("suppressed_dependency: active features require active sources", feature["feature_id"])
+    pending, complete = set(by_id), set()
+    while pending:
+        ready = {fid for fid in pending if set(by_id[fid].get("depends_on", [])) <= complete}
+        if not ready:
+            raise GeometryFailure("cyclic_dependency: feature graph must be acyclic")
+        complete.update(ready)
+        pending.difference_update(ready)
+    anchor = project.get("rollback_before_feature_id")
+    if anchor is not None:
+        if not isinstance(anchor, str) or anchor not in by_id:
+            raise GeometryFailure("invalid_rollback_position: anchor must name an existing feature")
+        features = features[:next(index for index, item in enumerate(features) if item["feature_id"] == anchor)]
+    features = [item for item in features if not item.get("suppressed", False)]
+    by_id = {item["feature_id"]: item for item in features}
     shells = [f for f in features if f["type"] == "shell"]
     stocks = [f for f in features if f["type"] == "stock"]
     sheet_blanks = [f for f in features if f["type"] == "sheet_blank" and f.get("target_definition_id") is None]
@@ -166,7 +190,9 @@ def _ordered_features(project: dict) -> list[dict]:
         if not isinstance(deps, list) or any(not isinstance(d, str) for d in deps):
             raise GeometryFailure("invalid_dependencies: expected feature IDs", fid)
         if len(deps) != len(set(deps)) or any(d not in by_id for d in deps):
-            raise GeometryFailure("invalid_dependencies: missing or repeated dependency", fid)
+            raise GeometryFailure("invalid_dependencies: missing, sleeping or repeated dependency", fid)
+        if not feature.get("suppressed", False) and any(by_id[d].get("suppressed", False) for d in deps):
+            raise GeometryFailure("suppressed_dependency: active features require active sources", fid)
         params = feature.get("parameters")
         target_feature_id = params.get("target_feature_id") if isinstance(params, dict) else None
         channel_group_id = params.get("channel_group_id", "") if isinstance(params, dict) else ""
@@ -254,8 +280,8 @@ def _ordered_features(project: dict) -> list[dict]:
         ready = [f for f in features if f["feature_id"] not in complete and set(f.get("depends_on", [])) <= complete]
         if not ready:
             raise GeometryFailure("cyclic_dependency: feature graph must be acyclic")
-        ordered.extend(ready)
-        complete.update(f["feature_id"] for f in ready)
+        ordered.append(ready[0])
+        complete.add(ready[0]["feature_id"])
     ordered_position = {feature["feature_id"]: index for index, feature in enumerate(ordered)}
     for feature in features:
         if feature["type"] != "boolean" or feature["parameters"].get("operation") != "split":
@@ -673,22 +699,26 @@ def _circle_fits_rounded_rect(x: float, y: float, radius: float, length: float, 
     return True
 
 
+def _shell_draft_slope(shell: dict) -> float:
+    angle = shell.get("draft_angle", 0)
+    return math.tan(math.radians(angle)) if angle > EPS else 0
+
+
 def _locator_center(p: dict, shell: dict, feature_id: str) -> tuple[float, float]:
-    shrink = shell["height"] * math.tan(math.radians(shell["draft_angle"]))
     radius = (p["pin_diameter"] + p["clearance"]) / 2
-    corner = max(shell["corner_radius"] - shrink, 0)
+    corner = shell["corner_radius"]
     if p["pin_diameter"] + p["clearance"] >= shell["wall_thickness"]:
         raise GeometryFailure("locator_hole_too_wide: pin clearance hole must leave material on both sides", feature_id)
     if p["side"] in ("front", "back"):
-        if not shrink + corner + radius <= p["position"] <= shell["length"] - shrink - corner - radius:
+        if not corner + radius <= p["position"] <= shell["length"] - corner - radius:
             raise GeometryFailure("locator_position: pin must lie on a straight top-wall segment", feature_id)
-        y = (shrink + shell["wall_thickness"] / 2 if p["side"] == "front"
-             else shell["width"] - shrink - shell["wall_thickness"] / 2)
+        y = (shell["wall_thickness"] / 2 if p["side"] == "front"
+             else shell["width"] - shell["wall_thickness"] / 2)
         return p["position"], y
-    if not shrink + corner + radius <= p["position"] <= shell["width"] - shrink - corner - radius:
+    if not corner + radius <= p["position"] <= shell["width"] - corner - radius:
         raise GeometryFailure("locator_position: pin must lie on a straight top-wall segment", feature_id)
-    x = (shrink + shell["wall_thickness"] / 2 if p["side"] == "left"
-         else shell["length"] - shrink - shell["wall_thickness"] / 2)
+    x = (shell["wall_thickness"] / 2 if p["side"] == "left"
+         else shell["length"] - shell["wall_thickness"] / 2)
     return x, p["position"]
 
 
@@ -698,7 +728,7 @@ def _locator_pin(p: dict, shell: dict, lid: dict, feature_id: str, source_origin
         raise GeometryFailure("locator_length: pin must enter the top wall without reaching the floor", feature_id)
     x, y = _locator_center(p, shell, feature_id)
     root_radius = p["pin_diameter"] / 2
-    tip_radius = root_radius - p["pin_length"] * math.tan(math.radians(shell["draft_angle"]))
+    tip_radius = root_radius - p["pin_length"] * _shell_draft_slope(shell)
     if tip_radius <= EPS:
         raise GeometryFailure("locator_draft: draft angle consumes the locating pin", feature_id)
     bottom = shell["height"] + lid["gap"] - p["pin_length"]
@@ -709,45 +739,47 @@ def _locator_pin(p: dict, shell: dict, lid: dict, feature_id: str, source_origin
 
 
 def _snap_fit_geometry(p: dict, shell: dict, lid: dict, feature_id: str, source_origin) -> tuple[cq.Shape, cq.Shape]:
-    slope = math.tan(math.radians(shell["draft_angle"]))
-    shell_shrink = shell["height"] * slope
+    slope = _shell_draft_slope(shell)
     if p["clearance"] <= EPS:
         raise GeometryFailure("invalid_snap_fit: a positive beam and window clearance is required", feature_id)
     z0 = shell["height"] + lid["gap"] - p["beam_length"]
     window_top = z0 + p["hook_height"] + p["clearance"]
     if z0 <= shell["floor_thickness"] or window_top >= shell["height"]:
         raise GeometryFailure("invalid_snap_fit: beam hook and shell window must remain inside the side wall", feature_id)
-    outer_corner = max(shell["corner_radius"] - shell_shrink, 0)
-    cavity_corner = max(shell["corner_radius"] - shell["wall_thickness"] - shell_shrink, 0)
+    wall_inset = (shell["height"] - z0) * slope
+    outer_corner = max(shell["corner_radius"], wall_inset)
+    cavity_corner = max(shell["corner_radius"] - shell["wall_thickness"], wall_inset)
     half_window = p["beam_width"] / 2 + p["clearance"]
     half_head = p["beam_width"] / 2 + p["hook_overhang"]
-    if (p["position"] < shell_shrink + outer_corner + half_window
-            or p["position"] > shell["length"] - shell_shrink - outer_corner - half_window
-            or p["position"] < shell_shrink + shell["wall_thickness"] + cavity_corner + half_head
-            or p["position"] > shell["length"] - shell_shrink - shell["wall_thickness"] - cavity_corner - half_head):
+    if (p["position"] < outer_corner + half_window
+            or p["position"] > shell["length"] - outer_corner - half_window
+            or p["position"] < shell["wall_thickness"] + cavity_corner + half_head
+            or p["position"] > shell["length"] - shell["wall_thickness"] - cavity_corner - half_head):
         raise GeometryFailure("invalid_snap_fit: hook and shell window must fit on a straight wall segment", feature_id)
 
     x0 = p["position"] - p["beam_width"] / 2
     head_x = p["position"] - half_head
     neck_z = p["hook_height"]
     if p["side"] == "front":
-        outer_y0, outer_yh = z0 * slope, shell["height"] * slope
-        inner_yh = shell["wall_thickness"] + (z0 + neck_z) * slope
+        outer_y0, outer_yh = wall_inset, 0
+        inner_yh = shell["wall_thickness"] + (shell["height"] - z0 - neck_z) * slope
         beam_y0, beam_yh = outer_y0 - p["clearance"] - p["beam_thickness"], outer_yh - p["clearance"] - p["beam_thickness"]
         beam_inner_y0, beam_inner_yh = outer_y0 - p["clearance"], outer_yh - p["clearance"]
-        neck_range = (beam_inner_y0, inner_yh + p["clearance"])
+        neck_range = (beam_inner_y0 - neck_z * slope - EPS, inner_yh + p["clearance"])
         head_range = (inner_yh + p["clearance"], inner_yh + p["clearance"] + p["hook_depth"])
-        window_range = (outer_y0 - EPS, shell["wall_thickness"] + window_top * slope + EPS)
-        connector_range = (beam_yh, shell_shrink + EPS)
+        window_range = ((shell["height"] - window_top - EPS) * slope - EPS,
+                        shell["wall_thickness"] + (shell["height"] - z0 + EPS) * slope + EPS)
+        connector_range = (beam_yh, shell["wall_thickness"] / 2)
     else:
-        outer_y0, outer_yh = shell["width"] - z0 * slope, shell["width"] - shell["height"] * slope
-        inner_yh = shell["width"] - shell["wall_thickness"] - (z0 + neck_z) * slope
+        outer_y0, outer_yh = shell["width"] - wall_inset, shell["width"]
+        inner_yh = shell["width"] - shell["wall_thickness"] - (shell["height"] - z0 - neck_z) * slope
         beam_y0, beam_yh = outer_y0 + p["clearance"], outer_yh + p["clearance"]
         beam_inner_y0, beam_inner_yh = outer_y0 + p["clearance"], outer_yh + p["clearance"]
-        neck_range = (inner_yh - p["clearance"], beam_inner_y0 + p["beam_thickness"])
+        neck_range = (inner_yh - p["clearance"], beam_inner_y0 + neck_z * slope + EPS)
         head_range = (inner_yh - p["clearance"] - p["hook_depth"], inner_yh - p["clearance"])
-        window_range = (shell["width"] - shell["wall_thickness"] - window_top * slope - EPS, outer_y0 + EPS)
-        connector_range = (shell["width"] - shell_shrink - EPS, beam_yh + p["beam_thickness"])
+        window_range = (shell["width"] - shell["wall_thickness"] - (shell["height"] - z0 + EPS) * slope - EPS,
+                        shell["width"] - (shell["height"] - window_top - EPS) * slope + EPS)
+        connector_range = (shell["width"] - shell["wall_thickness"] / 2, beam_yh + p["beam_thickness"])
 
     beam_bottom = _rounded_profile(p["beam_width"], p["beam_thickness"], 0, z0, x0, beam_y0)
     beam_top = _rounded_profile(p["beam_width"], p["beam_thickness"], 0, shell["height"], x0, beam_yh)
@@ -961,7 +993,7 @@ def _recover_datum(shape, definition_id, datum, project, step_sources):
         point = _topology_point(current_point)
         pose = baseline["pose"]
         previous = baseline["source_point_mm"]
-        if project.get("_initialize_datum_sources"):
+        if project.get("_initialize_datum_sources") or datum.get("_initialize_datum_source"):
             recovered_pose = deepcopy(pose)
         elif previous is None:
             result.update(status="missing", reason="来源点缺少可信局部位置，必须重新选择")
@@ -991,7 +1023,7 @@ def _recover_datum(shape, definition_id, datum, project, step_sources):
     origin = cq.Vector(*pose["translation_mm"])
     old_plane = baseline["source_plane"]
     reason = None
-    if project.get("_initialize_datum_sources"):
+    if project.get("_initialize_datum_sources") or datum.get("_initialize_datum_source"):
         # Uploaded equations cannot move the authored datum while its real source is being established.
         delta = gp_Quaternion(0, 0, 0, 1)
     elif old_plane:
@@ -1363,24 +1395,37 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
         if p["corner_radius"] >= min(length, width) / 2:
             raise GeometryFailure("invalid_radius: corner radius must be less than half the shortest side", fid)
         angle = p["draft_angle"]
-        shrink = math.tan(math.radians(angle))
-        outer = _drafted_rounded_box(length, width, height, p["corner_radius"], angle, fid, [source_origin, "outer"])
-        inner_height = height - floor + EPS
-        inner_length = length - 2 * wall - 2 * floor * shrink
-        inner_width = width - 2 * wall - 2 * floor * shrink
-        inner_radius = max(p["corner_radius"] - wall - floor * shrink, 0)
-        inner = _drafted_rounded_box(inner_length, inner_width, inner_height,
-                                     inner_radius, angle, fid, [source_origin, "cavity"])
-        inner = topology.translated(inner, (wall + floor * shrink, wall + floor * shrink, floor))
+        slope = _shell_draft_slope(p)
+        outer_inset = height * slope
+        inner_inset = (height - floor) * slope
+        if min(length - 2 * outer_inset, width - 2 * outer_inset,
+               length - 2 * wall - 2 * inner_inset, width - 2 * wall - 2 * inner_inset) <= EPS:
+            raise GeometryFailure("draft_angle_consumes_profile: drafted sides collapse before the bottom", fid)
+        if angle > EPS and (0 < p["corner_radius"] <= outer_inset + EPS
+                            or 0 < p["corner_radius"] - wall <= inner_inset + EPS):
+            raise GeometryFailure("draft_angle_consumes_corner_radius: outer or cavity corner disappears before the bottom", fid)
+        outer_bottom = _rounded_profile(length - 2 * outer_inset, width - 2 * outer_inset,
+                                         max(p["corner_radius"] - outer_inset, 0), 0, outer_inset, outer_inset)
+        outer_top = (_rounded_profile(length, width, p["corner_radius"], height)
+                     if angle > EPS else None)
+        outer = topology.template_solid(outer_bottom, outer_top, height, [source_origin, "outer"])
+        inner_height = height - floor + (EPS if angle <= EPS else 0)
+        inner_bottom = _rounded_profile(length - 2 * wall - 2 * inner_inset,
+                                         width - 2 * wall - 2 * inner_inset,
+                                         max(p["corner_radius"] - wall - inner_inset, 0),
+                                         floor, wall + inner_inset, wall + inner_inset)
+        inner_top = (_rounded_profile(length - 2 * wall, width - 2 * wall,
+                                       max(p["corner_radius"] - wall, 0), height, wall, wall)
+                     if angle > EPS else None)
+        inner = topology.template_solid(inner_bottom, inner_top, inner_height, [source_origin, "cavity"])
         return _valid(topology.boolean(outer, inner, "cut", source_origin), fid)
     if kind == "lid":
         lid_origin = [source_origin, shell.get("_topology_origin")]
         thickness, angle = p["thickness"], shell["draft_angle"]
-        shell_shrink = height * math.tan(math.radians(angle))
-        lid_length, lid_width = length - 2 * shell_shrink, width - 2 * shell_shrink
-        lid_radius = max(shell["corner_radius"] - shell_shrink, 0)
+        lid_length, lid_width = length, width
+        lid_radius = shell["corner_radius"]
         body = _drafted_rounded_box(lid_length, lid_width, thickness, lid_radius, angle, fid, lid_origin)
-        shrink = thickness * math.tan(math.radians(angle))
+        shrink = thickness * _shell_draft_slope(shell)
         holes = []
         bores = []
         if ((p["seal_groove_width"] == 0) != (p["seal_groove_depth"] == 0)
@@ -1400,7 +1445,7 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
             bottom_radius = hole_radius - shrink
             if bottom_radius <= EPS:
                 raise GeometryFailure("invalid_lid_hole: draft angle consumes the screw clearance hole", fid)
-            local_x, local_y = boss["x"] - shell_shrink, boss["y"] - shell_shrink
+            local_x, local_y = boss["x"], boss["y"]
             if (not _circle_fits_rounded_rect(local_x, local_y, bottom_radius, lid_length, lid_width, lid_radius)
                     or not _circle_fits_rounded_rect(local_x - shrink, local_y - shrink, hole_radius,
                                                      lid_length - 2 * shrink, lid_width - 2 * shrink,
@@ -1443,7 +1488,7 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
             locator_id, lp = locator["feature_id"], locator["parameters"]
             pin_origin = [lid_origin, "pin", [locator_id, "locator", locator.get("created_at")]]
             pin = topology.translated(_locator_pin(lp, shell, p, locator_id, pin_origin),
-                                      (-shell_shrink, -shell_shrink, -height - p["gap"]))
+                                      (0, 0, -height - p["gap"]))
             if any(topology.volume(pin.intersect(bore)) > EPS for bore in bores):
                 raise GeometryFailure("locator_pin_interference: locating pin conflicts with the screw pattern", locator_id)
             if groove_shape is not None and topology.volume(groove_shape.intersect(pin)) > EPS:
@@ -1453,7 +1498,7 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
                 raise GeometryFailure("locator_pin_disconnected: locating pin must join the lid", locator_id)
         for snap in snaps:
             snap_id = snap["feature_id"]
-            clip = topology.translated(snap["clip"], (-shell_shrink, -shell_shrink, -height - p["gap"]))
+            clip = topology.translated(snap["clip"], (0, 0, -height - p["gap"]))
             if groove_shape is not None and topology.volume(groove_shape.intersect(clip)) > EPS:
                 raise GeometryFailure("snap_fit_interference: seal groove removes snap clip support", snap_id)
             if any(topology.volume(clip.intersect(previous)) > EPS for previous in snap_clips):
@@ -1462,7 +1507,7 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
             if not body.isValid() or len(body.Solids()) != 1:
                 raise GeometryFailure("snap_fit_disconnected: clip must join the lid", snap_id)
             snap_clips.append(clip)
-        return _valid(topology.translated(topology.clean(body), (shell_shrink, shell_shrink, height + p["gap"])), fid)
+        return _valid(topology.translated(topology.clean(body), (0, 0, height + p["gap"])), fid)
     if kind == "component":
         return _valid(cq.Solid.makeBox(p["length"], p["width"], p["height"], cq.Vector(p["x"], p["y"], p["z"])), fid)
     if kind == "sweep":
@@ -1738,14 +1783,14 @@ def _make_feature(feature: dict, p: dict, shell: dict, sketches: dict, bosses: l
         return _valid(topology.translated(body, (p["x"], p["y"], floor)), fid)
     if p["x"] < 0 or p["x"] + p["width"] > length or p["z"] < floor or p["z"] + p["height"] > height:
         raise GeometryFailure("invalid_opening: opening must lie on the selected wall above the floor", fid)
-    draft = math.tan(math.radians(shell["draft_angle"]))
+    draft = _shell_draft_slope(shell)
     if p["side"] == "front":
-        bottom, top = wall + p["z"] * draft + EPS, wall + (p["z"] + p["height"]) * draft + EPS
+        bottom, top = wall + (height - p["z"]) * draft + EPS, wall + (height - p["z"] - p["height"]) * draft + EPS
         points = ((-EPS, p["z"]), (bottom, p["z"]), (top, p["z"] + p["height"]),
                   (-EPS, p["z"] + p["height"]))
     else:
-        bottom = width - wall - p["z"] * draft - EPS
-        top = width - wall - (p["z"] + p["height"]) * draft - EPS
+        bottom = width - wall - (height - p["z"]) * draft - EPS
+        top = width - wall - (height - p["z"] - p["height"]) * draft - EPS
         points = ((bottom, p["z"]), (width + EPS, p["z"]),
                   (width + EPS, p["z"] + p["height"]), (top, p["z"] + p["height"]))
     roles = ("Lower", "Inner", "Upper", "Outer") if p["side"] == "front" else ("Lower", "Outer", "Upper", "Inner")
@@ -2162,6 +2207,35 @@ def _pose_location(pose: dict) -> cq.Location:
 
 
 def _read_step_assembly(path: str | Path, assumed_unit: str, source_name: str | None = None):
+    # Keep OCCT's process-wide options scoped to import. See .agents/notes/implemented/cad/2026-11-25-scope-step-reader-settings.md.
+    with _STEP_IMPORT_LOCK:
+        STEPCAFControl_Reader()  # Initialize OCCT's shared STEP parameter registry.
+        previous = {
+            "read.precision.mode": ("int", Interface_Static.IVal_s("read.precision.mode")),
+            "read.precision.val": ("real", Interface_Static.RVal_s("read.precision.val")),
+            "read.surfacecurve.mode": ("int", Interface_Static.IVal_s("read.surfacecurve.mode")),
+            "read.stepcaf.subshapes.name": ("int", Interface_Static.IVal_s("read.stepcaf.subshapes.name")),
+            "xstep.cascade.unit": ("string", Interface_Static.CVal_s("xstep.cascade.unit")),
+        }
+        setters = {"int": Interface_Static.SetIVal_s, "real": Interface_Static.SetRVal_s,
+                   "string": Interface_Static.SetCVal_s}
+        try:
+            for name, kind, value in (
+                    ("read.precision.mode", "int", 1),
+                    ("read.precision.val", "real", 1e-12),
+                    ("read.surfacecurve.mode", "int", 3),
+                    ("read.stepcaf.subshapes.name", "int", 1)):
+                if not setters[kind](name, value):
+                    raise GeometryFailure("step_reader_settings: OCCT rejected strict STEP reader options")
+            return _read_step_assembly_with_settings(path, assumed_unit, source_name)
+        finally:
+            failed = [name for name, (kind, value) in previous.items()
+                      if not setters[kind](name, value)]
+            if failed:
+                raise RuntimeError(f"Could not restore OCCT STEP settings: {', '.join(failed)}")
+
+
+def _read_step_assembly_with_settings(path: str | Path, assumed_unit: str, source_name: str | None = None):
     from cadquery.occ_impl.importers import assembly as step_assembly_importer
 
     step_reader = STEPCAFControl_Reader()
@@ -2169,7 +2243,6 @@ def _read_step_assembly(path: str | Path, assumed_unit: str, source_name: str | 
     step_reader.SetNameMode(True)
     step_reader.SetLayerMode(True)
     step_reader.SetSHUOMode(True)
-    Interface_Static.SetIVal_s("read.stepcaf.subshapes.name", 1)
     status = step_reader.ReadFile(str(path))
     if status != IFSelect_RetDone:
         raise GeometryFailure("step_read_failure: OCCT rejected the STEP file")
@@ -2190,7 +2263,8 @@ def _read_step_assembly(path: str | Path, assumed_unit: str, source_name: str | 
         import_unit = declared_units.pop()
     else:
         import_unit = assumed_unit.upper()
-    Interface_Static.SetCVal_s("xstep.cascade.unit", import_unit)
+    if not Interface_Static.SetCVal_s("xstep.cascade.unit", import_unit):
+        raise GeometryFailure("step_reader_settings: OCCT rejected the STEP length unit")
     document = TDocStd_Document(TCollection_ExtendedString("StructureDesignSTEP"))
     if not step_reader.Transfer(document):
         raise GeometryFailure("step_transfer_failure: OCCT could not transfer the STEP document")
@@ -2736,24 +2810,42 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
         if motion_samples is not None and (not math.isfinite(clearance_threshold_mm) or not 0 <= clearance_threshold_mm <= 50
                                            or not math.isfinite(max_surface_motion_mm) or not 0 < max_surface_motion_mm <= 50):
             raise GeometryFailure("invalid_trajectory_settings: clearance and surface-motion thresholds are outside their limits")
-        process = project.get("spec", {}).get("process", "injection_molding")
-        step_sources = _project_step_sources(project, output_dir)
-        sketches = {}
+        features = _ordered_features(project)
         from .sketch_projection import derived_constraints, resolve_projected_sketch
-        linked_sketches = {item["sketch_id"]: item for item in project.get("sketches", []) if derived_constraints(item)}
         sketch_consumers = set()
-        unused_invalid_datum_sketches = set()
-        for feature in project.get("features", []):
+        for feature in features:
             sketch_consumers.update(feature.get("parameters", {}).get(key)
                                     for key in ("sketch_id", "profile_sketch_id", "path_sketch_id")
                                     if isinstance(feature.get("parameters", {}).get(key), str))
             sketch_consumers.update(value for value in feature.get("parameters", {}).get("section_sketch_ids", [])
                                     if isinstance(value, str))
+        evaluated_sketches = [item for item in project.get("sketches", [])
+                             if project.get("rollback_before_feature_id") is None
+                             or item["sketch_id"] in sketch_consumers
+                             or (item.get("datum_definition_id") is None and item.get("datum_id") is None
+                                 and not derived_constraints(item))]
+        project = {**project, "features": features, "sketches": evaluated_sketches}
+        process = project.get("spec", {}).get("process", "injection_molding")
+        step_sources = _project_step_sources(project, output_dir)
+        sketches = {}
+        linked_sketches = {item["sketch_id"]: item for item in evaluated_sketches if derived_constraints(item)}
+        unused_invalid_datum_sketches = set()
         datums = {(definition.get("definition_id"), datum.get("datum_id")): datum
                   for definition in project.get("part_definitions", [])
                   for datum in definition.get("datums", [])}
         for datum in datums.values():
             source = datum.get("topology_source")
+            datum["_initialize_datum_source"] = False
+            if source and source.get("topology_origin") is not None:
+                from .domain import TopologyOrigin
+                origin = TopologyOrigin.model_validate(source["topology_origin"])
+                if (origin.project_id == project.get("id")
+                        or type(source.get("design_version")) is not int
+                        or source["design_version"] != origin.design_version):
+                    raise GeometryFailure("invalid_datum_origin: expected a foreign saved source revision", datum["datum_id"])
+                # Imported attachment equations are untrusted until a real source is recovered.
+                datum["_initialize_datum_source"] = True
+                source["design_version"] = project["current_version"]
             # Intermediate descendants use one original attachment throughout the build.
             geometry_key = "source_plane" if (source or {}).get("kind", "face") == "face" else "source_point_mm"
             baseline_key = "_source_point_recovery_base" if geometry_key == "source_point_mm" else "_source_plane_recovery_base"
@@ -2788,7 +2880,6 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
             sketches[sketch["sketch_id"]] = (report, wires, report["origin"], sketch, entity_edges)
             if report["status"] in ("contradictory", "invalid_geometry") and sketch["sketch_id"] not in unused_invalid_datum_sketches:
                 raise GeometryFailure("sketch constraints could not be solved", f"sketch:{report['sketch_id']}")
-        features = _ordered_features(project)
         feature_origins = {feature["feature_id"]: [feature["feature_id"], feature["created_at"]]
                            if feature.get("created_at") else feature["feature_id"] for feature in features}
         parameters = {f["feature_id"]: _parameters(f) for f in features}
@@ -2958,11 +3049,6 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
             if len(owners) != 1:
                 raise GeometryFailure("invalid_dependencies: body features must identify exactly one part root", feature["feature_id"])
             modifiers_by_root[next(iter(owners))].append(feature)
-        for root_id, modifiers in modifiers_by_root.items():
-            if not any(feature["type"] == "boolean" for feature in modifiers):
-                modifiers_by_root[root_id] = [feature for feature in modifiers if feature["type"] in ("fillet", "chamfer")]
-                modifiers_by_root[root_id].extend(feature for feature in modifiers if feature["type"] not in ("fillet", "chamfer"))
-
         bodies, aggregate_keys = {}, {}
         channel_cutters_by_root = {}
         channel_boundaries_by_root = {}
@@ -3484,6 +3570,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
 
         base_parts = []
         required_step_sources = set()
+        split_part_ids = set()
         consumed_tools = {parameters[feature["feature_id"]]["tool_feature_id"]
                           for feature in features if feature["type"] == "boolean"}
         split_by_target = {parameters[feature["feature_id"]]["target_feature_id"]: feature
@@ -3504,6 +3591,7 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
                 split_feature = split_by_target[root_id]
                 for index, solid in enumerate(_split_solids(bodies[root_id], split_feature["feature_id"])):
                     source_id = _split_part_id(split_feature["feature_id"], index)
+                    split_part_ids.add(source_id)
                     if required_step:
                         required_step_sources.add(source_id)
                     base_parts.append((source_id, f"{split_feature.get('name', '拆分零件')} · {index + 1}",
@@ -3649,12 +3737,24 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
         instance_definitions = {item["instance_id"]: item["definition_id"]
                                 for item in project.get("instances", [])}
         fdm_settings = project.get("spec", {}).get("fdm_print", {})
+        default_fdm_split_material = False
+        if split_part_ids and process == "fdm":
+            material_name = project.get("spec", {}).get("material", {}).get("name", "")
+            material_name = material_name.strip().casefold() if isinstance(material_name, str) else ""
+            if material_name:
+                from .materials import material_catalog
+                default_fdm_split_material = any(
+                    item.process == "fdm" and material_name in (item.grade.casefold(), item.family.casefold())
+                    for item in material_catalog()
+                )
         part_fdm_exports = []
         total_part_fdm_bytes = 0
         for part, part_shape in zip(parts, part_shapes):
             instance_id = part["part_id"]
             definition_id = instance_definitions.get(instance_id)
             manufacturing = manufacturing_settings.get(definition_id) if definition_id else None
+            if definition_id is None and instance_id in split_part_ids and default_fdm_split_material:
+                definition_id, manufacturing = instance_id, {"process": "fdm"}
             if part["kind"] != "manufactured" or not isinstance(manufacturing, dict) or manufacturing.get("process") != "fdm":
                 continue
             exported = _export_fdm_part(
@@ -3740,6 +3840,8 @@ def build_geometry(project: dict, output_dir: str | Path, *, motion_samples: lis
     finally:
         for definition in project.get("part_definitions", []):
             for datum in definition.get("datums", []):
+                if datum.pop("_initialize_datum_source", False):
+                    datum["topology_source"]["design_version"] = datum["topology_source"]["topology_origin"]["design_version"]
                 datum.pop("_source_plane_recovery_base", None)
                 datum.pop("_source_point_recovery_base", None)
     return result

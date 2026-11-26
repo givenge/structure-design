@@ -99,7 +99,7 @@ def test_ring_uses_real_inner_wire_and_preserves_distinct_outer_inner_sources(ra
 
 
 @pytest.mark.parametrize("radius,angle", [(0, 0), (4, 0), (4, 2), (0.1, 2)])
-def test_lid_matches_previous_recipe_with_holes_groove_pins_and_clip(radius, angle):
+def test_lid_matches_top_envelope_with_holes_groove_pins_and_clip(radius, angle):
     project = lid_project()
     shell = feature(project, "shell")["parameters"]
     shell.update({"corner_radius": radius, "draft_angle": angle})
@@ -112,16 +112,15 @@ def test_lid_matches_previous_recipe_with_holes_groove_pins_and_clip(radius, ang
     snap["source_origin"] = [origin(feature(project, "shell")), origin(feature(project, "lid")), origin(snap)]
     snap["clip"], snap["window"] = _snap_fit_geometry(snap["parameters"], shell, lid,
                                                      snap["feature_id"], snap["source_origin"])
-    shell_shrink = shell["height"] * math.tan(math.radians(angle))
-    length, width = shell["length"] - 2 * shell_shrink, shell["width"] - 2 * shell_shrink
-    lid_radius = max(radius - shell_shrink, 0)
+    length, width = shell["length"], shell["width"]
+    lid_radius = radius
     old = _drafted_rounded_box(length, width, lid["thickness"], lid_radius, angle, "lid")
     for boss in (item["parameters"] for item in project["features"] if item["type"] == "boss"):
         hole_radius = (boss["screw_shank_diameter"] + lid["hole_clearance"]) / 2
         bottom_radius = hole_radius - lid["thickness"] * math.tan(math.radians(angle))
         bore = (cq.Solid.makeCylinder(hole_radius, lid["thickness"]) if angle == 0 else
                 cq.Solid.makeCone(bottom_radius, hole_radius, lid["thickness"]))
-        old = old.cut(bore.translate((boss["x"] - shell_shrink, boss["y"] - shell_shrink, 0)))
+        old = old.cut(bore.translate((boss["x"], boss["y"], 0)))
     outer_length, outer_width = length - 30, width - 30
     outer_radius = max(lid_radius - 15, 0)
     ring = cq.Face.makeFromWires(_rounded_wire(outer_length, outer_width, outer_radius, 0, 15, 15),
@@ -129,22 +128,17 @@ def test_lid_matches_previous_recipe_with_holes_groove_pins_and_clip(radius, ang
                                                max(outer_radius - 1, 0), 0, 16, 16)])
     groove = cq.Solid.extrudeLinear(ring.outerWire(), ring.innerWires(), cq.Vector(0, 0, 0.5))
     old = old.cut(groove)
-    local_delta = (-shell_shrink, -shell_shrink, -shell["height"] - lid["gap"])
+    local_delta = (0, 0, -shell["height"] - lid["gap"])
     for locator in (item for item in project["features"] if item["type"] == "locator"):
         lp = locator["parameters"]
-        y = shell_shrink + 1 if lp["side"] == "front" else shell["width"] - shell_shrink - 1
+        y = 1 if lp["side"] == "front" else shell["width"] - 1
         base = cq.Vector(lp["position"], y, 40.2 - lp["pin_length"])
         tip_radius = 0.5 - lp["pin_length"] * math.tan(math.radians(angle))
         pin = (cq.Solid.makeCylinder(0.5, lp["pin_length"], base) if angle == 0 else
                cq.Solid.makeCone(tip_radius, 0.5, lp["pin_length"], base))
         old = old.fuse(pin.translate(local_delta))
     old = old.fuse(snap["clip"].translate(local_delta)).clean()
-    old = old.translate((shell_shrink, shell_shrink, shell["height"] + lid["gap"]))
-    if radius == 0.1:
-        assert old.isValid() and len(old.Solids()) == 2
-        with pytest.raises(GeometryFailure, match="snap_fit_disconnected"):
-            direct_lid(project, [snap])
-        return
+    old = old.translate((0, 0, shell["height"] + lid["gap"]))
     assert old.isValid() and len(old.Solids()) == 1
     shape = direct_lid(project, [snap])
     assert shape.isValid() and len(shape.Solids()) == 1
@@ -184,14 +178,15 @@ def test_clip_components_and_window_keep_actual_authors_after_fusion(side):
     if side == "front":
         slope = math.tan(math.radians(1))
         z0 = 32.2
-        beam_y0, beam_yh = z0 * slope - 1.1, 40 * slope - 1.1
+        beam_y0, beam_yh = (40 - z0) * slope - 1.1, -1.1
         old_beam = cq.Solid.makeLoft([_rectangle_wire(6, 0.8, z0, 72, beam_y0),
                                       _rectangle_wire(6, 0.8, 40, 72, beam_yh)], ruled=True)
-        inner_yh = 2 + (z0 + 1.5) * slope
-        old_connector = cq.Solid.makeBox(6, 40 * slope + EPS - beam_yh, 0.2 + EPS,
+        inner_yh = 2 + (40 - z0 - 1.5) * slope
+        old_connector = cq.Solid.makeBox(6, 1 - beam_yh, 0.2 + EPS,
                                          cq.Vector(72, beam_yh, 40))
-        old_neck = cq.Solid.makeBox(6, inner_yh + 0.3 - (z0 * slope - 0.3), 1.5,
-                                    cq.Vector(72, z0 * slope - 0.3, z0))
+        neck_y = (40 - z0 - 1.5) * slope - 0.3 - EPS
+        old_neck = cq.Solid.makeBox(6, inner_yh + 0.3 - neck_y, 1.5,
+                                    cq.Vector(72, neck_y, z0))
         old_head = cq.Solid.makeBox(7, 1, 1.5, cq.Vector(71.5, inner_yh + 0.3, z0))
         old_clip = old_beam.fuse(old_connector).fuse(old_neck).fuse(old_head).clean()
         assert old_clip.isValid() and len(old_clip.Solids()) == 1
@@ -217,9 +212,26 @@ def test_clip_components_and_window_keep_actual_authors_after_fusion(side):
     shape = direct_lid(project, [{"feature_id": "snap", "source_origin": scope, "clip": clip}])
     beam = source_face(shape, key([scope, "beam"], outer_role))
     assert beam.Center().x == pytest.approx(75)
-    assert beam.BoundingBox().zmin == pytest.approx(32.2 if side == "front" else 33.7, abs=1e-5)
+    assert beam.BoundingBox().zmin == pytest.approx(32.2, abs=1e-5)
     assert beam.BoundingBox().zmax == pytest.approx(40, abs=1e-5)
     assert source_face(shape, key(lid_scope(project), "Top")).Center().z == pytest.approx(42.2)
+
+
+@pytest.mark.parametrize("side", ["front", "back"])
+def test_thin_drafted_clip_neck_joins_beam_and_lid(side):
+    project = lid_project()
+    shell, lid = feature(project, "shell")["parameters"], feature(project, "lid")["parameters"]
+    shell["draft_angle"] = 2
+    snap = {"feature_id": "snap", "type": "snap_fit", "created_at": "2026-11-03T03:00:00Z"}
+    p = {"side": side, "position": 75, "beam_width": 6, "beam_thickness": 0.01,
+         "beam_length": 8, "hook_depth": 1, "hook_height": 1.5, "hook_overhang": 0.5, "clearance": 0.3}
+    assert p["hook_height"] * math.tan(math.radians(shell["draft_angle"])) > p["beam_thickness"]
+    scope = [origin(feature(project, "shell")), origin(feature(project, "lid")), origin(snap)]
+    clip, window = _snap_fit_geometry(p, shell, lid, "snap", scope)
+    assert clip.isValid() and len(clip.Solids()) == 1
+    assert window.isValid() and len(window.Solids()) == 1
+    shape = direct_lid(project, [{"feature_id": "snap", "source_origin": scope, "clip": clip}])
+    assert shape.isValid() and len(shape.Solids()) == 1
 
 
 def test_lid_rounding_disappears_and_actual_split_or_merge_is_ambiguous():

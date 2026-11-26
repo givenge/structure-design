@@ -13,7 +13,7 @@ const project = () => {
   value.instances = [{ instance_id: "cnc-instance", definition_id: "cnc", name: "CNC",
     pose: { translation_mm: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] }, parent_instance_id: null }];
   value.features.push({ feature_id: "cut", name: "切槽", type: "cut", parameters: { sketch_id: "profile", length: 4, reverse: false },
-    depends_on: [], target_definition_id: "cnc", status: "valid", diagnostics: [],
+    depends_on: [], target_definition_id: "cnc", suppressed: false, status: "valid", diagnostics: [],
     created_at: value.created_at, modified_at: value.created_at });
   value.sketches = [sketchSchema.parse({ sketch_id: "profile", name: "轴向尺寸", plane: "XY", origin: [0, 0, 0],
     entities: [

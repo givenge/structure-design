@@ -1,5 +1,5 @@
 import { partDefinitionSchema, partInstanceSchema, parseProject, sketchSchema, type Sketch, type SketchProjectionRequest } from "./schema";
-import { projectFixture } from "./schema.fixture";
+import { projectFixture, sketchReportFixture } from "./schema.fixture";
 
 export const projectionRequest: SketchProjectionRequest = {
   source_feature_id: "root", part_id: "native-instance", reference_id: `brep_${"a".repeat(64)}`,
@@ -40,6 +40,7 @@ export function projectionProject() {
       projectionSource.endpoint_source_keys.map((endpoint_source_key, index) => ({ point_role: "endpoint" as const,
         point_mm: [index * 10, 0, 5] as [number, number, number], endpoint_source_key, source_status: "unique" as const })) }];
   project.geometry!.recomputed_feature_ids = ["root"];
+  project.geometry!.sketch_reports = project.sketches.map(sketchReportFixture);
   project.checks.forEach((check) => { check.feature_ids = ["root"]; });
   return parseProject(project);
 }

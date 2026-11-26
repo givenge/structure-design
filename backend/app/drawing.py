@@ -13,7 +13,9 @@ from pathlib import Path
 
 import cadquery as cq
 from . import topology
+from .cad import _shell_draft_slope
 from .topology import precise_planar_ellipses
+from .sketch_projection import drawing_history_project
 import matplotlib
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
 
@@ -282,6 +284,7 @@ def _feature_part_names(project):
 
 def _drawing_schedules(project):
     """List only dimensions and datums explicitly stored by the selected design revision."""
+    project = drawing_history_project(project)
     part_names = _feature_part_names(project)
     geometry = project.get("geometry") or {}
     reports = (geometry.get("sketch_reports", [])
@@ -293,11 +296,13 @@ def _drawing_schedules(project):
     for feature in features.values():
         parameters = feature.get("parameters") or {}
         owners = part_names.get(feature["feature_id"], [])
-        part_name = owners[0] if len(owners) <= 1 else f"{owners[0]} 等{len(owners)}个实例"
-        if not owners:
-            part_name = "项目特征"
+        part_name = ("项目特征" if not owners else owners[0] if len(owners) == 1
+                     else f"{owners[0]} 等{len(owners)}个实例")
         dimension_rows.append([part_name[:20], feature.get("name", feature["feature_id"]),
                                feature["feature_id"], "特征类型", feature.get("type", "未记录")])
+        if feature.get("suppressed", False):
+            dimension_rows.append([part_name[:20], feature.get("name", feature["feature_id"]),
+                                   feature["feature_id"], "状态", "已抑制"])
         for index, dependency in enumerate(feature.get("depends_on", [])):
             dimension_rows.append([part_name[:20], feature.get("name", feature["feature_id"]),
                                    feature["feature_id"], f"depends_on[{index + 1}]", dependency])
@@ -373,6 +378,13 @@ def _drawing_schedules(project):
         owners = [item["name"] for item in placements] or [definition["name"]]
         for owner in owners:
             for datum in definition.get("datums", []):
+                source = datum.get("topology_source")
+                if (project.get("rollback_before_feature_id") is not None and source
+                        and (source.get("topology_origin") is not None
+                             or source.get("design_version") != project.get("current_version"))):
+                    datum_rows.append([owner[:20], datum["name"], datum["datum_id"],
+                                       f"{datum['kind']} / not_checked", "基准来源在当前位置不可用"])
+                    continue
                 pose = datum.get("pose") or {}
                 position = ", ".join(f"{value:g}" for value in pose.get("translation_mm", [0, 0, 0]))
                 rotation = ", ".join(f"{value:g}" for value in pose.get("rotation_xyzw", [0, 0, 0, 1]))
@@ -458,7 +470,53 @@ def _brep_annotation_origin_label(annotation):
     return f"外部来源项目 {origin['project_id']} / 修订 v{origin['design_version']}"
 
 
+def _rollback_annotation_status(project, annotation):
+    if project.get("rollback_before_feature_id") is None:
+        return None
+    if annotation.get("topology_origin") is not None:
+        return None
+    if (annotation.get("feature_id") in project.get("_drawing_dormant_feature_ids", set())
+            or annotation.get("sketch_id") in project.get("_drawing_dormant_sketch_ids", set())):
+        return "not_checked：来源位于回滚位置之后"
+    definitions = project.get("part_definitions", [])
+    owner_ids = set()
+    if annotation.get("brep_reference_id"):
+        part = next((item for item in (project.get("geometry") or {}).get("parts", [])
+                     if item["part_id"] == annotation.get("brep_part_id")), None)
+        reference = next((item for item in (part or {}).get("topology_refs", [])
+                          if item["reference_id"] == annotation["brep_reference_id"]), None)
+        if (reference is None or not reference.get("selectable")
+                or annotation.get("brep_design_version") != project.get("current_version")):
+            return "not_checked：B-rep 来源在当前位置不可用"
+        owner_ids = {item["definition_id"] for item in project.get("instances", [])
+                     if item["instance_id"] == annotation.get("brep_part_id")}
+    elif annotation.get("feature_id"):
+        feature = next((item for item in project.get("features", [])
+                        if item["feature_id"] == annotation["feature_id"]), {})
+        owner_ids = {item["definition_id"] for item in definitions
+                     if item["definition_id"] == feature.get("target_definition_id")
+                     or item.get("source_part_id") in [feature.get("feature_id"), *feature.get("depends_on", [])]}
+    else:
+        sketch = next((item for item in project.get("sketches", [])
+                       if item["sketch_id"] == annotation.get("sketch_id")), {})
+        owner_ids = {sketch.get("datum_definition_id")}
+        if not any(item.get("type") in ("cut", "hole") and not item.get("suppressed", False)
+                   and item.get("parameters", {}).get("sketch_id") == annotation.get("sketch_id")
+                   for item in project.get("features", [])):
+            return "not_checked：草图没有当前切削实体"
+    for datum_id in annotation.get("datum_ids", []):
+        datums = [datum for item in definitions if item["definition_id"] in owner_ids
+                  for datum in item.get("datums", []) if datum["datum_id"] == datum_id]
+        source = datums[0].get("topology_source") if len(datums) == 1 else None
+        if (len(datums) != 1 or datums[0].get("status", "valid") != "valid"
+                or source and (source.get("topology_origin") is not None
+                               or source.get("design_version") != project.get("current_version"))):
+            return "not_checked：基准来源在当前位置不可用"
+    return None
+
+
 def _drawing_annotation_rows(project, projection_status=None):
+    project = drawing_history_project(project)
     features = {item["feature_id"]: item for item in project.get("features", [])}
     sketches = {item["sketch_id"]: item for item in project.get("sketches", [])}
     definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
@@ -471,7 +529,13 @@ def _drawing_annotation_rows(project, projection_status=None):
     rows = []
     for item in project.get("drawing_annotations", []):
         origin_label = None
-        if item.get("brep_reference_id"):
+        unavailable = _rollback_annotation_status(project, item)
+        if unavailable:
+            owner = "来源索引"
+            target = (f"{item['feature_id']}.{item['parameter']}" if item.get("feature_id") else
+                      f"{item['sketch_id']}:{item['constraint_id']}" if item.get("sketch_id") else
+                      f"B-rep {item.get('brep_part_id')} · {item['brep_reference_id']}")
+        elif item.get("brep_reference_id"):
             origin_label = _brep_annotation_origin_label(item)
             part = parts.get(item.get("brep_part_id"), {})
             reference = next((entry for entry in part.get("topology_refs", [])
@@ -527,7 +591,7 @@ def _drawing_annotation_rows(project, projection_status=None):
         source = f"{source_labels[item['source_kind']]}：{item['source_reference']}"
         rows.append([f"{owner} · {target}", value, datums, source,
                      f"仅来源索引：{origin_label}" if origin_label is not None
-                     else projection_status.get(item["annotation_id"], "仅参数索引")])
+                     else unavailable or projection_status.get(item["annotation_id"], "仅参数索引")])
     return rows
 
 
@@ -721,6 +785,7 @@ def _step_brep_fingerprints(shape, kind, edge_fingerprints=None):
 
 
 def _step_brep_annotation_pages(project, step_shape):
+    project = drawing_history_project(project)
     geometry = project.get("geometry") or {}
     parts = {item["part_id"]: item for item in geometry.get("parts", [])}
     edge_fingerprints = {item["fingerprint"] for part in parts.values() for item in part.get("topology_refs", [])
@@ -757,6 +822,10 @@ def _step_brep_annotation_pages(project, step_shape):
         if not annotation.get("brep_reference_id"):
             continue
         annotation_id = annotation["annotation_id"]
+        unavailable = _rollback_annotation_status(project, annotation)
+        if unavailable:
+            statuses[annotation_id] = unavailable
+            continue
         origin_label = _brep_annotation_origin_label(annotation)
         if origin_label is not None:
             statuses[annotation_id] = f"仅来源索引：{origin_label}"
@@ -1213,11 +1282,12 @@ def _rib_dimension_side_faces(solid, parameters, shell, parameter):
 def _opening_dimension_side_faces(solid, parameters, shell):
     x, z = parameters["x"], parameters["z"]
     width, height, wall = parameters["width"], parameters["height"], shell["wall_thickness"]
-    draft = math.tan(math.radians(shell.get("draft_angle", 0)))
+    draft = _shell_draft_slope(shell)
 
     def wall_depth_bounds(at_z):
-        return ((at_z * draft, wall + at_z * draft) if parameters["side"] == "front"
-                else (shell["width"] - wall - at_z * draft, shell["width"] - at_z * draft))
+        inset = (shell["height"] - at_z) * draft
+        return ((inset, wall + inset) if parameters["side"] == "front"
+                else (shell["width"] - wall - inset, shell["width"] - inset))
 
     lower_y0, lower_y1 = wall_depth_bounds(z)
     upper_y0, upper_y1 = wall_depth_bounds(z + height)
@@ -1259,7 +1329,7 @@ def _shell_section_dimension(solid, parameters, parameter):
 
     length, width, height = parameters["length"], parameters["width"], parameters["height"]
     wall, floor = parameters["wall_thickness"], parameters["floor_thickness"]
-    draft = math.tan(math.radians(parameters["draft_angle"]))
+    draft = _shell_draft_slope(parameters)
     sample_z = floor + min(1, (height - floor) / 2)
     margin = parameters["corner_radius"] + 0.01
 
@@ -1323,8 +1393,8 @@ def _shell_section_dimension(solid, parameters, parameter):
         section = section_at(0, x)
         if section is None:
             continue
-        expected = (sample_z * draft, wall + sample_z * draft,
-                    width - wall - sample_z * draft, width - sample_z * draft)
+        inset = (height - sample_z) * draft
+        expected = (inset, wall + inset, width - wall - inset, width - inset)
         wall_edges = expected if all(unique_edge_at_z(section, 0, x, 1, value) for value in expected) else None
         x_sections.append((x, section, wall_edges))
     y_sections = []
@@ -1332,13 +1402,13 @@ def _shell_section_dimension(solid, parameters, parameter):
         section = section_at(1, y)
         if section is None:
             continue
-        expected = (sample_z * draft, wall + sample_z * draft,
-                    length - wall - sample_z * draft, length - sample_z * draft)
+        inset = (height - sample_z) * draft
+        expected = (inset, wall + inset, length - wall - inset, length - inset)
         wall_edges = expected if all(unique_edge_at_z(section, 1, y, 0, value) for value in expected) else None
         y_sections.append((y, section, wall_edges))
 
     if parameter == "draft_angle":
-        if parameters["draft_angle"] <= 0:
+        if not draft:
             return None
         valid_sections = []
         for x, section, _ in x_sections:
@@ -2840,7 +2910,8 @@ def _duplicate_profile_feature(features, sketches, feature):
     signature, canonical_signature = signatures
     for item in features:
         other = item.get("parameters") or {}
-        if (item["feature_id"] != feature["feature_id"] and item.get("type") in ("cut", "hole")
+        if (not item.get("suppressed", False)
+                and item["feature_id"] != feature["feature_id"] and item.get("type") in ("cut", "hole")
                 and item.get("target_definition_id") == feature.get("target_definition_id")
                 and math.isclose(other["length"], parameters["length"], rel_tol=1e-7, abs_tol=1e-4)):
             other_sketch = sketches.get(other.get("sketch_id"))
@@ -2904,7 +2975,7 @@ def _profile_edge_signatures_match(first, second):
 
 def _duplicate_feature(features, feature, parameter_names):
     parameters = feature.get("parameters") or {}
-    return any(item["feature_id"] != feature["feature_id"]
+    return any(not item.get("suppressed", False) and item["feature_id"] != feature["feature_id"]
                and item.get("type") == feature.get("type")
                and item.get("target_definition_id") == feature.get("target_definition_id")
                and all((item.get("parameters") or {}).get(key) == parameters.get(key)
@@ -3007,6 +3078,7 @@ def _sketch_rectangle_world_points(sketch, transform):
 
 def _step_dimension_annotations(project, step_shape):
     """Map supported parameters only when they resolve to a unique same-revision STEP shape."""
+    project = drawing_history_project(project)
     features = {item["feature_id"]: item for item in project.get("features", [])}
     instances = {item["instance_id"]: item for item in project.get("instances", [])}
     definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
@@ -3017,10 +3089,17 @@ def _step_dimension_annotations(project, step_shape):
     for annotation in project.get("drawing_annotations", []):
         if annotation.get("brep_reference_id"):
             continue
+        unavailable = _rollback_annotation_status(project, annotation)
+        if unavailable:
+            statuses[annotation["annotation_id"]] = unavailable
+            continue
         projection_annotation = annotation
         sketch_constraint = None
         if annotation.get("feature_id"):
             feature = features.get(annotation["feature_id"], {})
+            if feature.get("suppressed", False):
+                statuses[annotation["annotation_id"]] = "仅参数索引：该特征已抑制"
+                continue
             parameter = annotation["parameter"]
             value = feature.get("parameters", {}).get(parameter)
             if (annotation.get("kind") == "linear" and feature.get("type") == "component"
@@ -3035,7 +3114,8 @@ def _step_dimension_annotations(project, step_shape):
             if sketch_constraint is not None and not sketch_constraint.get("driving", True):
                 statuses[annotation["annotation_id"]] = "仅参数索引：参考尺寸不能作为制造公差目标"
                 continue
-            consumers = [item for item in features.values() if item.get("type") in ("cut", "hole")
+            consumers = [item for item in features.values() if not item.get("suppressed", False)
+                         and item.get("type") in ("cut", "hole")
                          and item.get("parameters", {}).get("sketch_id") == annotation.get("sketch_id")]
             if sketch is None or sketch_constraint is None or len(consumers) != 1:
                 statuses[annotation["annotation_id"]] = "仅参数索引：草图约束没有唯一的当前切削实体"
@@ -4153,10 +4233,11 @@ def _step_dimension_annotations(project, step_shape):
 
 
 def _feature_detail_pages(project, step_shape=None):
+    project = drawing_history_project(project)
     part_names = _feature_part_names(project)
     definitions = {item["definition_id"]: item for item in project.get("part_definitions", [])}
     definition_names = {key: item["name"] for key, item in definitions.items()}
-    features = project.get("features", [])
+    features = [item for item in project.get("features", []) if not item.get("suppressed", False)]
     shell = next((item.get("parameters", {}) for item in features if item.get("type") == "shell"), {})
     pages = []
 
@@ -4169,13 +4250,13 @@ def _feature_detail_pages(project, step_shape=None):
         name = feature.get("name", feature.get("feature_id", ""))
         views, location = [], ""
         if kind == "shell":
-            draft = math.tan(math.radians(p["draft_angle"]))
-            inner_length = p["length"] - 2 * p["wall_thickness"] - 2 * p["floor_thickness"] * draft
+            draft = _shell_draft_slope(p)
+            inner_length = p["length"] - 2 * p["wall_thickness"] - 2 * (p["height"] - p["floor_thickness"]) * draft
             inner_height = p["height"] - p["floor_thickness"]
             views = [view("纵向剖面示意", "shell-section", p["length"], p["height"], {
                 "length": p["length"], "height": p["height"], "wall": p["wall_thickness"],
                 "floor": p["floor_thickness"], "inner_length": inner_length,
-                "inner_height": inner_height, "draft": p["draft_angle"],
+                "inner_height": inner_height, "draft": p["draft_angle"] if draft else 0,
             }, f"L {p['length']:g} mm", f"H {p['height']:g} mm")]
             location = (f"壁厚 {p['wall_thickness']:g} mm；底厚 {p['floor_thickness']:g} mm；"
                         f"圆角 R{p['corner_radius']:g} mm；拔模 {p['draft_angle']:g}°。")
@@ -4371,13 +4452,14 @@ def _draw_feature_detail(ax, spec, scale, font):
     elif spec["kind"] == "shell-section":
         length, height = data["length"], data["height"]
         draft = math.tan(math.radians(data["draft"]))
-        inner_left = data["wall"] + data["floor"] * draft
+        floor_inset = (height - data["floor"]) * draft
+        inner_left = data["wall"] + floor_inset
         inner_bottom_right = inner_left + data["inner_length"]
-        inner_top_left = inner_left + data["inner_height"] * draft
-        inner_top_right = inner_top_left + data["inner_length"] - 2 * data["inner_height"] * draft
-        pts = [(0, 0), (length, 0), (length - height * draft, height),
+        inner_top_left = data["wall"]
+        inner_top_right = length - data["wall"]
+        pts = [(height * draft, 0), (length - height * draft, 0), (length, height),
                (inner_top_right, height), (inner_bottom_right, data["floor"]),
-               (inner_left, data["floor"]), (inner_top_left, height), (height * draft, height)]
+               (inner_left, data["floor"]), (inner_top_left, height), (0, height)]
         ax.add_patch(Polygon([(x * scale, y * scale) for x, y in pts], closed=True,
                              fill=False, linewidth=0.9, edgecolor="#263f4f"))
         _dimension_line(ax, (0, -height * scale * 0.14), (length * scale, -height * scale * 0.14),
@@ -4385,10 +4467,10 @@ def _draw_feature_detail(ax, spec, scale, font):
         _dimension_line(ax, (length * scale + height * scale * 0.14, 0),
                         (length * scale + height * scale * 0.14, height * scale),
                         spec["vertical"], font, (height * scale * 0.14, 0))
-        _dimension_line(ax, (data["floor"] * draft * scale, data["floor"] * scale * 0.45),
+        _dimension_line(ax, (floor_inset * scale, data["floor"] * scale * 0.45),
                         (inner_left * scale, data["floor"] * scale * 0.45),
                         f"壁 {data['wall']:g} mm", font, (0, height * scale * 0.05))
-        floor_measure_x = (data["floor"] * draft + data["wall"] / 2) * scale
+        floor_measure_x = (height * draft + data["wall"] / 2) * scale
         _dimension_line(ax, (floor_measure_x, 0),
                         (floor_measure_x, data["floor"] * scale),
                         f"底 {data['floor']:g} mm", font, (-span * 0.1, 0))
@@ -4773,6 +4855,8 @@ def create_drawing_pdf(project: dict, step_path: Path, step_sha256: str, toleran
                        approvals: list[dict] | None = None) -> bytes:
     """Build a same-revision drawing and material schedule from the saved exact STEP."""
     geometry = project.get("geometry") or {}
+    if geometry.get("design_version") != project.get("current_version"):
+        raise ValueError("工程图必须使用当前修订的精确 CAD")
     bounds = geometry.get("bounding_box")
     if not geometry.get("exact", {}).get("valid") or not bounds:
         raise ValueError("当前修订没有有效的精确 CAD 边界，无法生成工程图")

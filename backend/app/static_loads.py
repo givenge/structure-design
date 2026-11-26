@@ -93,7 +93,8 @@ def prepare_dynamic_static_loads(project: Project, request: StaticAnalysisReques
     instance = next((item for item in project.instances if item.instance_id == request.instance_id), None)
     definition = next((item for item in project.part_definitions
                        if instance and item.definition_id == instance.definition_id), None)
-    if (definition is None or definition.manufacturing is None
+    if (definition is None or definition.definition_id in project.inactive_definition_ids
+            or definition.manufacturing is None
             or source_run.material_revisions.get(request.instance_id) != definition.manufacturing.material.revision):
         raise ValueError("Dynamics source material revision does not match the selected current part")
 

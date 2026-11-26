@@ -22,7 +22,7 @@ export function sectionProject(linked = false) {
   project.part_definitions[0].datums[0].pose.translation_mm = [0, 0, 2];
   const face = project.geometry!.parts[0].topology_refs[0];
   face.kind = "face"; face.geometry_type = "CYLINDER"; face.area_mm2 = 80 * Math.PI; face.length_mm = null; face.derived_points = [];
-  if (linked) project.sketches.push(sectionSketch());
+  if (linked) { project.sketches.push(sectionSketch()); project.geometry!.sketch_reports.push(sectionPreview().report); }
   return parseProject(project);
 }
 export function sectionPreview(sketch = sectionSketch()): SketchPreview {

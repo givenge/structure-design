@@ -6,6 +6,12 @@
 
 项目只保留一套随开发直接演进的 Project/API 契约，当前 API 路径为 `/api/v1`、设计 JSON 为 `schema_version: "1.0"`；早期只读原型已移除，不维护兼容层。参数化根特征仍按项目工艺生成；STEP 混装支持零件级工艺/材料快照、版本化 BOM、CNC 顶面腔槽/沉孔与单件 STEP、FDM 定向单件 STL，以及显式平板和折弯来源驱动的钣金法兰与零件 DXF。未创建相应原生特征的工艺规则明确为未检查。
 
+P9.6命名参数与尺寸绑定保存到同一个Project快照。`expressions.py`用有预算的语法树解释四则运算和单位维度，禁止代码执行；命名参数和显式`${feature:ID.field}`/`${sketch:ID.constraint}`绑定共用一个带单位的依赖求值器，联合循环拒绝。`set_named_parameters`和普通源尺寸修改在服务层单项/原子批次结束后求值、重验数值/草图字段并标记消费者及现有DAG下游重算。数值引用不改变跨零件几何依赖或归属。CAD/规则/导出继续消费已解析的数值，不另建几何管线。Project加载只核公式与数值一致，不能静默改尺寸后复用旧几何。前端只编辑表达式与绑定，结果由服务端返回，复用既有CAS/草稿命令历史。直接跨尺寸引用已完成真实CAD/API/browser子阶段验收，历史顺序与回滚沿下述入口编辑，边界见[命名参数契约](contract.md#命名参数与尺寸绑定p96)。
+
+P9.6特征抑制/恢复沿同一Project、工具批次与CAD重算链实现。`Feature.suppressed`默认false并与suppressed状态一致；`active_features`只筛选当前参与构建的特征，完整参数、ID/创建身份、依赖、目标、来源与锁仍保存在快照。`suppressed_definition_ids`识别被抑制根体及split输出，`inactive_definition_ids`另加入活跃Boolean消耗的刀具根体和split目标根体；定义、材料快照、基准和实例ID/位姿保留，以免状态切换丢失人工编辑。几何、BOM、检查、动力学刚体及零件级输出只使用活跃实体。活跃依赖/目标、直接尺寸表达式、投影/交线及有效拓扑基准、关节/配合、B-rep标注消费被抑制来源时明确拒绝；不自动替换关联。被抑制参数仍可合法编辑，恢复必须通过实际CAD，失败保留版本和工件。无STEP导入且全部原生特征被抑制时，geometry为null、assembly/checks为空，几何导出409。前端动作复用权限、暂存、撤销/重做及刷新恢复，数值来源选择排除草稿中被抑制来源而保留绑定目标。P9.6各子阶段与部署验收分别记录，详见[抑制与恢复契约](contract.md#特征抑制与恢复p96)。
+
+P9.6历史插入/重排复用`create_feature.before_feature_id`与`set_feature_order`，不增加另一套Project或几何管线。数组保存优先顺序；worker每轮只取第一个ready特征，孔/圆角/倒角按实际顺序执行。服务层在插入/重排时校验显式与所用隐式几何来源先后，保留身份并重算最早改动之后的全部特征，AI仍受锁保护。数值表达式预求值与几何历史独立；详见[历史顺序契约](contract.md#特征插入与顺序p96)。
+
 当前 JSON 作为便携设计输入导出，STEP 源文件以内嵌内容和大小/SHA-256 关联；不携带服务端几何、检查或历史记录。导入只接受严格校验的当前契约，在独立暂存目录用真实 CAD 重建后，以调用账号为 owner 保存成新 v1 项目，再基于该修订生成检查与 BOM。来源校验、CAD 或原子保存失败时清理暂存结果，不触碰来源项目或写入半成品。
 
 动力采用独立 Chrono worker，网格/静力采用 Gmsh/CalculiX worker，和 CAD 一样使用冻结输入、独立输出目录、状态与来源版本。独立求解器真实启动和数值算例是 P0/P5/P6 的验收门槛；官方接口存在不算验收。小团队继续 SQLite WAL + 单调度器 + 私有文件卷，重计算按资源排队。
@@ -13,6 +19,8 @@
 迁移前先验证项目库备份和恢复；数据库结构版本与设计JSON/CAD协议版本分开管理。P0 备份/恢复与迁移、CPU 独立求解器基本算例已验收，求解器 Linux amd64 用户态经 Rosetta 执行，原生目标服务器仍待 P8 验收。
 
 P1.1 曾试验另一套只读领域模型；该原型不属于产品要求。新功能沿当前唯一 `Project` 模型演进。P2.1/P2.2 已接通草图、通用实体特征与真实 CAD 重算；P2.3 已为当前 CAD 来源接通重复实例、局部位姿和静态装配检查；P2.4 已接通真实 STEP 导入；P2.5 已提供装配/特征树、参数和位姿编辑及视口平移预览。P4.1/P4.2 在注塑模板中加入正 Z 拔模壳/盖/筋/柱、自动盖孔、壳壁定位销孔和盖板定位销、可选密封槽、简单悬臂卡扣/扣位窗口；检查螺钉与定位销几何配合、壁筋厚度关系、正Z直抽和侧抽冲突。螺纹强度、卡扣保持力、密封、材料适用性和模具可制造性仍未验证。P4.3 已接通空白 CNC 项目的矩形毛坯、顶面腔槽/阶梯、通盲孔和沉孔，以及基础刀具刃长、内角和孔边距检查；当前仍未接入装夹、切削参数和刀路碰撞。P4.4/P4.5 已接通恒厚板、90°圆柱弯曲法兰、板面孔槽与角部避让，以及根据匹配的来源 K 因子生成同版毫米 DXF；来源真实性、回弹和成形极限仍未验证。P4.6 可选打印轴向并以其定向 STL，按用户输入的设备体积和阈值检查已知参数化壁厚/细节及向下网格面；支撑不自动生成，薄区/悬垂分析不等同切片器。
+
+注塑下壳的长宽保持最大外包络，正角内外壁向顶部开口扩大，水平壁厚恒定；盖板、定位、侧开孔、卡扣和STEP图纸跟随该实际壁位置。圆角在底部消失的过渡范围明确拒绝，几何失败保留旧版全部工件。修正仅更新shell构造及其消费者，柱/筋的共享拔模构造保持各自方向；见[壳体几何契约](contract.md)。注塑下壳消费者与失败保护已完成定向验收。FDM 布尔拆分在首次生成修订即提供零件出口，见 [FDM 首次出口回归](validation.md#2026-11-24boolean-split首修订fdm出口)。
 
 视口剖切使用显示网格求交并只对闭合环生成中性三角封口；开口或非流形截面跳过封口。此图层仅为显示辅助，不回写 CAD/B-rep/文件导出或分析输入。
 
@@ -141,7 +149,9 @@ P1.4 的参数锁保存在当前项目快照中。用户保存编辑或调整锁
 
 P1.5 增加首位管理员初始化、管理员建号、scrypt 密码摘要、12小时会话、项目 owner/editor/viewer 角色和资源级授权。项目创建与 owner 关系同一 SQLite 事务提交；旧项目库迁移后由首位管理员取得 owner。项目列表、历史、操作、持久任务、BOM 和工程文件均校验成员权限；配置入口仅管理员可用。Agent 的每次工具写入和 CAD 提交前会重查发起人权限，成员移除会阻止在途任务后续提交。密码重置及用户删除在 P1.8 接入；登录限速仍未实现。
 
-P1.6 将 Agent 请求作为 SQLite 持久任务运行，保存对话、工具参数、步骤回执、递增事件和短租约。单项目 queued/running 任务唯一；项目版本、成功操作审计、写步骤完成和事件同一事务提交。正常关闭重排队，崩溃后租约过期可重领；若设计提交成功但响应尚未持久化，步骤回执可防止重复修改。用户可暂停、取消、从最新修订继续。暂停/取消在安全检查点生效；等待中的模型 HTTP 请求或 CAD 进程不会被强制终止，CAD结果提交前会重新验证任务租约及中断标记，真正的进程超时终止留给 P8。
+P1.6 将 Agent 请求作为 SQLite 持久任务运行，保存对话、工具参数、步骤回执、递增事件和短租约。单项目 queued/running 任务唯一；项目版本、成功操作审计、写步骤完成和事件同一事务提交。每次领取使用独立租约身份，旧任务的续租、步骤/任务收尾和归还不能改写新租约。正常关闭重排队，崩溃后租约过期可重领；若设计提交成功但响应尚未持久化，步骤回执可防止重复修改。用户可暂停、取消、从最新修订继续。模型等待且无运行步骤/待处理取消时即时暂停并撤销租约，人工可保存；CAD/分析步骤仍在安全检查点暂停，取消保持优先。同版检查点保留对话和待调用，人工改版后清空并重新规划。等待中的模型 HTTP 请求或 CAD 进程不会被强制终止，当前单服务调度器等旧请求返回后处理恢复队列；CAD结果提交前重新验证任务租约、中断标记与CAS。
+
+Agent 分析工具复用 Chrono/CalculiX 服务、`analysis_runs` 和双计算槽。启动工具使用现有请求和同版输入准备器，分析记录、任务步骤回执与事件在同一个 SQLite 事务中写入。服务校验任务身份、租约、中断、成员权限和版本 CAS。重放同一步骤沿用原求解记录，服务重启将未完成分析记为 `worker_interrupted`。结果读工具返回有界的同版摘要，允许编排内部等待最多 30 秒并保存可暂停的读取检查点。等待期间不占用额外求解槽或工具调用预算。CAD 修复状态在任务收尾时按当前版本和真实状态复查，分析运行中或读取成功均不改变它。详细行为见[当前契约](contract.md)。
 
 P3.1 已在当前 Project 上接通空白/外壳模板、原始需求记录、明确字段提取、澄清回答/假设确认的修订保存和按用户恢复对话。新建项目默认从空白机械结构开始；电子设备外壳作为用户可选模板。通用设计技能从 `skills/mechanical-product-design/SKILL.md` 加入 Agent 系统提示词，指导模型按用途和装配关系选择结构，但不增加工具或权限。需求解析只识别有限的明确文本，不替代真实模型理解。P3.4 已在 Ubuntu ARM64 上对管理员配置的 OpenAI-compatible `gpt-6-luna` 完成实际工具调用、两轮真实 CAD 重建及同版检查；范围和证据见 validation.md。
 
@@ -269,12 +279,10 @@ CAD先求解生产root所需普通草图；linked sketch按consumer调用延迟�
 
 空draft仅专用首proposal允许；普通快路径不加载Project/native CAD。source-aware payload携带当前存储Project，复用隔离worker的20s超时终止、权限与晚版本复核。前后端禁止直接改投影坐标/换源/单解link/复制/变换，construction与完整实体删除走原保护。JSON导入新项目建立原topology_origin并实算，原历史与失败工件保持；实现和验收进度以计划顶部为准。
 
-## 单圆/四LINE Section 与 worker 响应完整性
+## 模型交线与 worker 响应完整性
 
-Section按同native Definition/独立单circle extrude root与目标独立有效plane Datum执行真实BRepAlgoAPI_Section。首次当前unique CYLINDER Face须在root/final实际IsSame；全root Face/Edge Generated/Modified及HasAncestorFaceOn1证明唯一父面。新完整Circle拥有按操作/创建/父面/Datum派生的component来源，周期缝保持untracked。现有derived_constraints、ResolvedProjectionSketch和projection_entity_ids扩展覆盖两kind，Circle三参数锁与CAD延迟消费者复用，Section源在消费者消耗final侧面后仍按声明root恢复。
+[交线解析](../backend/app/sketch_section.py)复用 `BRepAlgoAPI_Section`、根体的原生拓扑历史和实际祖先关系，验证同一 Definition 的单圆、完整斜切椭圆或四线闭环。Circle 和 Typed Ellipse 从独立单圆拉伸根体捕获唯一圆柱父面。Loop 从四个实际侧面捕获父面和共享轴边。首次捕获要求当前面和根体阶段面一致，后续按声明根体重算。关联几何交给共享的派生草图解析和求解锁定链，支持来源重建及同版消费者校验。原生证明和消费者范围见[Section 契约](sketch-section-contract.md)。
 
-新draft在native worker临时canonical目标上下文中生成，返回完整Sketch后采用/保存该创建身份；关联、普通输入、报告、frame及CAS仍在service共享门检验。每次linked preview以私有stdin的新32字节key签完整native响应，service在任何采用处理前核HMAC，再核结构/来源/几何/报告；key/MAC不进入公开结果、Project或缓存。签名进程本身受信任，HMAC不承担topology来源证明。Datum同ID原子替换没有出生字段保障；Circle仍限严格内平行/反平行截面，斜切ellipse及其它Section组件保持未完成。
+隔离 worker 在规范目标上下文生成完整 Sketch。每次 linked preview 通过私有 stdin 传入新的 32 字节密钥，worker 对完整结果计算 HMAC。服务端先验证响应完整性，再校验来源、类型、几何、求解报告和平面坐标系，保存仍受版本 CAS 约束。密钥和 MAC 留在私有协议。来源证明来自原生拓扑和实际求解。
 
-2026-11-08公开四LINE链复用同一model_section/source union和worker：Loop四components/四endpoints保留父Face/axial与首次引用，constraint ID共同operation；首次四面root/final IsSame、全Generated/Modified/ancestor与实际共享wire成员提供原生权威。service核完整canonical +4/+1、全成员恢复/保护/组删除及预算，solver私有授权精确覆盖四ID并用四Fixed锁；实际solved Edge经1e-9mm核验后返回native共享UV。ordinary四LINE+八Coincident消费者、绘图及历史/JSON/STEP通过现有全ID解析链，不新增专用CAD层。最终源码与前端/browser验收见[当前验证](validation.md)。
-
-同日四LINE斜切扩展只在原生Section解析中放开完整横截：先按四固定侧Face的实际共同boundary证明恰四条唯一轴Edge及各自两侧Face，再要求plane与全部实际有限轴区间严格内相交。`abs(axis_direction·plane_normal)>1e-12`只作近零数值守卫，不定义产品倾角限制。新Vertex的Generated父轴必须与已证明集合实际IsSame，其两条incident新边的父侧面须对应同一实际轴；全父维度Generated/Modified、ancestor、共享Vertex/wire原成员及1e-9mm精度门保持。cap-clipped、端点touch、rim/common、与轴方向平行或数值不稳定的plane明确失败。来源schema/API、共享solver与前端生产代码未改；512个不同后端节点、994项前端/build、同版UI/独立STEP检查及最终汇合/独立审查均通过，见[斜切验收档案](archive/validation-p95-oblique-line-section-20261108.md)；P9.5未完成范围及P9.3验收状态见当前计划。
+P9.6回滚位置使用同一个Project的稳定before-ID游标；完整作者历史通过严格结构校验，当前几何只执行游标前有效特征。Project派生有效草图/Datum与inactive定义集合，CAD、存储、图纸、BOM、检查、分析和前端使用相同版本边界；休眠输入与实例配置保留，来源不能沿用旧报告伪装当前成功。工具、草稿和持久任务复用现有事务，状态见[回滚契约](contract.md#回滚位置p96)。

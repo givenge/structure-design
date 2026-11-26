@@ -62,6 +62,7 @@ def _add_gdt_annotations(client, url, project):
         assert project["drawing_annotations"][-1] == {
             **annotation, "source_reference": source_reference, "sketch_id": None, "constraint_id": None,
             "brep_part_id": None, "brep_reference_id": None, "brep_design_version": None, "brep_source_key": None,
+            "brep_point_role": None, "brep_endpoint_source_key": None, "topology_origin": None,
         }
     return project
 

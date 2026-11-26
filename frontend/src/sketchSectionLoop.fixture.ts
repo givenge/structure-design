@@ -39,7 +39,7 @@ export function lineSectionProject(linked = false) {
   project.geometry!.parts[0].topology_refs = lineSectionSource.components.map((component) => ({ ...reference, kind: "face" as const,
     geometry_type: "PLANE", reference_id: component.reference_id, fingerprint: component.fingerprint, source_keys: [component.source_face_key],
     point_mm: [5, 0, 2] as [number, number, number], normal: [0, -1, 0] as [number, number, number], area_mm2: 40, length_mm: null, derived_points: [] }));
-  if (linked) project.sketches.push(lineSectionSketch());
+  if (linked) { project.sketches.push(lineSectionSketch()); project.geometry!.sketch_reports.push(lineSectionPreview().report); }
   return parseProject(project);
 }
 export const lineSectionPreview = (sketch = lineSectionSketch()) => sectionPreview(sketch);

@@ -1,5 +1,6 @@
 import { parseProject, sketchSchema, type Sketch, type SketchPreview } from "./schema";
 import { projectionProject, projectionSketch } from "./sketchProjection.fixture";
+import { sketchReportFixture } from "./schema.fixture";
 
 export type ProjectedCurveKind = "circle" | "arc";
 export function curveProjectionSketch(kind: ProjectedCurveKind): Sketch {
@@ -21,6 +22,7 @@ export function curveProjectionProject(kind: ProjectedCurveKind) {
   reference.geometry_type = "CIRCLE"; reference.point_mm = [0, 0, 5]; reference.length_mm = (kind === "circle" ? 2 : 1) * Math.PI * 10;
   reference.derived_points = [...(kind === "arc" ? reference.derived_points : []),
     { point_role: "center", point_mm: [0, 0, 5], endpoint_source_key: null, source_status: "unique" }];
+  project.geometry!.sketch_reports = project.sketches.map(sketchReportFixture);
   return parseProject(project);
 }
 export function curveProjectionPreview(source: Sketch): SketchPreview {

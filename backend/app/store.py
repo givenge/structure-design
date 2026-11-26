@@ -156,10 +156,10 @@ class Store:
             raise DesignError("invalid_snapshot", "设计快照不符合 v1 契约", 500) from None
         reports = (project.geometry or {}).get("sketch_reports", [])
         report_ids = [report.get("sketch_id") for report in reports if isinstance(report, dict)] if isinstance(reports, list) else []
-        sketch_only_blank = project.template_id == "blank" and not project.features and not project.step_imports and project.geometry is None
-        if (not sketch_only_blank and
+        without_geometry = not project.active_features and not project.step_imports and project.geometry is None
+        if (not without_geometry and
                 (len(report_ids) != len(reports) or len(report_ids) != len(set(report_ids))
-                 or set(report_ids) != {sketch.sketch_id for sketch in project.sketches})):
+                 or set(report_ids) != project.evaluation_sketch_ids)):
             raise DesignError("invalid_snapshot", "草图求解报告与当前项目定义不一致", 500)
         if any(report.get("status") in ("contradictory", "invalid_geometry") for report in reports):
             raise DesignError("invalid_snapshot", "有效项目版本不能包含失败的草图求解结果", 500)
@@ -456,7 +456,7 @@ class Store:
     def control_task(self, project_id: str, task_id: str, action: str):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT status,project_id,payload_json FROM design_tasks WHERE id=? AND project_id=?", (task_id, project_id)).fetchone()
+            row = db.execute("SELECT status,project_id,payload_json,conversation_json,stage,cancel_requested FROM design_tasks WHERE id=? AND project_id=?", (task_id, project_id)).fetchone()
             if not row:
                 raise DesignError("not_found", "任务不存在", 404)
             status = row[0]
@@ -464,16 +464,25 @@ class Store:
                 if status != "paused":
                     raise DesignError("task_not_paused", "只有已暂停的任务可以继续", 409)
                 project_version = db.execute("SELECT version FROM projects WHERE id=?", (project_id,)).fetchone()[0]
-                payload = json.loads(row[2]); payload["attempt"] = payload.get("attempt", 0) + 1
-                db.execute("UPDATE design_tasks SET status='queued',stage='queued',source_version=?,payload_json=?,conversation_json='{}',cancel_requested=0,pause_requested=0,updated_at=? WHERE id=?",
-                           (project_version, json.dumps(payload, ensure_ascii=False, allow_nan=False), now(), task_id))
+                payload = json.loads(row[2])
+                conversation = json.loads(row[3] or "{}")
+                same_revision = (isinstance(conversation, dict)
+                                 and type(conversation.get("design_version")) is int
+                                 and conversation["design_version"] == project_version)
+                if not same_revision:
+                    payload["attempt"] = payload.get("attempt", 0) + 1
+                db.execute("UPDATE design_tasks SET status='queued',stage='queued',source_version=?,payload_json=?,conversation_json=?,cancel_requested=0,pause_requested=0,updated_at=? WHERE id=?",
+                           (project_version, json.dumps(payload, ensure_ascii=False, allow_nan=False),
+                            row[3] if same_revision else "{}", now(), task_id))
                 event, data = "task_resumed", {"source_version": project_version}
             elif action in ("pause", "cancel"):
                 if status not in (("queued", "running") if action == "pause" else ("queued", "running", "paused")):
                     raise DesignError("task_not_active", "任务已结束，无法暂停或取消", 409)
-                if status in ("queued", "paused"):
+                waiting_for_model = (row[4] == "waiting_for_model" and not row[5] and not db.execute(
+                    "SELECT 1 FROM task_steps WHERE task_id=? AND status='running'", (task_id,)).fetchone())
+                if status in ("queued", "paused") or action == "pause" and waiting_for_model:
                     target = "paused" if action == "pause" else "cancelled"
-                    db.execute("UPDATE design_tasks SET status=?,stage=?,updated_at=? WHERE id=?", (target, target, now(), task_id))
+                    db.execute("UPDATE design_tasks SET status=?,stage=?,cancel_requested=0,pause_requested=0,lease_owner=NULL,lease_expires_at=NULL,updated_at=? WHERE id=?", (target, target, now(), task_id))
                     event, data = f"task_{target}", {}
                 else:
                     column = "pause_requested" if action == "pause" else "cancel_requested"
@@ -863,10 +872,23 @@ class Store:
             run.pop("analysis_type")
         return run
 
-    def create_analysis_run(self, run: dict, user_id: str):
+    def create_analysis_run(self, run: dict, user_id: str, task_context=None):
         analysis_type = run.get("analysis_type", "dynamics")
         if analysis_type not in ("dynamics", "static"):
             raise DesignError("invalid_analysis_type", "分析类型无效", 422)
+        if task_context is not None:
+            if (not isinstance(task_context, dict)
+                    or any(not isinstance(task_context.get(key), str) or not task_context[key]
+                           for key in ("task_id", "worker_id", "step_key", "tool"))
+                    or not isinstance(task_context.get("arguments"), dict) or run["status"] != "running"):
+                raise DesignError("task_step_invalid", "分析提交的任务上下文无效", 409)
+            if task_context["tool"] != {"dynamics": "run_dynamics", "static": "run_static_analysis"}[analysis_type]:
+                raise DesignError("task_step_conflict", "任务步骤工具与分析类型不一致", 409)
+            try:
+                arguments = json.dumps(task_context["arguments"], ensure_ascii=False, sort_keys=True,
+                                       separators=(",", ":"), allow_nan=False)
+            except (TypeError, ValueError):
+                raise DesignError("task_step_invalid", "分析提交的任务参数无效", 409) from None
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             project = db.execute("SELECT version FROM projects WHERE id=?", (run["project_id"],)).fetchone()
@@ -882,6 +904,36 @@ class Store:
             if project[0] != run["design_version"]:
                 raise DesignError("version_conflict", "设计已被其他操作修改，请加载最新版本", 409,
                                   current_version=project[0])
+            if task_context is not None:
+                task_id, worker_id, step_key = (task_context[key] for key in ("task_id", "worker_id", "step_key"))
+                task = db.execute("SELECT project_id,user_id,status,lease_owner,lease_expires_at,cancel_requested,pause_requested FROM design_tasks WHERE id=?",
+                                  (task_id,)).fetchone()
+                if not task or task[0] != run["project_id"] or task[1] != user_id:
+                    raise DesignError("task_step_invalid", "分析提交与任务项目或发起人不一致", 409)
+                if task[2] != "running" or task[3] != worker_id or task[4] is None or task[4] <= int(time.time()):
+                    raise DesignError("task_lease_lost", "任务租约已失效；本次分析未提交", 409)
+                if task[5] or task[6]:
+                    raise DesignError("task_interrupted", "任务已请求暂停或取消；本次分析未提交", 409)
+                step = db.execute("SELECT tool,arguments_json,source_version,status,result_json FROM task_steps WHERE task_id=? AND step_key=?",
+                                  (task_id, step_key)).fetchone()
+                if not step or step[3] not in ("running", "completed"):
+                    raise DesignError("task_step_invalid", "任务步骤状态不允许提交分析", 409)
+                if step[0] != task_context["tool"] or step[1] != arguments or step[2] != run["design_version"]:
+                    raise DesignError("task_step_conflict", "任务步骤与分析调用或来源版本不一致", 409)
+                if step[3] == "completed":
+                    try:
+                        receipt = json.loads(step[4])
+                    except (TypeError, ValueError):
+                        raise DesignError("task_step_invalid", "任务步骤的分析提交回执无效", 409) from None
+                    if (not isinstance(receipt, dict) or not isinstance(receipt.get("run_id"), str)
+                            or receipt.get("analysis_type") != analysis_type
+                            or receipt.get("design_version") != run["design_version"] or receipt.get("status") != "running"):
+                        raise DesignError("task_step_invalid", "任务步骤的分析提交回执无效", 409)
+                    original = db.execute("SELECT id,project_id,user_id,design_version,status,request_json,input_sha256,material_revisions_json,result_json,error_json,stale,created_at,updated_at,analysis_type FROM analysis_runs WHERE project_id=? AND id=?",
+                                          (run["project_id"], receipt["run_id"])).fetchone()
+                    if not original or original[2] != user_id or original[3] != run["design_version"] or original[-1] != analysis_type:
+                        raise DesignError("task_step_invalid", "分析提交回执与持久分析记录不一致", 409)
+                    return self._analysis_run(original)
             try:
                 db.execute("INSERT INTO analysis_runs (id,project_id,user_id,design_version,status,request_json,input_sha256,material_revisions_json,result_json,error_json,stale,created_at,updated_at,analysis_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                            (run["run_id"], run["project_id"], user_id, run["design_version"], run["status"],
@@ -890,6 +942,14 @@ class Store:
                             None, None, 0, run["created_at"], run["updated_at"], analysis_type))
             except sqlite3.IntegrityError:
                 raise DesignError("analysis_busy", "该项目已有动力学分析正在运行", 409) from None
+            if task_context is not None:
+                receipt = {"run_id": run["run_id"], "analysis_type": analysis_type,
+                           "design_version": run["design_version"], "status": "running"}
+                self._complete_task_step(db, task_id, step_key, receipt)
+                self._append_task_event(db, task_id, "step_completed", {
+                    "step_key": step_key, "run_id": run["run_id"],
+                    "design_version": run["design_version"], "analysis_type": analysis_type,
+                })
         return run
 
     def update_analysis_run(self, project_id: str, run_id: str, updates: dict):

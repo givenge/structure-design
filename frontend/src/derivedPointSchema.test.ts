@@ -16,7 +16,7 @@ function derivedProject(role: "endpoint" | "center" = "endpoint") {
     source_has_geometry: false, manufacturing: null, datums: [{ datum_id: "derived", name: "派生点", kind: "point",
       pose: { translation_mm: [21, 17, 8], rotation_xyzw: [0, 0, Math.SQRT1_2, Math.SQRT1_2] },
       topology_source: { kind: "edge", part_id: part.part_id, reference_id: reference.reference_id,
-        fingerprint: reference.fingerprint, design_version: 1, source_key: reference.source_keys![0],
+        fingerprint: reference.fingerprint, design_version: 1, topology_origin: null, source_key: reference.source_keys![0],
         point_role: role, endpoint_source_key: reference.derived_points[0].endpoint_source_key,
         source_point_mm: [20, 15, 5] }, status: "valid", invalid_reason: null }] }];
   project.instances = [{ instance_id: part.part_id, definition_id: "body", name: "零件实例",

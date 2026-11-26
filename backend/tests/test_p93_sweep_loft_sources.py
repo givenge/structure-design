@@ -1,5 +1,6 @@
 """Existing multi-section solver-weld lofts keep formal source and STEP identities."""
 
+from hashlib import sha256
 import cadquery as cq
 import pytest
 from OCP.BRep import BRep_Builder, BRep_Tool
@@ -7,8 +8,9 @@ from OCP.TopExp import TopExp
 from OCP.TopLoc import TopLoc_Location
 from OCP.gp import gp_Pnt
 
-from app import topology
+from app import topology, step_export
 from app.cad import _edge_topology_signature, _face_topology_signature, _plane_for_sketch
+from app.drawing import _step_brep_fingerprints
 from test_solver_weld_loft_topology import input_snapshot, legacy
 from test_solver_weld_loft_guards import assert_fallback, raw_state
 from test_solver_weld_topology import weld_item
@@ -45,19 +47,22 @@ def assert_material_and_step_sources(shape, expected, path):
     assert abs(topology.volume(shape) - topology.volume(expected)) <= 1e-8
     assert topology.volume(shape.cut(expected)) <= 1e-8
     assert topology.volume(expected.cut(shape)) <= 1e-8
-    cq.exporters.export(shape, str(path))
+    step_export.write_step(shape, path, required_parts=[shape])
     restored = cq.importers.importStep(str(path)).val()
     assert restored.isValid() and len(restored.Solids()) == 1
     assert abs(topology.volume(restored) - topology.volume(shape)) <= 1e-8
     assert topology.volume(restored.cut(expected)) <= 1e-8
     assert topology.volume(expected.cut(restored)) <= 1e-8
+    edge_fingerprints = {sha256(_edge_topology_signature(edge)[0].encode()).hexdigest() for edge in shape.Edges()}
     for kind, signature, members in (("face", _face_topology_signature, shape.Faces()),
                                       ("edge", _edge_topology_signature, shape.Edges())):
         restored_members = restored.Faces() if kind == "face" else restored.Edges()
         for member in members:
             description = topology.describe(shape, member)
             assert description["source_status"] in {"unique", "ambiguous"}
-            assert sum(signature(candidate)[0] == signature(member)[0] for candidate in restored_members) == 1
+            fingerprint = sha256(signature(member)[0].encode()).hexdigest()
+            assert sum(fingerprint in _step_brep_fingerprints(candidate, kind, edge_fingerprints)
+                       for candidate in restored_members) == 1
             for key in description["source_keys"]:
                 status, resolved = topology.resolve(shape, kind, key)
                 if description["source_status"] == "ambiguous":

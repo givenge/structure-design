@@ -364,12 +364,22 @@ def test_shell_edge_treatments_produce_real_geometry_and_reject_bad_sizes(tmp_pa
         project = client.post("/api/v1/projects", json={"template_id": "enclosure"}).json()
         url = f"/api/v1/projects/{project['id']}"
         original_volume = project["geometry"]["exact"]["volume_mm3"]
+        store = client.app.state.service.store
+        original_step = (store.artifact_dir(project["id"], 1) / "model.step").read_bytes()
+        arguments = {"feature": {
+            "feature_id": "edge-treatment", "name": "壳体边缘处理", "type": kind,
+            "parameters": {"target_feature_id": "shell", "size": size, "edge_set": "all"},
+            "depends_on": ["shell"],
+        }}
         response = client.post(f"{url}/tools", json={
-            "tool": "create_feature", "expected_version": 1, "arguments": {"feature": {
-                "feature_id": "edge-treatment", "name": "壳体边缘处理", "type": kind,
-                "parameters": {"target_feature_id": "shell", "size": size, "edge_set": "all"},
-                "depends_on": ["shell"],
-            }},
+            "tool": "create_feature", "expected_version": 1, "arguments": arguments,
+        })
+        assert response.status_code == 422 and response.json()["detail"]["code"] == "geometry_failure", response.text
+        assert client.get(url).json() == project
+        assert (store.artifact_dir(project["id"], 1) / "model.step").read_bytes() == original_step
+        arguments["before_feature_id"] = "boss-1"
+        response = client.post(f"{url}/tools", json={
+            "tool": "create_feature", "expected_version": 1, "arguments": arguments,
         })
         assert response.status_code == 200, response.text
         project = response.json()["project"]

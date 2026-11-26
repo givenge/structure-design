@@ -179,10 +179,11 @@ describe("reference dimensions saved version and draft protection", () => {
     for (const sketch_reports of [[], [report()], [report([{ constraint_id: "ref", kind: "radius", value: 6 }])]])
       expect(() => parseProject({ ...valid, geometry: { ...valid.geometry, sketch_reports } })).toThrow();
   });
-  it("rejects measurement rows for a deleted source while retaining old empty reports", () => {
+  it("rejects all orphan reports for a deleted source and accepts an empty evaluated set", () => {
     const valid = project();
     expect(() => parseProject({ ...valid, sketches: [] })).toThrow();
-    expect(() => parseProject({ ...valid, sketches: [], geometry: { ...valid.geometry, sketch_reports: [report()] } })).not.toThrow();
+    expect(() => parseProject({ ...valid, sketches: [], geometry: { ...valid.geometry, sketch_reports: [report()] } })).toThrow("草图求解报告必须完整匹配");
+    expect(() => parseProject({ ...valid, sketches: [], geometry: { ...valid.geometry, sketch_reports: [] } })).not.toThrow();
   });
   it("stores reference input, original parameter order and undo history without measurement output", async () => {
     const items = new Map<string, string>();

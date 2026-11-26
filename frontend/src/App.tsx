@@ -1,5 +1,6 @@
 import {
   lazy,
+  Fragment,
   Suspense,
   useEffect,
   useMemo,
@@ -56,6 +57,8 @@ import {
 import { z } from "zod";
 import type { TopologySelection, ViewOptions } from "./Viewport";
 import { useDesign } from "./store";
+import { currentHistorySources, stagedFeatureOrder, stagedFeatureSuppression, stagedRollbackPosition, type PendingChange } from "./draftHistory";
+import { bindingKey, dimensionReference, insertDimensionReference, namedParameterUnits, parameterTargets } from "./namedParameters";
 import { loadMaterialCatalog, loadProcessCatalog, previewSketch, request } from "./api";
 import SketchCanvas from "./SketchCanvas";
 import { arcGeometry, authorSketchArc, entityPoint, resizeCircularSketchPattern, resizeLinearSketchPattern, resizeRectangularSketchPattern } from "./sketchGeometry";
@@ -64,6 +67,9 @@ import { compareProjects, type Difference } from "./compare";
 import { faceFrameInDefinition, modelProjectionSelection, modelSectionSelection, modelEllipseSectionSelection, modelLineSectionSelection, type LineSectionSelection, quaternionForNormal, vertexPointInDefinition, derivedPointInDefinition } from "./topology";
 import {
   configSchema,
+  namedParameterArgumentsSchema,
+  type NamedParameter,
+  type ParameterBinding,
   parseProject,
   sketchSchema,
   sketchProjectionDraftSchema,
@@ -255,6 +261,115 @@ function SketchNumberField({ label, value, disabled, min, max, onChange }: {
     min={min} max={max} disabled={disabled} value={Number.isFinite(value) ? value : ""}
     onChange={(event) => onChange(event.currentTarget.value === "" ? Number.NaN : event.currentTarget.valueAsNumber)} /></label>;
 }
+function namedParameterDraft(project: Project, changes: PendingChange[]) {
+  const pending = [...changes].reverse().find((change) => change.tool === "set_named_parameters");
+  const parsed = pending && namedParameterArgumentsSchema.safeParse(pending.arguments);
+  return parsed && parsed.success ? parsed.data : { parameters: project.named_parameters, bindings: project.parameter_bindings };
+}
+function NamedParametersDialog({ onClose }: { onClose: () => void }) {
+  const state = useDesign(), project = state.project!;
+  const expressionInputs = useRef(new Map<string, HTMLInputElement>());
+  const [source] = useState({ id: project.id, version: project.current_version });
+  const [draft, setDraft] = useState(() => structuredClone(namedParameterDraft(project, state.pendingChanges)));
+  const [error, setError] = useState("");
+  const role = state.projects.find((item) => item.id === project.id)?.role;
+  const stale = project.id !== source.id || project.current_version !== source.version;
+  const disabled = !!state.busy || stale || (!state.user?.is_admin && role !== "owner" && role !== "editor");
+  const dirty = JSON.stringify(draft) !== JSON.stringify(namedParameterDraft(project, state.pendingChanges));
+  const close = () => { if (!dirty || window.confirm("放弃未暂存的命名参数修改？")) onClose(); };
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+  const targets = parameterTargets(project);
+  const sources = parameterTargets({ features: project.features.filter((feature) =>
+    !stagedFeatureSuppression(feature, state.pendingChanges)), sketches: project.sketches });
+  const updateParameter = (index: number, patch: Partial<NamedParameter>) => {
+    setError("");
+    setDraft((current) => ({ ...current, parameters: current.parameters.map((parameter, at) => at === index
+      ? { ...parameter, ...patch, value: null } : { ...parameter, value: null }) }));
+  };
+  const updateBinding = (index: number, patch: Partial<ParameterBinding>) => {
+    setError(""); setDraft((current) => ({ ...current, parameters: current.parameters.map((parameter) => ({ ...parameter, value: null })),
+      bindings: current.bindings.map((binding, at) => at === index ? { ...binding, ...patch } : binding) }));
+  };
+  const referenceSelect = (key: string, expression: string, update: (value: string) => void) => <select
+    aria-label={`${key} 插入尺寸引用`} disabled={disabled || !sources.length} value="" onChange={(event) => {
+      const input = expressionInputs.current.get(key), reference = event.currentTarget.value;
+      const start = input?.selectionStart ?? expression.length;
+      const value = insertDimensionReference(expression, reference, start,
+        input?.selectionEnd ?? expression.length);
+      if (value === null) { setError("表达式最多512字符"); return; }
+      update(value);
+      requestAnimationFrame(() => { input?.focus(); const position = start + reference.length;
+        input?.setSelectionRange(position, position); });
+    }}>
+    <option value="">插入尺寸引用</option>
+    {sources.map((target) => <option key={bindingKey(target)} value={dimensionReference(target)}>
+      {target.label} · {target.unit === "scalar" ? "无量纲" : target.unit}</option>)}
+  </select>;
+  return <Modal title="命名参数" wide onClose={close}>
+    <form onSubmit={async (event) => {
+      event.preventDefault();
+      if (disabled) return;
+      const parsed = namedParameterArgumentsSchema.safeParse(draft);
+      if (!parsed.success) { setError(parsed.error.issues[0]?.message ?? "参数无效"); return; }
+      const result = await state.tool("set_named_parameters", parsed.data, "修改命名参数");
+      if (result && typeof result === "object" && "pending" in result) onClose();
+    }}>
+      <div className="modal-content named-parameters">
+        <div className="section-label">参数 <span>{draft.parameters.length} / 100</span></div>
+        {draft.parameters.map((parameter, index) => <article className="named-parameter-row" key={index}>
+          <label className="stacked-label">名称<input aria-label={`参数 ${index + 1} 名称`} required maxLength={64}
+            disabled={disabled} value={parameter.name} onChange={(event) => updateParameter(index, { name: event.target.value })} /></label>
+          <label className="stacked-label">表达式<input aria-label={`参数 ${index + 1} 表达式`} required maxLength={512}
+            ref={(input) => { if (input) expressionInputs.current.set(`参数 ${index + 1}`, input); else expressionInputs.current.delete(`参数 ${index + 1}`); }}
+            title={'支持 + − * /、括号、参数名称、20 mm及尺寸引用：${feature:left.length}、${sketch:profile.radius}'}
+            placeholder="20 mm" disabled={disabled} value={parameter.expression} onChange={(event) => updateParameter(index, { expression: event.target.value })} />
+            {referenceSelect(`参数 ${index + 1}`, parameter.expression, (expression) => updateParameter(index, { expression }))}</label>
+          <label className="stacked-label">单位<select aria-label={`参数 ${index + 1} 单位`} disabled={disabled}
+            value={parameter.unit} onChange={(event) => updateParameter(index, { unit: event.target.value as NamedParameter["unit"] })}>
+            {namedParameterUnits.map((unit) => <option key={unit} value={unit}>{unit === "scalar" ? "无量纲" : unit}</option>)}
+          </select></label>
+          <div className="named-parameter-value"><output aria-label={`参数 ${index + 1} 结果`}>{parameter.value === null ? "—" : Number(parameter.value.toPrecision(10))}</output>
+            <button type="button" className="text-button danger-text" aria-label={`删除参数 ${index + 1}`} disabled={disabled}
+              onClick={() => setDraft((current) => ({ ...current, parameters: current.parameters.filter((_, at) => at !== index)
+                .map((parameter) => ({ ...parameter, value: null })) }))}><Trash2 size={14} /></button></div>
+        </article>)}
+        <button type="button" className="secondary" disabled={disabled || draft.parameters.length >= 100}
+          onClick={() => setDraft((current) => ({ ...current, parameters: [...current.parameters,
+            { name: "", expression: "", unit: "mm", value: null }] }))}><Plus size={14} />添加参数</button>
+        <div className="section-label">尺寸绑定 <span>{draft.bindings.length} / 200</span></div>
+        {draft.bindings.map((binding, index) => <article className="named-binding-row" key={index}>
+          <label className="stacked-label">目标<select aria-label={`绑定 ${index + 1} 目标`} disabled={disabled} value={bindingKey(binding)}
+            onChange={(event) => { const target = targets.find((target) => bindingKey(target) === event.target.value);
+              if (target) updateBinding(index, { target: target.target, target_id: target.target_id, field: target.field }); }}>
+            {!targets.some((target) => bindingKey(target) === bindingKey(binding)) && <option value={bindingKey(binding)}>目标已失效：{binding.target_id} · {binding.field}</option>}
+            {targets.map((target) => <option key={bindingKey(target)} value={bindingKey(target)}>{target.label} · {target.unit === "scalar" ? "无量纲" : target.unit}</option>)}
+          </select></label>
+          <label className="stacked-label">表达式<input aria-label={`绑定 ${index + 1} 表达式`} required maxLength={512}
+            ref={(input) => { if (input) expressionInputs.current.set(`绑定 ${index + 1}`, input); else expressionInputs.current.delete(`绑定 ${index + 1}`); }}
+            title={'支持参数名称、单位和尺寸引用：${feature:left.length}、${sketch:profile.radius}'}
+            placeholder="width / 2" disabled={disabled} value={binding.expression} onChange={(event) => updateBinding(index, { expression: event.target.value })} />
+            {referenceSelect(`绑定 ${index + 1}`, binding.expression, (expression) => updateBinding(index, { expression }))}</label>
+          <button type="button" className="text-button danger-text" aria-label={`删除绑定 ${index + 1}`} disabled={disabled}
+            onClick={() => setDraft((current) => ({ ...current, parameters: current.parameters.map((parameter) => ({ ...parameter, value: null })),
+              bindings: current.bindings.filter((_, at) => at !== index) }))}><Trash2 size={14} /></button>
+        </article>)}
+        <button type="button" className="secondary" disabled={disabled || !targets.length || draft.bindings.length >= 200}
+          onClick={() => { const target = targets.find((target) => !draft.bindings.some((binding) => bindingKey(binding) === bindingKey(target)));
+            if (!target) { setError("所有尺寸均已绑定"); return; }
+            setDraft((current) => ({ ...current, parameters: current.parameters.map((parameter) => ({ ...parameter, value: null })), bindings: [...current.bindings,
+              { target: target.target, target_id: target.target_id, field: target.field, expression: "" }] })); }}><Plus size={14} />添加绑定</button>
+        {(error || stale) && <p className="warning-text" role="alert">{stale ? "项目版本已变化，请关闭后重新编辑命名参数" : error}</p>}
+      </div>
+      <footer><button type="button" className="secondary" onClick={close}>取消</button>
+        <button className="primary" disabled={disabled || !dirty}>暂存参数与绑定</button></footer>
+    </form>
+  </Modal>;
+}
 function SketchPatternFields({ constraint, label, disabled, onApply }: {
   constraint: SketchConstraint; label: string; disabled: boolean; onApply: (count: number, point: [number, number], angle: number, rows: number) => void;
 }) {
@@ -280,13 +395,17 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
   onClose: () => void; topologySelection: TopologySelection | null; onPickFace: () => void;
 }) {
   const state = useDesign(), project = state.project!;
+  const sources = currentHistorySources(project, state.pendingChanges);
+  const currentDatum = (datum: Datum, definitionId: string) => datum.status === "valid"
+    && sources.instances.some((instance) => instance.definition_id === definitionId)
+    && (!datum.topology_source || !datum.topology_source.topology_origin && datum.topology_source.design_version === project.current_version);
   const role = state.projects.find((item) => item.id === project.id)?.role;
   const canWrite = !!state.user?.is_admin || role === "owner" || role === "editor";
   const planeDatums = project.part_definitions.flatMap((definition) => {
     const pending = state.pendingChanges.filter((change) => change.tool === "create_datum"
       && change.arguments.definition_id === definition.definition_id)
       .map((change) => change.arguments.datum as Datum);
-    return [...definition.datums, ...pending].filter((datum) => datum.kind === "plane")
+    return [...definition.datums, ...pending].filter((datum) => datum.kind === "plane" && currentDatum(datum, definition.definition_id))
       .map((datum) => ({ definition, datum, key: `${definition.definition_id}|${datum.datum_id}` }));
   });
   const [selectedId, setSelectedId] = useState(project.sketches[0]?.sketch_id ?? "");
@@ -301,7 +420,9 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
   const [preview, setPreview] = useState<{ draft: Sketch; value: SketchPreview } | null>(null);
   const previewRequest = useRef<AbortController | null>(null);
   const constraintList = useRef<HTMLDivElement>(null);
-  const currentPreview = preview?.draft === draft && preview.value.source_version === project.current_version ? preview.value : null;
+  const currentPreview = (!project.sketches.some((sketch) => sketch.sketch_id === selectedId)
+    || sources.sketches.some((sketch) => sketch.sketch_id === selectedId))
+    && preview?.draft === draft && preview.value.source_version === project.current_version ? preview.value : null;
   useEffect(() => () => previewRequest.current?.abort(), []);
   useEffect(() => {
     if (!dirty) return;
@@ -340,7 +461,10 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
   const pendingForDraft = !!draft && (pendingById.has(draft.sketch_id) || state.pendingChanges.some(
     (change) => change.tool === "delete_sketch" && change.arguments.sketch_id === draft.sketch_id));
   const sourceSketch = draft && project.sketches.find((item) => item.sketch_id === draft.sketch_id);
-  const selectedFaceFrame = topologySelection ? faceFrameInDefinition(project, topologySelection) : null;
+  const dormant = !!sourceSketch && !sources.sketches.some((sketch) => sketch.sketch_id === sourceSketch.sketch_id);
+  const currentTopologySelection = topologySelection && sources.instances.some((instance) => instance.instance_id === topologySelection.partId)
+    ? topologySelection : null;
+  const selectedFaceFrame = currentTopologySelection ? faceFrameInDefinition(project, currentTopologySelection) : null;
   const selectedInstance = topologySelection && project.instances.find((item) => item.instance_id === topologySelection.partId);
   const selectedDefinition = selectedInstance && project.part_definitions.find((item) => item.definition_id === selectedInstance.definition_id);
   const stagedVersionConflict = state.pendingChanges.length > 0
@@ -361,6 +485,11 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
     if (!draft) return;
     const next = change(draft);
     if (!resolved && !projectionGeometryUnchanged(draft, next)) { setLocalError(projectionLockedMessage); return; }
+    const bound = namedParameterDraft(project, state.pendingChanges).bindings.filter((binding) => binding.target === "sketch_constraint" && binding.target_id === draft.sketch_id);
+    if (bound.some((binding) => JSON.stringify(draft.constraints.find((item) => item.constraint_id === binding.field))
+      !== JSON.stringify(next.constraints.find((item) => item.constraint_id === binding.field)))) {
+      setLocalError("该约束由命名参数驱动；请先在命名参数中移除绑定"); return;
+    }
     setDraft(next);
     setDirty(true);
     setLocalError("");
@@ -403,7 +532,7 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
       name: `${topologySelection.partName} 平面面基准`, kind: "plane",
       pose: { translation_mm: selectedFaceFrame.point, rotation_xyzw: quaternionForNormal(selectedFaceFrame.normal) },
       topology_source: { kind: "face", part_id: topologySelection.partId, reference_id: topologySelection.reference.reference_id,
-        fingerprint: topologySelection.reference.fingerprint, design_version: topologySelection.designVersion },
+        fingerprint: topologySelection.reference.fingerprint, design_version: topologySelection.designVersion, topology_origin: null },
       status: "valid", invalid_reason: null,
     };
     const result = await state.tool("create_datum", { definition_id: selectedDefinition.definition_id, datum }, "创建 B-rep 面基准");
@@ -473,21 +602,21 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
     if (!parsed.success) { setLocalError(parsed.error.issues[0]?.message ?? "约束不适用"); return; }
     updateDraft(() => next); setSelectedConstraint(constraint.constraint_id);
   };
-  const selectedProjection = draft ? modelProjectionSelection(project, topologySelection, draft) : null;
-  const selectedSection = draft ? modelSectionSelection(project, topologySelection, draft) : null;
-  const selectedEllipseSection = draft ? modelEllipseSectionSelection(project, topologySelection, draft) : null;
+  const selectedProjection = draft ? modelProjectionSelection(project, currentTopologySelection, draft) : null;
+  const selectedSection = draft ? modelSectionSelection(project, currentTopologySelection, draft) : null;
+  const selectedEllipseSection = draft ? modelEllipseSectionSelection(project, currentTopologySelection, draft) : null;
   const [lineSection, setLineSection] = useState<{ draft: Sketch; selection: TopologySelection; project: typeof project; value: LineSectionSelection } | null>(null);
   useEffect(() => {
     let active = true;
     setLineSection(null);
-    if (draft && topologySelection) void modelLineSectionSelection(project, topologySelection, draft).then((value) => {
-      if (active && value) setLineSection({ draft, selection: topologySelection, project, value });
+    if (draft && currentTopologySelection) void modelLineSectionSelection(project, currentTopologySelection, draft).then((value) => {
+      if (active && value) setLineSection({ draft, selection: currentTopologySelection, project, value });
     }).catch(() => { if (active) setLineSection(null); });
     return () => { active = false; };
-  }, [project, draft, topologySelection]);
+  }, [project, draft, topologySelection, state.pendingChanges]);
   const selectedLineSection = lineSection?.draft === draft && lineSection.selection === topologySelection && lineSection.project === project ? lineSection.value : null;
   const solveDraft = async (projection?: SketchProjectionRequest, section?: SketchSectionRequest) => {
-    if (!draft || !editable) return;
+    if (!draft || !editable || dormant) return;
     const parsed = (projection || section ? sketchProjectionDraftSchema : sketchSchema).safeParse(draft);
     if (!parsed.success) { setLocalError(parsed.error.issues[0]?.message ?? "草图参数无效"); return; }
     const controller = new AbortController(); previewRequest.current = controller;
@@ -502,7 +631,7 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
     }
   };
   useEffect(() => {
-    if (draft && !isNew && !dirty && editable) void solveDraft();
+    if (draft && !isNew && !dirty && editable && !dormant) void solveDraft();
   }, [draft?.sketch_id, baseVersion]);
   const deleteSketch = async () => {
     if (!draft || !editable || !window.confirm(`删除草图“${draft.name}”？引用此草图的特征或图纸标注必须先移除。`)) return;
@@ -578,7 +707,8 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
     [0, 1].map((axis) => <SketchNumberField key={`${key}-${axis}`} label={`${entityLabel} ${label} ${axis ? "Y" : "X"}`}
       value={point[axis]} disabled={!editable || !!draft && isProjectedEntity(draft, entity.entity_id)} onChange={(value) => updateEntity(entity.entity_id,
         (current) => moveSketchPoint(current, key, axis as 0 | 1, value))} />);
-  const coordinates = (entity: SketchEntity, label: string) => entity.type === "point"
+  const coordinates = (entity: SketchEntity, label: string) => dormant && !!draft && isProjectedEntity(draft, entity.entity_id)
+    ? <span className="muted small">未参与</span> : entity.type === "point"
     ? <>{pointFields(entity, label, "position", entity.position, "位置")}</>
     : entity.type === "line"
     ? <>{pointFields(entity, label, "start", entity.start, "起点")}{pointFields(entity, label, "end", entity.end, "终点")}</>
@@ -604,9 +734,9 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
       : <>{pointFields(entity, label, "center", entity.center, "圆心")}<SketchNumberField label={`${label} 半径`} value={entity.radius}
         min={0.000001} disabled={!editable || !!draft && isProjectedEntity(draft, entity.entity_id)} onChange={(radius) => updateEntity(entity.entity_id,
           (current) => current.type === "circle" ? { ...current, radius } : current)} /></>;
-  const report = currentPreview?.report ?? (!dirty && !isNew && project.geometry?.design_version === project.current_version
+  const report = dormant ? undefined : currentPreview?.report ?? (!dirty && !isNew && project.geometry?.design_version === project.current_version
     ? project.geometry.sketch_reports.find((item) => item.sketch_id === selectedId) : undefined);
-  const statusName = report?.status === "fully_constrained" ? "完全约束"
+  const statusName = dormant ? "未参与" : report?.status === "fully_constrained" ? "完全约束"
     : report?.status === "underconstrained" ? "欠约束"
       : report?.status === "overconstrained" ? "过约束（存在冗余）"
       : report?.status === "contradictory" ? "约束冲突"
@@ -626,10 +756,10 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
           <button type="button" className="secondary" onClick={() => void deleteSketch()} disabled={!editable}>删除草图</button>
         </div>
         {draft && <>
-          <SketchCanvas key={draft.sketch_id} sketch={draft} disabled={!editable} onChange={(next) => updateDraft(() => next)}
+          {(!dormant || !draft.constraints.some(isModelDerivedConstraint)) && <SketchCanvas key={draft.sketch_id} sketch={draft} disabled={!editable || dormant} onChange={(next) => updateDraft(() => next)}
             selectedEntityIds={selectedEntities} onSelectEntities={setSelectedEntities}
             selectedConstraintId={selectedConstraint} onSelectConstraint={(id) => { setSelectedConstraint(id); focusConstraint(id); }}
-            solvedEntities={currentPreview?.entities} referenceDimensions={currentPreview?.report.reference_dimensions} />
+            solvedEntities={currentPreview?.entities} referenceDimensions={currentPreview?.report.reference_dimensions} />}
           <div className="sketch-quick-constraints">
             <label className="stacked-label">选中实体的约束<select aria-label="选中实体的约束" disabled={!editable}
               value={quickKind} onChange={(event) => setQuickKind(event.target.value as SketchConstraintKind)}>
@@ -641,7 +771,7 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
             </select></label>}
             <button type="button" className="secondary" disabled={!editable || !selectedEntities.length || draft.constraints.length >= 128}
               onClick={addSelectedConstraint}>约束选中实体</button>
-            <button type="button" className="secondary" disabled={!editable} onClick={() => void solveDraft()}>求解草稿</button>
+            <button type="button" className="secondary" disabled={!editable || dormant} onClick={() => void solveDraft()}>求解草稿</button>
             {solving && <button type="button" className="secondary" onClick={() => { previewRequest.current?.abort(); setSolving(false); }}>取消求解</button>}
             {currentPreview && !["contradictory", "invalid_geometry"].includes(currentPreview.report.status) && <button
               type="button" className="secondary" disabled={!editable} onClick={() => {
@@ -755,6 +885,8 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
             <div className="sketch-constraint-list" ref={constraintList}>{draft.constraints.map((constraint, index) => {
               if (isModelDerivedConstraint(constraint)) return null;
               const label = `约束 ${index + 1}`;
+              const binding = namedParameterDraft(project, state.pendingChanges).bindings.find((binding) => binding.target === "sketch_constraint"
+                && binding.target_id === draft.sketch_id && binding.field === constraint.constraint_id);
               if ((constraint.kind === "linear_pattern" || constraint.kind === "circular_pattern" || constraint.kind === "rectangular_pattern") && constraint.pattern) return <article
                 className={`sketch-item${selectedConstraint === constraint.constraint_id ? " selected" : ""}`} key={constraint.constraint_id} data-constraint-id={constraint.constraint_id}>
                 <header><strong>{label} · {sketchConstraintNames[constraint.kind]}</strong><button type="button" className="text-button" aria-label={`删除${label}`} disabled={!editable}
@@ -781,7 +913,8 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
                   && (!pointCurveConstraints.has(kind) || (draft.entities.some((entity) => entity.type === "point")
                     && draft.entities.some((entity) => entity.type !== "point" && constraintEntityTypes(kind).includes(entity.type)))));
               return <article className={`sketch-item${selectedConstraint === constraint.constraint_id ? " selected" : ""}`} key={constraint.constraint_id}
-                data-constraint-id={constraint.constraint_id}>
+                data-constraint-id={constraint.constraint_id} title={binding ? `命名参数：${binding.expression}；请先在命名参数中移除绑定` : undefined}>
+                <fieldset className="bound-constraint" disabled={!!binding}>
                 <header><strong>{label}</strong><button type="button" className="text-button" aria-label={`删除${label}`} disabled={!editable}
                   onClick={() => updateDraft((sketch) => ({ ...sketch,
                     constraints: sketch.constraints.filter((item) => item.constraint_id !== constraint.constraint_id) }))}>删除</button></header>
@@ -843,6 +976,7 @@ function SketchEditorDialog({ onClose, topologySelection, onPickFace }: {
                       const positions: [number, number] = current.positions ? [...current.positions] : [1, 0];
                       positions[slot] = value; return { ...current, positions };
                     })} />)}</div>}
+                </fieldset>
               </article>;
             })}</div>
             <button type="button" className="secondary" disabled={!editable || draft.constraints.length >= 128}
@@ -868,19 +1002,22 @@ function ParameterInputs({
   descriptors,
   values,
   onChange,
+  bindings = {},
 }: {
   descriptors: ParameterField[];
   values: Record<string, number | string | boolean | string[] | null>;
   onChange: (key: string, value: string | number | boolean | string[] | null) => void;
+  bindings?: Record<string, string>;
 }) {
   return (
     <div className="parameter-fields">
       {descriptors.map((f) => (
-        <label className="parameter-field" key={f.key}>
+        <label className="parameter-field" key={f.key} title={bindings[f.key] ? `命名参数：${bindings[f.key]}；请在命名参数中修改或移除绑定` : undefined}>
           <span>{f.label}</span>
           <div>
             {f.options ? (
               <select
+                disabled={!!bindings[f.key]}
                 aria-label={f.label}
                 value={String(values[f.key])}
                 onChange={(e) => onChange(f.key,
@@ -898,14 +1035,14 @@ function ParameterInputs({
                 ))}
               </select>
             ) : f.format === "text" ? (
-              <input type="text" aria-label={f.label} value={String(values[f.key] ?? "")}
+              <input type="text" aria-label={f.label} disabled={!!bindings[f.key]} value={String(values[f.key] ?? "")}
                 onChange={(event) => onChange(f.key, event.target.value)} />
             ) : f.format === "id-list" ? (
-              <input type="text" aria-label={f.label} value={Array.isArray(values[f.key]) ? (values[f.key] as string[]).join(", ") : ""}
+              <input type="text" aria-label={f.label} disabled={!!bindings[f.key]} value={Array.isArray(values[f.key]) ? (values[f.key] as string[]).join(", ") : ""}
                 onChange={(event) => onChange(f.key, event.target.value.split(",").map((value) => value.trim()).filter(Boolean))} />
             ) : f.format === "optional-number" ? (
               <>
-                <input type="number" aria-label={f.label} step="any"
+                <input type="number" aria-label={f.label} step="any" disabled={!!bindings[f.key]}
                   value={typeof values[f.key] === "number" ? String(values[f.key]) : ""}
                   onChange={(event) => onChange(f.key, event.target.value === "" ? null : Number(event.target.value))} />
                 <em>{f.unit}</em>
@@ -914,6 +1051,7 @@ function ParameterInputs({
               <>
                 <input
                   aria-label={f.label}
+                  disabled={!!bindings[f.key]}
                   required
                   type="number"
                   step="any"
@@ -938,8 +1076,57 @@ function ParameterInputs({
     </div>
   );
 }
-function FeatureEditor({ feature }: { feature: Feature }) {
+function FeatureOrderDialog({ onClose, disabled }: { onClose: () => void; disabled: boolean }) {
+  const state = useDesign(), project = state.project!;
+  const [features, setFeatures] = useState(() => stagedFeatureOrder(project.features, state.pendingChanges));
+  const originalRollback = stagedRollbackPosition(project, state.pendingChanges);
+  const [rollback, setRollback] = useState(originalRollback);
+  const blocked = state.pendingChanges.some((change) => change.tool === "create_feature" || change.tool === "delete_feature");
+  const original = stagedFeatureOrder(project.features, state.pendingChanges);
+  const dirty = features.some((feature, index) => feature.feature_id !== original[index]?.feature_id);
+  function move(index: number, offset: number) {
+    const next = [...features];
+    [next[index], next[index + offset]] = [next[index + offset], next[index]];
+    setFeatures(next);
+  }
+  return <Modal title="特征顺序" onClose={onClose}>
+    <form onSubmit={async (event) => {
+      event.preventDefault();
+      const result = await state.tool("set_feature_order", { feature_ids: features.map((feature) => feature.feature_id) }, "调整特征顺序");
+      if (result !== undefined) onClose();
+    }}>
+      <div className="modal-content">
+        {blocked && <p className="warning-text">请先保存新增或删除的特征。</p>}
+        <label className="stacked-label">回滚位置
+          <select aria-label="回滚位置" value={rollback ?? ""} disabled={disabled || blocked || dirty} onChange={(event) => setRollback(event.target.value || null)}>
+            <option value="">末尾</option>
+            {features.map((feature) => <option key={feature.feature_id} value={feature.feature_id}>{feature.name}之前</option>)}
+          </select>
+        </label>
+        <ol className="feature-order-list">
+          {features.map((feature, index) => <li key={feature.feature_id}>
+            <span>{feature.name}{stagedFeatureSuppression(feature, state.pendingChanges) && <small>已抑制</small>}</span>
+            <button type="button" className="text-button" aria-label={`上移 ${feature.name}`}
+              disabled={disabled || blocked || rollback !== originalRollback || index === 0} onClick={() => move(index, -1)}>上移</button>
+            <button type="button" className="text-button" aria-label={`下移 ${feature.name}`}
+              disabled={disabled || blocked || rollback !== originalRollback || index === features.length - 1} onClick={() => move(index, 1)}>下移</button>
+          </li>)}
+        </ol>
+      </div>
+      <footer>
+        <button type="button" className="text-button" onClick={onClose}>取消</button>
+        <button type="button" className="secondary" disabled={rollback === originalRollback || blocked || disabled} onClick={async () => {
+          const result = await state.tool("set_rollback_position", { before_feature_id: rollback }, "调整回滚位置");
+          if (result !== undefined) onClose();
+        }}>暂存回滚位置</button>
+        <button className="primary" disabled={!dirty || blocked || disabled}>暂存顺序</button>
+      </footer>
+    </form>
+  </Modal>;
+}
+function FeatureEditor({ feature, disabled }: { feature: Feature; disabled: boolean }) {
   const pendingChanges = useDesign((s) => s.pendingChanges);
+  const suppressed = stagedFeatureSuppression(feature, pendingChanges);
   const pendingParameters = pendingChanges.filter((change) => change.tool === "update_feature_parameters"
     && change.arguments.feature_id === feature.feature_id);
   const pendingKey = JSON.stringify(pendingParameters.map((change) => change.arguments.parameters));
@@ -979,7 +1166,10 @@ function FeatureEditor({ feature }: { feature: Feature }) {
     ) ?? [];
   const ownerDefinition = project?.part_definitions.find((part) => part.source_part_id
     && feature.depends_on.includes(part.source_part_id));
-  const localDatums = ownerDefinition?.datums.filter((datum) => datum.status === "valid") ?? [];
+  const sources = project ? currentHistorySources(project, pendingChanges) : null;
+  const localDatums = ownerDefinition?.datums.filter((datum) => datum.status === "valid"
+    && sources?.instances.some((instance) => instance.definition_id === ownerDefinition.definition_id)
+    && (!datum.topology_source || !datum.topology_source.topology_origin && datum.topology_source.design_version === project?.current_version)) ?? [];
   const patternMode = String(draft.mode ?? feature.parameters.mode ?? "linear");
   const descriptors = (fields[feature.type] || []).filter((descriptor) =>
     !(["revolve", "sweep", "loft"].includes(feature.type) && descriptor.key === "target_feature_id"
@@ -992,8 +1182,8 @@ function FeatureEditor({ feature }: { feature: Feature }) {
     && !(["fillet", "chamfer"].includes(feature.type) && descriptor.key === "edge_set")).map((descriptor) => ({
     ...descriptor,
     options: descriptor.choices === "features"
-      ? project?.features.map((item) => item.feature_id)
-      : descriptor.choices === "sketches" ? project?.sketches.map((item) => item.sketch_id)
+      ? sources?.features.map((item) => item.feature_id)
+      : descriptor.choices === "sketches" ? sources?.sketches.map((item) => item.sketch_id)
         : descriptor.choices === "datums" ? localDatums.filter((item) => patternMode === "rectangular" ? item.kind === "plane" : item.kind === "axis").map((item) => item.datum_id)
           : descriptor.choices === "axisDatums" ? localDatums.filter((item) => item.kind === "axis").map((item) => item.datum_id)
             : descriptor.choices === "planeDatums" ? localDatums.filter((item) => item.kind === "plane").map((item) => item.datum_id)
@@ -1009,6 +1199,10 @@ function FeatureEditor({ feature }: { feature: Feature }) {
         </span>
         <h2>{feature.name}</h2>
         <span className="mono feature-id">{feature.feature_id}</span>
+        <button type="button" className="text-button" disabled={disabled} aria-pressed={suppressed}
+          aria-label={`${suppressed ? "恢复" : "抑制"} ${feature.name}`}
+          onClick={() => void tool("set_feature_suppression", { feature_id: feature.feature_id, suppressed: !suppressed },
+            `${suppressed ? "恢复" : "抑制"} ${feature.name}`)}>{suppressed ? "恢复特征" : "抑制特征"}</button>
         {feature.target_definition_id && <p className="muted small">
           目标零件：{project?.part_definitions.find((part) => part.definition_id === feature.target_definition_id)?.name ?? feature.target_definition_id} · 局部坐标
         </p>}
@@ -1020,6 +1214,9 @@ function FeatureEditor({ feature }: { feature: Feature }) {
         <ParameterInputs
           descriptors={descriptors}
           values={draft}
+          bindings={Object.fromEntries((project ? namedParameterDraft(project, pendingChanges).bindings : [])
+            .filter((binding) => binding.target === "feature" && binding.target_id === feature.feature_id)
+            .map((binding) => [binding.field, binding.expression]))}
           onChange={(k, v) => {
             setQueued(false);
             setDraft((current) => ({ ...current, [k]: v,
@@ -1080,7 +1277,9 @@ function FeatureEditor({ feature }: { feature: Feature }) {
         </p>
         <div className="inline-status">
           <span className="status-dot" />
-          {feature.status === "success" ||
+          {sources && !sources.features.some((item) => item.feature_id === feature.feature_id) && !suppressed ? "未参与"
+            : suppressed !== feature.suppressed ? suppressed ? "待抑制" : "待恢复"
+            : feature.suppressed ? "已抑制" : feature.status === "success" ||
           feature.status === "valid" ||
           feature.status === "generated"
             ? "已生成"
@@ -1530,23 +1729,28 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
   const project = useDesign((s) => s.project)!;
   const busy = useDesign((s) => s.busy),
     tool = useDesign((s) => s.tool);
+  const pendingChanges = useDesign((s) => s.pendingChanges);
+  const sources = currentHistorySources(project, pendingChanges);
+  const orderedFeatures = stagedFeatureOrder(project.features, pendingChanges);
+  const rollback = stagedRollbackPosition(project, pendingChanges);
+  const insertionFeatures = rollback === null ? orderedFeatures : orderedFeatures.slice(0, orderedFeatures.findIndex((feature) => feature.feature_id === rollback) + 1);
   const targets = project.part_definitions.filter((part) => part.import_id && part.source_has_geometry);
   const selected = useDesign((s) => s.selected);
   const selectedInstanceId = selected?.startsWith("instance:") ? selected.slice(9) : null;
   const selectedInstance = project.instances.find((instance) => instance.instance_id === selectedInstanceId);
   const selectedDefinition = selectedInstance && project.part_definitions.find((part) => part.definition_id === selectedInstance.definition_id);
-  const hasShell = project.features.some((feature) => feature.type === "shell");
-  const hasStock = project.features.some((feature) => feature.type === "stock");
-  const hasSheetBlank = project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === null);
+  const hasShell = sources.features.some((feature) => feature.type === "shell");
+  const hasStock = sources.features.some((feature) => feature.type === "stock");
+  const hasSheetBlank = sources.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === null);
   const solidRootTypes = ["extrude", "revolve", "sweep", "loft"];
-  const consumedRootIds = new Set(project.features.flatMap((feature) => feature.type === "boolean"
+  const consumedRootIds = new Set(sources.features.flatMap((feature) => feature.type === "boolean"
     ? [feature.parameters.tool_feature_id, ...(feature.parameters.operation === "split" ? [feature.parameters.target_feature_id] : [])]
     : []));
-  const solidRoots = project.features.filter((feature) => solidRootTypes.includes(feature.type)
+  const solidRoots = sources.features.filter((feature) => solidRootTypes.includes(feature.type)
     && feature.parameters.operation !== "cut"
     && !consumedRootIds.has(feature.feature_id)
     && feature.target_definition_id === null && feature.depends_on.length === 0);
-  const bodyRoots = project.features.filter((feature) => feature.type === "shell"
+  const bodyRoots = sources.features.filter((feature) => feature.type === "shell"
     || solidRoots.some((root) => root.feature_id === feature.feature_id));
   const hasSolidRoot = solidRoots.length > 0;
   const topologyInstance = topologySelection && project.instances.find((item) => item.instance_id === topologySelection.partId);
@@ -1566,7 +1770,7 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
       ? selectedDefinition!.source_part_id! : bodyRoots[0]?.feature_id ?? "";
   const initialTarget = selectedDefinition?.source_has_geometry ? selectedDefinition.definition_id
     : bodyRoots.length ? "" : targets[0]?.definition_id ?? "";
-  const blankProject = !hasShell && project.features.length === 0 && project.step_imports.length === 0;
+  const blankProject = !hasShell && sources.features.length === 0 && project.step_imports.length === 0;
   const initialType = selectedEdgeUsable ? "fillet" : selectedFaceUsable ? "hollow"
     : blankProject ? (project.spec.process === "cnc" ? "stock" : project.spec.process === "sheet_metal" ? "sheet_blank" : "extrude")
     : hasShell ? "component" : hasStock ? "pocket" : hasSheetBlank ? "flange" : "hole";
@@ -1583,6 +1787,7 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
   );
   const [targetDefinitionId, setTargetDefinitionId] = useState(initialTarget);
   const [targetBodyRootId, setTargetBodyRootId] = useState(selectedBodyRootId);
+  const [beforeFeatureId, setBeforeFeatureId] = useState(rollback ?? "");
   const [profile, setProfile] = useState<"rectangle" | "circle">("rectangle");
   const [profileSketchId, setProfileSketchId] = useState("");
   const [profilePlane, setProfilePlane] = useState<"XY" | "XZ" | "YZ">("XY");
@@ -1596,18 +1801,18 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
     && (targetDefinition !== undefined || targetBodyRoot !== undefined || creatingBodyRoot);
   const profileDefinitionId = targetDefinition?.definition_id
     ?? project.part_definitions.find((part) => part.source_part_id === targetBodyRoot?.feature_id)?.definition_id;
-  const profileSketches = project.sketches.filter((sketch) => !sketch.datum_definition_id || sketch.datum_definition_id === profileDefinitionId);
+  const profileSketches = sources.sketches.filter((sketch) => !sketch.datum_definition_id || sketch.datum_definition_id === profileDefinitionId);
   const existingProfile = profileSketches.find((sketch) => sketch.sketch_id === profileSketchId);
   const targetCncFeature = targetDefinition?.manufacturing?.process === "cnc" && ["pocket", "counterbore"].includes(type);
-  const targetSheetBlank = project.features.find((feature) => feature.type === "sheet_blank"
+  const targetSheetBlank = sources.features.find((feature) => feature.type === "sheet_blank"
     && feature.target_definition_id === targetDefinitionId);
   const targetSheetFeature = targetDefinition?.manufacturing?.process === "sheet_metal"
     && ["sheet_blank", "flange", "sheet_cutout"].includes(type);
   const shellTypes = hasShell ? Object.keys(defaults).filter((item) =>
     (item !== "boolean" || solidRoots.length > 1)
     &&
-    (item !== "lid" || !project.features.some((feature) => feature.type === "lid"))
-    && (!["locator", "snap_fit"].includes(item) || project.features.some((feature) => feature.type === "lid")),
+    (item !== "lid" || !sources.features.some((feature) => feature.type === "lid"))
+    && (!["locator", "snap_fit"].includes(item) || sources.features.some((feature) => feature.type === "lid")),
   ) : [];
   const freeformTypes = ["extrude", "cut", "hole", "revolve", "sweep", "loft", "fillet", "chamfer", "hollow", "draft", "pattern", "mirror"];
   const availableTypes = blankProject ? (initialType === "extrude" ? ["extrude", "shell"] : [initialType])
@@ -1617,15 +1822,17 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
   if (blankProject && initialType === "extrude" && profileSketches.length >= 2) availableTypes.push("loft", "sweep");
   if (targets.some((part) => part.manufacturing?.process === "cnc")) availableTypes.push("pocket", "counterbore");
   if (targets.some((part) => part.manufacturing?.process === "sheet_metal"
-    && !project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id)))
+    && !sources.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id)))
     availableTypes.push("sheet_blank");
   if (targets.some((part) => part.manufacturing?.process === "sheet_metal"
-    && project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id)))
+    && sources.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id)))
     availableTypes.push("flange", "sheet_cutout");
   if (solidRoots.length > 1) availableTypes.push("boolean");
   const targetDefinitionForBody = project.part_definitions.find((part) => part.source_part_id === targetBodyRootId);
-  const localDatums = targetDefinitionForBody?.datums.filter((datum) => datum.status === "valid") ?? [];
-  const patternFeatures = project.features.filter((feature) => feature.feature_id !== targetBodyRootId
+  const localDatums = targetDefinitionForBody?.datums.filter((datum) => datum.status === "valid"
+    && sources.instances.some((instance) => instance.definition_id === targetDefinitionForBody.definition_id)
+    && (!datum.topology_source || !datum.topology_source.topology_origin && datum.topology_source.design_version === project.current_version)) ?? [];
+  const patternFeatures = sources.features.filter((feature) => feature.feature_id !== targetBodyRootId
     && feature.depends_on.includes(targetBodyRootId)
     && ["boss", "rib", "opening", "extrude", "cut", "hole", "revolve", "sweep", "loft",
       "pocket", "counterbore", "sheet_cutout", "flange"].includes(feature.type));
@@ -1649,18 +1856,18 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
     options: descriptor.choices === "features" ? (type === "boolean"
       ? descriptor.key === "tool_feature_id"
         ? solidRoots.filter((item) => item.feature_id !== params.target_feature_id
-          && !project.features.some((feature) => feature.feature_id !== item.feature_id && feature.depends_on.includes(item.feature_id)))
+          && !sources.features.some((feature) => feature.feature_id !== item.feature_id && feature.depends_on.includes(item.feature_id)))
         : solidRoots
       : ["fillet", "chamfer", "hollow", "draft"].includes(type) ? bodyRoots
-        : type === "pattern" ? patternFeatures : project.features).map((item) => item.feature_id)
-      : descriptor.choices === "sketches" ? project.sketches.map((item) => item.sketch_id)
+        : type === "pattern" ? patternFeatures : sources.features).map((item) => item.feature_id)
+      : descriptor.choices === "sketches" ? sources.sketches.map((item) => item.sketch_id)
         : descriptor.choices === "datums" ? localDatums.filter((item) => patternMode === "rectangular" ? item.kind === "plane" : item.kind === "axis").map((item) => item.datum_id)
           : descriptor.choices === "axisDatums" ? localDatums.filter((item) => item.kind === "axis").map((item) => item.datum_id)
             : descriptor.choices === "planeDatums" ? localDatums.filter((item) => item.kind === "plane").map((item) => item.datum_id)
               : descriptor.options,
     optionLabels: descriptor.choices === "features" ? Object.fromEntries((type === "boolean" ? solidRoots :
       ["fillet", "chamfer", "hollow", "draft"].includes(type) ? bodyRoots
-        : type === "pattern" ? patternFeatures : project.features).map((item) => [item.feature_id, item.name]))
+        : type === "pattern" ? patternFeatures : sources.features).map((item) => [item.feature_id, item.name]))
       : descriptor.choices === "datums" || descriptor.choices === "axisDatums" || descriptor.choices === "planeDatums"
         ? Object.fromEntries(localDatums.map((item) => [item.datum_id, item.name])) : descriptor.optionLabels,
   }));
@@ -1702,9 +1909,9 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
       <form
         onSubmit={async (e) => {
           e.preventDefault();
-          const shell = project.features.find((f) => f.type === "shell");
-          const stock = project.features.find((f) => f.type === "stock");
-          const sheetBlank = project.features.find((f) => f.type === "sheet_blank" && f.target_definition_id === null);
+          const shell = sources.features.find((f) => f.type === "shell");
+          const stock = sources.features.find((f) => f.type === "stock");
+          const sheetBlank = sources.features.find((f) => f.type === "sheet_blank" && f.target_definition_id === null);
           const shellOnlyTypes = ["lid", "component", "boss", "rib", "opening", "locator", "snap_fit"];
           const bodyRoot = shellOnlyTypes.includes(type) ? shell : targetBodyRoot;
           const newRoot = !targetDefinition && !bodyRoot && solidRootTypes.includes(type) && params.operation !== "cut";
@@ -1724,7 +1931,7 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
           if (featureParameters.target_feature_id && ["hollow", "draft", "revolve", "sweep", "loft"].includes(type)
             && !dependencies.includes(String(featureParameters.target_feature_id))) dependencies.push(String(featureParameters.target_feature_id));
           if (["locator", "snap_fit"].includes(type)) {
-            const lid = project.features.find((feature) => feature.type === "lid");
+            const lid = sources.features.find((feature) => feature.type === "lid");
             if (lid) dependencies.push(lid.feature_id);
           }
           if (sketchProfileFeature && existingProfile) Object.assign(featureParameters,
@@ -1746,7 +1953,7 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
               idempotency_key: crypto.randomUUID(),
               changes: [
                 { tool: "create_sketch", arguments: { sketch } },
-                { tool: "create_feature", arguments: { feature: {
+                { tool: "create_feature", arguments: { before_feature_id: beforeFeatureId || null, feature: {
                   name, type, parameters: { ...featureParameters, sketch_id: sketchId, length: profileData.length, reverse },
                   depends_on: targetDefinition ? [] : dependencies,
                   target_definition_id: targetDefinition ? targetDefinitionId : null,
@@ -1759,6 +1966,7 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
           const result = await tool(
             "create_feature",
             {
+              before_feature_id: beforeFeatureId || null,
               feature: {
                 name,
                 type,
@@ -1776,6 +1984,14 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
       >
         <div className="modal-content">
           <label className="stacked-label">
+            插入位置
+            <select aria-label="插入位置" value={beforeFeatureId} onChange={(event) => setBeforeFeatureId(event.target.value)}>
+              {rollback === null && <option value="">末尾</option>}
+              {insertionFeatures.map((feature) =>
+                <option key={feature.feature_id} value={feature.feature_id}>{feature.name}之前</option>)}
+            </select>
+          </label>
+          <label className="stacked-label">
             特征类型
             <select
               value={type}
@@ -1790,13 +2006,13 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
                 if (next === "sheet_blank") {
                   setTargetBodyRootId("");
                   const eligible = targets.find((part) => part.manufacturing?.process === "sheet_metal"
-                    && !project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id));
+                    && !sources.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id));
                   if (targetDefinition?.definition_id !== eligible?.definition_id) setTargetDefinitionId(eligible?.definition_id ?? "");
                 }
                 if (["flange", "sheet_cutout"].includes(next)) {
                   setTargetBodyRootId("");
                   const eligible = targets.find((part) => part.manufacturing?.process === "sheet_metal"
-                    && project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id));
+                    && sources.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id));
                   if (targetDefinition?.definition_id !== eligible?.definition_id) setTargetDefinitionId(eligible?.definition_id ?? "");
                 }
                 if (bodyOperationTypes.includes(next) && !["extrude", "cut", "hole"].includes(next) && targetDefinitionId) {
@@ -1861,8 +2077,8 @@ function AddFeature({ onClose, topologySelection, onPickTopology }: {
                 : ["sheet_blank", "flange", "sheet_cutout"].includes(type)
                   ? part.manufacturing?.process === "sheet_metal"
                     && (type === "sheet_blank"
-                      ? !project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id)
-                      : project.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id))
+                      ? !sources.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id)
+                      : sources.features.some((feature) => feature.type === "sheet_blank" && feature.target_definition_id === part.definition_id))
                   : ["extrude", "cut", "hole"].includes(type))
                 .map((part) => <option key={part.definition_id} value={`step:${part.definition_id}`}>{part.name}</option>)}
             </select>
@@ -1969,6 +2185,11 @@ function MechanismEditor({ instance, definition, topologySelection }: {
     projects = useDesign((s) => s.projects);
   const readOnly = !!user && !user.is_admin
     && !["owner", "editor"].includes(projects.find((item) => item.id === project.id)?.role ?? "");
+  const pendingChanges = useDesign((s) => s.pendingChanges);
+  const sources = currentHistorySources(project, pendingChanges);
+  const currentDatum = (datum: Datum, definitionId: string) => datum.status === "valid"
+    && sources.instances.some((part) => part.definition_id === definitionId)
+    && (!datum.topology_source || !datum.topology_source.topology_origin && datum.topology_source.design_version === project.current_version);
   const [datumName, setDatumName] = useState("安装基准");
   const [datumKind, setDatumKind] = useState<Datum["kind"]>("frame");
   const [datumPosition, setDatumPosition] = useState<[number, number, number]>([0, 0, 0]);
@@ -2015,7 +2236,7 @@ function MechanismEditor({ instance, definition, topologySelection }: {
     components: { instance_ids: string[]; joint_ids: string[]; topology: "open" | "closed" }[];
     unconnected_instance_ids: string[]; invalid_joint_ids: string[];
   } | null>(null);
-  const physicalInstances = project.instances.filter((part) => {
+  const physicalInstances = sources.instances.filter((part) => {
     const partDefinition = project.part_definitions.find((item) => item.definition_id === part.definition_id);
     return partDefinition?.kind !== "reference";
   });
@@ -2037,13 +2258,13 @@ function MechanismEditor({ instance, definition, topologySelection }: {
     if (mateKind === "distance") return ["point", "frame"].includes(datum.kind);
     return ["axis", "plane", "frame"].includes(datum.kind);
   };
-  const mateParentDatums = definition.datums.filter(allowedMateDatum);
+  const mateParentDatums = definition.datums.filter((datum) => allowedMateDatum(datum) && currentDatum(datum, definition.definition_id));
   const selectedMateParentDatum = mateParentDatums.find((datum) => datum.datum_id === mateParentDatumId) ?? mateParentDatums[0];
   const mateDatumPairAllowed = (parent: Datum, child: Datum) => mateKind !== "coincident"
     || (parent.kind === "plane" ? ["plane", "point"].includes(child.kind)
       : child.kind === "plane" ? parent.kind === "point"
         : ["point", "frame"].includes(parent.kind) && ["point", "frame"].includes(child.kind));
-  const mateChildDatums = (mateChildDefinition?.datums ?? []).filter((datum) => allowedMateDatum(datum)
+  const mateChildDatums = (mateChildDefinition?.datums ?? []).filter((datum) => allowedMateDatum(datum) && currentDatum(datum, mateChildDefinition!.definition_id)
     && (!selectedMateParentDatum || mateDatumPairAllowed(selectedMateParentDatum, datum)));
   const selectedMateChildDatum = mateChildDatums.find((datum) => datum.datum_id === mateChildDatumId) ?? mateChildDatums[0];
   const springChild = dynamicInstances.find((part) => part.instance_id === springChildId)
@@ -2051,12 +2272,12 @@ function MechanismEditor({ instance, definition, topologySelection }: {
   const springChildDefinition = springChild && project.part_definitions.find((item) => item.definition_id === springChild.definition_id);
   const allowedDatum = (datum: Datum) => datum.status === "valid"
     && (jointKind === "fixed" ? datum.kind === "frame" : datum.kind === "axis" || datum.kind === "frame");
-  const parentDatums = definition.datums.filter(allowedDatum);
-  const childDatums = childDefinition?.datums.filter(allowedDatum) ?? [];
+  const parentDatums = definition.datums.filter((datum) => allowedDatum(datum) && currentDatum(datum, definition.definition_id));
+  const childDatums = childDefinition?.datums.filter((datum) => allowedDatum(datum) && currentDatum(datum, childDefinition.definition_id)) ?? [];
   const springDatumAllowed = (datum: Datum) => datum.status === "valid"
     && (springKind === "linear" ? datum.kind === "point" || datum.kind === "frame" : datum.kind === "axis" || datum.kind === "frame");
-  const springParentDatums = definition.datums.filter(springDatumAllowed);
-  const springChildDatums = springChildDefinition?.datums.filter(springDatumAllowed) ?? [];
+  const springParentDatums = definition.datums.filter((datum) => springDatumAllowed(datum) && currentDatum(datum, definition.definition_id));
+  const springChildDatums = springChildDefinition?.datums.filter((datum) => springDatumAllowed(datum) && currentDatum(datum, springChildDefinition.definition_id)) ?? [];
   const selectedSpringParent = springParentDatums.find((datum) => datum.datum_id === springParentDatumId) ?? springParentDatums[0];
   const selectedSpringChild = springChildDatums.find((datum) => datum.datum_id === springChildDatumId) ?? springChildDatums[0];
   const visibleAnalysis = analysisRun?.project_id === project.id ? analysisRun : null;
@@ -2118,7 +2339,7 @@ function MechanismEditor({ instance, definition, topologySelection }: {
           setDatumPosition(selectedVertex); setDatumRotation([0, 0, 0]);
           setDatumSource({ kind: "vertex", part_id: instance.instance_id,
             reference_id: topologySelection.reference.reference_id, fingerprint: topologySelection.reference.fingerprint,
-            design_version: topologySelection.designVersion });
+            design_version: topologySelection.designVersion, topology_origin: null });
         }}>使用选中顶点</button>
         {topologySelection?.edgePoint && <button className="secondary" type="button"
           disabled={!selectedDerived || !!busy || readOnly || useDesign.getState().pendingChanges.length > 0}
@@ -2130,7 +2351,7 @@ function MechanismEditor({ instance, definition, topologySelection }: {
             setDatumPosition(selectedDerived); setDatumRotation([0, 0, 0]);
             setDatumSource({ kind: "edge", part_id: instance.instance_id,
               reference_id: topologySelection.reference.reference_id, fingerprint: topologySelection.reference.fingerprint,
-              design_version: topologySelection.designVersion, source_key: topologySelection.reference.source_keys![0],
+              design_version: topologySelection.designVersion, topology_origin: null, source_key: topologySelection.reference.source_keys![0],
               point_role: derived.point_role, endpoint_source_key: derived.endpoint_source_key });
           }}>使用选中派生点</button>}
         {datumSource && <p className="muted small">关联{datumSource.kind === "vertex" ? "顶点" : datumSource.kind === "edge" ? datumSource.point_role === "center" ? "派生圆心" : "派生端点" : "平面"} · v{datumSource.design_version}。
@@ -3960,10 +4181,11 @@ export function DrawingAnnotationsDialog({ project, topologySelection, onClose }
   project: Project; topologySelection: TopologySelection | null; onClose: () => void;
 }) {
   const state = useDesign();
+  const sources = currentHistorySources(project, state.pendingChanges);
   const [targetMode, setTargetMode] = useState<"feature_parameter" | "sketch_constraint" | "brep_reference">(
     topologySelection ? "brep_reference" : "feature_parameter",
   ),
-    [featureId, setFeatureId] = useState(project.features[0]?.feature_id ?? ""),
+    [featureId, setFeatureId] = useState(sources.features[0]?.feature_id ?? ""),
     [parameter, setParameter] = useState(""),
     [sketchId, setSketchId] = useState(""),
     [constraintId, setConstraintId] = useState(""),
@@ -3973,16 +4195,16 @@ export function DrawingAnnotationsDialog({ project, topologySelection, onClose }
     [datumId, setDatumId] = useState(""),
     [sourceKind, setSourceKind] = useState<DrawingAnnotation["source_kind"]>("user_instruction"),
     [sourceReference, setSourceReference] = useState("");
-  const feature = project.features.find((item) => item.feature_id === featureId),
+  const feature = sources.features.find((item) => item.feature_id === featureId),
     angularParameters = new Set(["draft_angle", "angle_degrees"]),
     parameters = Object.entries(feature?.parameters ?? {}).filter(([name, current]) =>
       typeof current === "number" && Number.isFinite(current) && name !== "count"
       && (kind === "angular" ? angularParameters.has(name) : !angularParameters.has(name))),
     selectedParameter = parameters.some(([name]) => name === parameter) ? parameter : parameters[0]?.[0] ?? "",
-    sketchTargets = project.sketches.flatMap((sketch) => {
+    sketchTargets = sources.sketches.flatMap((sketch) => {
       const drivingConstraints = sketch.constraints.filter((item) => item.driving),
         profile = sketch.entities.filter((entity) => !entity.construction),
-        consumers = project.features.filter((item) => (item.type === "cut" || item.type === "hole")
+        consumers = sources.features.filter((item) => (item.type === "cut" || item.type === "hole")
           && item.parameters.sketch_id === sketch.sketch_id),
         consumer = consumers.length === 1 ? consumers[0] : undefined,
         cnc = !!consumer && project.part_definitions.find((part) => part.definition_id === consumer.target_definition_id)
@@ -4080,14 +4302,16 @@ export function DrawingAnnotationsDialog({ project, topologySelection, onClose }
       ? project.part_definitions.find((item) => item.definition_id === topologyInstance?.definition_id
         || item.source_part_id === topologySelection?.partId)
       : project.part_definitions.find((item) => item.definition_id === targetFeature?.target_definition_id),
-    datums = definition?.datums.filter((item) => item.status === "valid") ?? [],
+    datums = definition?.datums.filter((item) => item.status === "valid"
+      && (!item.topology_source || !item.topology_source.topology_origin && item.topology_source.design_version === project.current_version)) ?? [],
     annotationKind = targetMode === "brep_reference" && (topologySelection?.reference.kind === "vertex" || topologySelection?.edgePoint) ? "linear"
       : targetMode === "sketch_constraint"
       ? selectedSketchTarget?.constraint.kind === "angle" || selectedSketchTarget?.constraint.kind === "arc_angle"
         || selectedSketchTarget?.constraint.kind === "orientation"
         ? "angular" : "linear" : kind,
     requiresDatum = annotationKind === "geometric" && symbol !== "flatness",
-    topologyReference = topologySelection?.reference,
+    topologyReference = topologySelection && sources.instances.some((instance) => instance.instance_id === topologySelection.partId)
+      ? topologySelection.reference : undefined,
     derivedValid = !topologySelection?.edgePoint || !!derivedPointInDefinition(project, topologySelection);
 
   return (
@@ -4133,7 +4357,7 @@ export function DrawingAnnotationsDialog({ project, topologySelection, onClose }
           <label className="stacked-label">
             特征
             <select value={featureId} onChange={(event) => { setFeatureId(event.target.value); setParameter(""); }}>
-              {project.features.map((item) => <option key={item.feature_id} value={item.feature_id}>{item.name} · {item.feature_id}</option>)}
+              {sources.features.map((item) => <option key={item.feature_id} value={item.feature_id}>{item.name} · {item.feature_id}</option>)}
             </select>
           </label>
           <label className="stacked-label">
@@ -4255,7 +4479,7 @@ export default function App() {
   const dockRef = useRef<HTMLElement>(null);
   const dockDrag = useRef<{ pointerId: number; startY: number; startHeight: number } | null>(null);
   const [dialog, setDialog] = useState<
-      "new" | "add" | "sketch" | "step" | "json" | "history" | "candidates" | "spec" | "brief" | "agent" | "drawing" | null
+      "new" | "add" | "sketch" | "step" | "json" | "history" | "feature-order" | "candidates" | "spec" | "brief" | "agent" | "drawing" | "parameters" | null
     >(null),
     [exportOpen, setExportOpen] = useState(false),
     [drawingTolerance, setDrawingTolerance] = useState(""),
@@ -4631,6 +4855,9 @@ export default function App() {
           <button disabled={!project || !!busy || !canEditProject} onClick={() => { setTopologySelectionMode(false); setDialog("sketch"); }}>
             <Ruler size={14} />草图{project?.sketches.length ? ` · ${project.sketches.length}` : ""}
           </button>
+          <button disabled={!project || !!busy} onClick={() => setDialog("parameters")}>
+            <SlidersHorizontal size={14} />命名参数
+          </button>
           <button
             disabled={!project || !!busy}
             onClick={() =>
@@ -4753,11 +4980,20 @@ export default function App() {
           <div className="feature-tree">
             {project?.instances.filter((instance) => instance.parent_instance_id === null)
               .map((instance) => drawInstance(instance.instance_id, 0))}
-            {!!project?.features.length && <div className="tree-section-label">参数化特征</div>}
-            {project?.features.map((f) => (
+            {!!project?.features.length && <div className="tree-section-label">参数化特征
+              <button type="button" className="text-button" disabled={draftActionsDisabled || project.features.length < 1}
+                onClick={() => setDialog("feature-order")}>特征顺序</button>
+            </div>}
+            {project && stagedFeatureOrder(project.features, state.pendingChanges).map((f, index, ordered) => {
+              const suppressed = stagedFeatureSuppression(f, state.pendingChanges);
+              const rollback = stagedRollbackPosition(project, state.pendingChanges);
+              const rollbackIndex = rollback === null ? ordered.length : ordered.findIndex((feature) => feature.feature_id === rollback);
+              const dormant = index >= rollbackIndex;
+              return (
+              <Fragment key={f.feature_id}>
+              {f.feature_id === rollback && <div className="tree-section-label" role="separator" aria-label="回滚位置">回滚位置</div>}
               <div
-                className={`feature-row ${selected === f.feature_id ? "selected" : ""} ${hidden.includes(f.feature_id) ? "hidden-feature" : ""} ${f.type === "shell" ? "root-feature" : ""}`}
-                key={f.feature_id}
+                className={`feature-row ${selected === f.feature_id ? "selected" : ""} ${hidden.includes(f.feature_id) || dormant ? "hidden-feature" : ""} ${f.type === "shell" ? "root-feature" : ""}`}
               >
                 <button
                   className="feature-select"
@@ -4771,7 +5007,10 @@ export default function App() {
                     <Box size={14} />
                   </span>
                   <span>{f.name}</span>
+                  {dormant && !suppressed && <em>未参与</em>}
                   {f.type === "component" && <em>包络</em>}
+                  {(suppressed || suppressed !== f.suppressed) && <em>
+                    {suppressed !== f.suppressed ? suppressed ? "待抑制" : "待恢复" : "已抑制"}</em>}
                 </button>
                 {["shell", "lid", "component"].includes(f.type) && (
                   <button
@@ -4792,7 +5031,8 @@ export default function App() {
                   </button>
                 )}
               </div>
-            ))}
+              </Fragment>
+            ); })}
           </div>
           {project && (
             <button
@@ -5035,7 +5275,7 @@ export default function App() {
           <div className="inspector-content">
             {inspector === "parameters" ? (
               feature ? (
-                <FeatureEditor feature={feature} />
+                <FeatureEditor feature={feature} disabled={draftActionsDisabled} />
               ) : selectedInstance && selectedDefinition ? (
                 <PartInstanceEditor key={selectedInstance.instance_id} instance={selectedInstance} definition={selectedDefinition}
                   topologySelection={selectedTopology} />
@@ -5394,6 +5634,8 @@ export default function App() {
       )}
       {dialog === "sketch" && project && <SketchEditorDialog topologySelection={selectedTopology}
         onClose={() => setDialog(null)} onPickFace={() => { setDialog(null); setTopologySelectionMode(true); setTransformMode("select"); }} />}
+      {dialog === "parameters" && project && <NamedParametersDialog onClose={() => setDialog(null)} />}
+      {dialog === "feature-order" && project && <FeatureOrderDialog disabled={draftActionsDisabled} onClose={() => setDialog(null)} />}
       {dialog === "step" && <StepImportDialog onClose={() => setDialog(null)} />}
       {dialog === "json" && <JsonImportDialog onClose={() => setDialog(null)} />}
       {dialog === "spec" && project && (

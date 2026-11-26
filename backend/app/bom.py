@@ -8,10 +8,13 @@ def build_bom(project: Project) -> dict:
     instances = {}
     instance_definitions = {}
     for instance in project.instances:
+        if instance.definition_id in project.inactive_definition_ids:
+            continue
         instances.setdefault(instance.definition_id, []).append(instance.instance_id)
         instance_definitions[instance.instance_id] = instance.definition_id
     volumes = {}
-    for part in (project.geometry or {}).get("parts", []):
+    geometry = project.geometry or {}
+    for part in (geometry.get("parts", []) if geometry.get("design_version") == project.current_version else []):
         definition_id = instance_definitions.get(part.get("part_id"), part.get("part_id"))
         volume = part.get("volume_mm3")
         if isinstance(volume, (int, float)) and not isinstance(volume, bool) and math.isfinite(volume) and volume > 0:

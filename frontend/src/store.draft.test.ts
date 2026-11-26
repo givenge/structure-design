@@ -6,10 +6,10 @@ vi.mock("./api", async (original) => ({
 }));
 import { request, authStatus, currentUser, authenticate, logout, AuthenticationError, VersionConflictError } from "./api";
 import { useDesign } from "./store";
-import { projectFixture } from "./schema.fixture";
+import { projectFixture, sketchReportFixture } from "./schema.fixture";
 import { projectionProject, projectionSketch } from "./sketchProjection.fixture";
 import { curveProjectionProject, curveProjectionSketch } from "./sketchCurveProjection.fixture";
-import { readDraft, writeDraft } from "./draftHistory";
+import { currentHistorySources, readDraft, stagedFeatureOrder, stagedFeatureSuppression, stagedRollbackPosition, writeDraft } from "./draftHistory";
 import { parseProject, sketchSchema, type AuthUser, type Project } from "./schema";
 
 const user: AuthUser = { id: "author-1", username: "designer", is_admin: false, created_at: "2026-11-02T00:00:00Z" };
@@ -50,6 +50,21 @@ function nextVersion(): Project {
 async function stage(text = "保留安装间隙") {
   return useDesign.getState().tool("update_design_brief", { request_text: text }, "修改需求");
 }
+
+it("persists named parameter commands through draft undo redo and reload", async () => {
+  const arguments_ = { parameters: [{ name: "width", expression: "100 mm", unit: "mm" }], bindings: [
+    { target: "feature", target_id: "shell", field: "width", expression: "width" },
+  ] };
+  await useDesign.getState().tool("set_named_parameters", arguments_, "修改命名参数");
+  expect(stored()?.changes[0].arguments).toEqual(arguments_);
+  useDesign.getState().undoDraft();
+  expect(useDesign.getState().pendingChanges).toHaveLength(0);
+  useDesign.getState().redoDraft();
+  expect(useDesign.getState().pendingChanges[0].arguments).toEqual(arguments_);
+  resetMemory();
+  await useDesign.getState().load(projectFixture().id);
+  expect(useDesign.getState().pendingChanges[0].tool).toBe("set_named_parameters");
+});
 function stored() { return readDraft(user.id, projectFixture().id); }
 
 beforeEach(() => {
@@ -66,6 +81,99 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("persistent staged command history", () => {
+  it.each([null, "shell"])("persists rollback %s through undo, redo, reload and one CAS save", async (before_feature_id) => {
+    const project = projectFixture(); useDesign.setState({ project }); serve(project);
+    const arguments_ = { before_feature_id };
+    expect(await useDesign.getState().tool("set_rollback_position", arguments_, "调整回滚位置")).toMatchObject({ pending: true });
+    expect(stagedRollbackPosition(project, useDesign.getState().pendingChanges)).toBe(before_feature_id);
+    expect(useDesign.getState().project?.rollback_before_feature_id).toBeNull();
+    useDesign.getState().undoDraft(); expect(useDesign.getState().pendingChanges).toEqual([]);
+    useDesign.getState().redoDraft(); resetMemory(); await useDesign.getState().load(project.id);
+    expect(stored()?.changes[0].arguments).toEqual(arguments_);
+    const saved = structuredClone(project); Object.assign(saved, { current_version: 2, rollback_before_feature_id: before_feature_id, geometry: null, checks: [] });
+    serve(saved); expect(await useDesign.getState().savePendingChanges()).toBe(true);
+    const [, init] = mockedRequest.mock.calls.find(([path, init]) => path.endsWith("/tools") && init?.method === "POST")!;
+    expect(JSON.parse(String(init?.body))).toMatchObject({ tool: "apply_design_changes", expected_version: 1,
+      arguments: { changes: [{ tool: "set_rollback_position", arguments: arguments_ }] } });
+    expect(useDesign.getState().project?.rollback_before_feature_id).toBe(before_feature_id); expect(stored()).toBeNull();
+  });
+  it("limits new geometry sources to both saved and staged active history", () => {
+    const project = projectionProject();
+    project.features.push({ ...project.features[0], feature_id: "tail", depends_on: ["root"], parameters: { sketch_id: "target", length: 1 } });
+    project.sketches.push(projectionSketch());
+    const change = (before_feature_id: string | null) => ({ tool: "set_rollback_position", arguments: { before_feature_id }, label: "回滚" });
+    const staged = currentHistorySources(project, [change("tail")]);
+    expect(staged.features.map((feature) => feature.feature_id)).toEqual(["root"]);
+    expect(staged.sketches.map((sketch) => sketch.sketch_id)).toEqual(["source"]);
+    project.rollback_before_feature_id = "tail";
+    expect(currentHistorySources(project, [change(null)]).features.map((feature) => feature.feature_id)).toEqual(["root"]);
+    expect(currentHistorySources(project, [change(null)]).sketches.map((sketch) => sketch.sketch_id)).toEqual(["source"]);
+    expect(currentHistorySources(project, [change("root")]).instances).toEqual([]);
+    expect(stagedRollbackPosition(project, [change("root"), change(null)])).toBeNull();
+  });
+  it("persists feature order through undo, redo, reload and one CAS save", async () => {
+    const project = projectFixture();
+    project.geometry = null; project.checks = [];
+    project.features.push(...["detail-a", "detail-b"].map((feature_id) => ({ ...project.features[0], feature_id,
+      name: feature_id, type: "rib", parameters: { x: 1, y: 1, height: 1, thickness: 1, length: 1, direction: "x" }, depends_on: ["shell"] })));
+    useDesign.setState({ project }); serve(project);
+    const ids = project.features.map((feature) => feature.feature_id);
+    [ids[ids.length - 2], ids[ids.length - 1]] = [ids[ids.length - 1], ids[ids.length - 2]];
+    const arguments_ = { feature_ids: ids };
+    await useDesign.getState().tool("set_feature_order", arguments_, "调整特征顺序");
+    expect(stagedFeatureOrder(project.features, useDesign.getState().pendingChanges).map((feature) => feature.feature_id)).toEqual(ids);
+    expect(useDesign.getState().project?.features).toEqual(project.features);
+    useDesign.getState().undoDraft();
+    expect(stagedFeatureOrder(project.features, useDesign.getState().pendingChanges)).toEqual(project.features);
+    useDesign.getState().redoDraft(); resetMemory(); await useDesign.getState().load(project.id);
+    expect(stored()?.changes[0].arguments).toEqual(arguments_);
+    const saved = structuredClone(project); saved.current_version = 2;
+    saved.features = stagedFeatureOrder(saved.features, useDesign.getState().pendingChanges);
+    serve(saved); expect(await useDesign.getState().savePendingChanges()).toBe(true);
+    const [, init] = mockedRequest.mock.calls.find(([path, init]) => path.endsWith("/tools") && init?.method === "POST")!;
+    expect(JSON.parse(String(init?.body))).toMatchObject({ tool: "apply_design_changes", expected_version: 1,
+      arguments: { changes: [{ tool: "set_feature_order", arguments: arguments_ }] } });
+    expect(useDesign.getState().project?.features.map((feature) => feature.feature_id)).toEqual(ids);
+    expect(stored()).toBeNull();
+  });
+  it("ignores invalid order drafts and uses the latest complete order", () => {
+    const features = [{ feature_id: "root" }, { feature_id: "hole" }], ids = features.map((feature) => feature.feature_id);
+    const change = (feature_ids: string[]) => ({ tool: "set_feature_order", arguments: { feature_ids }, label: "顺序" });
+    for (const invalid of [[], [...ids, "missing"], ids.map(() => ids[0]), [...ids.slice(1), "missing"]])
+      expect(stagedFeatureOrder(features, [change(invalid)])).toBe(features);
+    expect(stagedFeatureOrder(features, [change([...ids].reverse()), change(ids)]).map((feature) => feature.feature_id)).toEqual(ids);
+  });
+  it.each([true, false])("persists feature suppression %s through undo, redo, reload and one CAS save", async (suppressed) => {
+    const project = projectFixture();
+    project.geometry = null; project.checks = [];
+    Object.assign(project.features[0], { suppressed: !suppressed, status: !suppressed ? "suppressed" : "valid" });
+    useDesign.setState({ project }); serve(project);
+    const arguments_ = { feature_id: "shell", suppressed };
+    expect(await useDesign.getState().tool("set_feature_suppression", arguments_, "修改抑制状态")).toMatchObject({ pending: true });
+    expect(useDesign.getState().project?.features[0].suppressed).toBe(!suppressed);
+    expect(stagedFeatureSuppression(project.features[0], useDesign.getState().pendingChanges)).toBe(suppressed);
+    expect(stored()?.changes[0].arguments).toEqual(arguments_);
+    useDesign.getState().undoDraft();
+    expect(stagedFeatureSuppression(project.features[0], useDesign.getState().pendingChanges)).toBe(!suppressed);
+    useDesign.getState().redoDraft(); resetMemory(); await useDesign.getState().load(project.id);
+    expect(stagedFeatureSuppression(project.features[0], useDesign.getState().pendingChanges)).toBe(suppressed);
+    const saved = structuredClone(project); saved.current_version = 2;
+    Object.assign(saved.features[0], { suppressed, status: suppressed ? "suppressed" : "valid" });
+    serve(saved); expect(await useDesign.getState().savePendingChanges()).toBe(true);
+    const [, init] = mockedRequest.mock.calls.find(([path, init]) => path.endsWith("/tools") && init?.method === "POST")!;
+    expect(JSON.parse(String(init?.body))).toMatchObject({ tool: "apply_design_changes", expected_version: 1,
+      arguments: { changes: [{ tool: "set_feature_suppression", arguments: arguments_ }] } });
+    expect(useDesign.getState().project?.features[0].suppressed).toBe(suppressed);
+    expect(stored()).toBeNull();
+  });
+  it("uses the last suppression command for the selected feature", async () => {
+    const feature = projectFixture().features[0];
+    for (const [feature_id, suppressed] of [["shell", true], ["shell", false], ["other", true]] as const)
+      await useDesign.getState().tool("set_feature_suppression", { feature_id, suppressed });
+    expect(stagedFeatureSuppression(feature, useDesign.getState().pendingChanges)).toBe(false);
+    useDesign.getState().undoDraft(); useDesign.getState().undoDraft();
+    expect(stagedFeatureSuppression(feature, useDesign.getState().pendingChanges)).toBe(true);
+  });
   it.each(["circle", "arc"] as const)("preserves model %s parameters and audit through staging, undo/redo, reload and CAS", async (kind) => {
     const project = curveProjectionProject(kind), sketch = curveProjectionSketch(kind), expected = structuredClone(sketch);
     useDesign.setState({ project }); serve(project);
@@ -80,6 +188,7 @@ describe("persistent staged command history", () => {
     const saved = structuredClone(project); saved.current_version = 2; saved.geometry!.design_version = 2;
     saved.geometry!.parts.forEach((part) => part.topology_refs.forEach((reference) => { reference.design_version = 2; }));
     saved.checks.forEach((check) => { check.design_version = 2; }); saved.sketches.push(expected);
+    saved.geometry!.sketch_reports.push(sketchReportFixture(expected));
     serve(parseProject(saved)); expect(await useDesign.getState().savePendingChanges()).toBe(true);
     const [, init] = mockedRequest.mock.calls.find(([path, init]) => path.endsWith("/tools") && init?.method === "POST")!;
     expect(JSON.parse(String(init?.body))).toMatchObject({ tool: "apply_design_changes", expected_version: 1,
@@ -108,9 +217,9 @@ describe("persistent staged command history", () => {
     const saved = structuredClone(project); saved.current_version = 2; saved.geometry!.design_version = 2;
     saved.geometry!.parts.forEach((part) => part.topology_refs.forEach((reference) => { reference.design_version = 2; }));
     saved.checks.forEach((check) => { check.design_version = 2; }); saved.sketches.push(expected);
-    saved.geometry!.sketch_reports = [{ sketch_id: expected.sketch_id, plane: expected.plane, origin: expected.origin, plane_frame: null,
+    saved.geometry!.sketch_reports.push({ sketch_id: expected.sketch_id, plane: expected.plane, origin: expected.origin, plane_frame: null,
       datum_definition_id: expected.datum_definition_id, datum_id: expected.datum_id, status: "underconstrained", degrees_of_freedom: 4,
-      redundant_constraints: 0, entity_count: 2, constraint_count: 1, wire_count: 0, closed_wire_count: 0, reference_dimensions: [], diagnostics: [] }];
+      redundant_constraints: 0, entity_count: 2, constraint_count: 1, wire_count: 0, closed_wire_count: 0, reference_dimensions: [], diagnostics: [] });
     serve(parseProject(saved)); expect(await useDesign.getState().savePendingChanges()).toBe(true);
     const [, init] = mockedRequest.mock.calls.find(([path, init]) => path.endsWith("/tools") && init?.method === "POST")!;
     expect(JSON.parse(String(init?.body))).toMatchObject({ tool: "apply_design_changes", expected_version: 1,

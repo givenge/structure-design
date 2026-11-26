@@ -104,8 +104,8 @@ def _provenance(operation, root_shape, shape, edge, face, source):
             "ancestor_on2_for_gp_plane": plane_found, "plane_author_identity": "definition_and_datum_id"}
 
 
-def section_component_key(sketch, source, operation_id):
-    return topology.source_key("section", operation_id, "circle", source["definition_id"], source["source_feature_id"],
+def section_component_key(sketch, source, operation_id, *, curve_type="circle"):
+    return topology.source_key("section", operation_id, curve_type, source["definition_id"], source["source_feature_id"],
                                source["source_feature_created_at"], source["source_face_key"], "effective_sketch_plane",
                                sketch["datum_definition_id"], sketch["datum_id"], sketch["sketch_id"], sketch["created_at"])
 
@@ -179,6 +179,95 @@ def resolve_circle_section(project, sketch, source, root_shape, datums, step_sou
             "component_source_key": key, "endpoint_source_keys": []},
             "geometry": {"type": "circle", "center": center_uv, "radius": actual_radius},
             "plane_frame": frame, "provenance": provenance}
+
+
+def resolve_ellipse_section(project, sketch, source, root_shape, datums, step_sources, *, operation_id):
+    """Return an actual complete oblique cylinder-plane ELLIPSE Section and its UV authority."""
+    from .cad import GeometryFailure
+
+    if not isinstance(operation_id, str) or not operation_id:
+        raise GeometryFailure("invalid_section_operation: an explicit operation identity is required")
+    frame, (origin, x, y, normal) = _context(project, sketch, source, root_shape, datums, step_sources,
+                                             curve_type="ellipse")
+    face, location, axis, radius, limits = _source_cylinder(root_shape, source)
+    try:
+        operation = BRepAlgoAPI_Section(root_shape.wrapped, gp_Pln(gp_Pnt(*origin), gp_Dir(*normal)), False)
+        operation.Build()
+        if not operation.IsDone():
+            raise GeometryFailure("section_build_failure: native Section builder did not finish", source["source_feature_id"])
+        shape = cq.Shape.cast(operation.Shape())
+        cross = cq.Vector(*axis).cross(cq.Vector(*normal)).Length
+        if cross <= 1e-12:
+            raise GeometryFailure("invalid_section_curve: an elliptic Section requires a nonparallel cylinder and plane")
+        alignment = math.fsum(a * b for a, b in zip(axis, normal))
+        parameter = math.fsum((a - b) * n for a, b, n in zip(origin, location, normal)) / alignment
+        if not limits[0] + 1e-9 < parameter < limits[1] - 1e-9:
+            raise GeometryFailure(f"unsupported_section_plane: plane must cut strictly inside the actual cylinder side interval: location={location}, axis={axis}, radius={radius}, limits={limits}, origin={origin}, alignment={alignment}, parameter={parameter}")
+        edges, vertices = shape.Edges(), shape.Vertices()
+        edge_vertices = edges[0].Vertices() if len(edges) == 1 else []
+        if (not shape.isValid() or len(edges) != 1 or len(vertices) != 1 or shape.Faces() or shape.Solids()
+                or len(edge_vertices) != 1 or not vertices[0].isSame(edge_vertices[0])):
+            raise GeometryFailure("invalid_section_curve: actual Section must contain exactly one valid complete Ellipse")
+        edge = edges[0]
+        curve = BRepAdaptor_Curve(edge.wrapped)
+        first, last = curve.FirstParameter(), curve.LastParameter()
+        if (edge.geomType() != "ELLIPSE" or not edge.IsClosed() or len(edge.Vertices()) != 1
+                or not all(math.isfinite(value) for value in (first, last)) or abs(last - first - math.tau) > 1e-12
+                or any(edge.isSame(item) for item in root_shape.Edges())):
+            raise GeometryFailure("invalid_section_curve: actual Section must be one new full-period Ellipse with no semantic endpoints")
+        ellipse = curve.Ellipse()
+        center = ellipse.Location().Coord()
+        actual_axis = ellipse.XAxis().Direction().Coord()
+        major, minor = ellipse.MajorRadius(), ellipse.MinorRadius()
+        expected_center = [base + parameter * direction for base, direction in zip(location, axis)]
+        center_error = math.dist(center, expected_center)
+        plane_distance = abs(math.fsum((value - base) * direction for value, base, direction in zip(center, origin, normal)))
+        axis_error = abs(cq.Vector(*actual_axis).cross(cq.Vector(*normal)).Length - 1)
+        major_error = abs(major - radius / abs(alignment))
+        minor_error, radius_error = abs(minor - radius), abs(major - minor)
+        if (not all(math.isfinite(value) for value in (*center, *actual_axis, major, minor, center_error, major_error,
+                                                     minor_error, plane_distance, axis_error))
+                or minor <= 1e-9 or radius_error <= 1e-9
+                or max(center_error, major_error, minor_error, plane_distance, axis_error) > 1e-9):
+            raise GeometryFailure("invalid_section_precision: actual Ellipse support exceeds 1e-9 mm from the native cylinder-plane intersection")
+        center_uv = _project_uv([center], frame)[0]
+        reconstructed = [base + center_uv[0] * a + center_uv[1] * b for base, a, b in zip(origin, x, y)]
+        if math.dist(center, reconstructed) > 1e-9:
+            raise GeometryFailure("invalid_section_precision: target UV frame cannot preserve the actual Ellipse center within 1e-9 mm")
+        direction_uv = _project_uv([[base + offset for base, offset in zip(center, actual_axis)]], frame)[0]
+        major_vector = [value - base for value, base in zip(direction_uv, center_uv)]
+        magnitude = math.hypot(*major_vector)
+        if not 1 - 1e-9 < magnitude < 1 + 1e-9:
+            raise GeometryFailure("invalid_section_precision: target UV frame cannot preserve the native major axis")
+        rotation = math.degrees(math.atan2(major_vector[1], major_vector[0])) % 180
+        u, v = math.cos(math.radians(rotation)), math.sin(math.radians(rotation))
+        implicit_errors = []
+        for fraction in (0, 0.125, 0.25, 0.5, 0.75, 0.875, 1):
+            point = curve.Value(first + fraction * (last - first))
+            uv = _project_uv([[point.X(), point.Y(), point.Z()]], frame)[0]
+            dx, dy = uv[0] - center_uv[0], uv[1] - center_uv[1]
+            implicit_errors.append(abs((dx * u + dy * v) ** 2 / major ** 2 + (-dx * v + dy * u) ** 2 / minor ** 2 - 1))
+        if max(implicit_errors) > 1e-9:
+            raise GeometryFailure("invalid_section_precision: actual Ellipse trim does not match its native UV parameters")
+        provenance = _provenance(operation, root_shape, shape, edge, face, source)
+    except GeometryFailure:
+        raise
+    except Exception as error:
+        if isinstance(error, (ValueError, RuntimeError)) or type(error).__module__.startswith("OCP"):
+            raise GeometryFailure(f"section_build_failure: {type(error).__name__}: {error}", source["source_feature_id"]) from error
+        raise
+    key = section_component_key(sketch, source, operation_id, curve_type="ellipse")
+    topology.attach(shape, {edge: ({key}, False)})
+    provenance.update(design_version=project["current_version"], actual_ellipse={"center_mm": list(center), "major_radius_mm": major,
+                      "minor_radius_mm": minor, "axis": list(actual_axis), "trim_parameters": [first, last]},
+                      cylinder_v_parameters=list(limits), plane_axis_parameter=parameter,
+                      precision_errors_mm={"center": center_error, "major": major_error, "minor": minor_error,
+                                           "plane_support": plane_distance + axis_error, "uv_implicit": max(implicit_errors)})
+    return {"shape": shape, "edge": edge, "source": {**{field: source[field] for field in
+            ("definition_id", "source_feature_id", "source_feature_created_at", "source_face_key")},
+            "curve_type": "ellipse", "component_source_key": key, "endpoint_source_keys": []},
+            "geometry": {"type": "ellipse", "center": center_uv, "major_radius": major, "minor_radius": minor,
+                         "rotation_degrees": rotation}, "plane_frame": frame, "provenance": provenance}
 
 
 def _line_loop_key(sketch, source, operation_id, member_type, parent_key):

@@ -65,7 +65,8 @@ def _root_contract(project, sketch, source, curve_type=None):
     if (root_sketch is None or root_sketch["sketch_id"] == sketch["sketch_id"]
             or derived_constraints(root_sketch) or len(root_sketch["entities"]) != len(profile)
             or profile_types not in (["line"] * 4, ["circle"], ["arc", "line"])
-            or curve_type is not None and profile_types != {"line": ["line"] * 4, "circle": ["circle"], "arc": ["arc", "line"]}[curve_type]):
+            or curve_type is not None and profile_types != {"line": ["line"] * 4, "circle": ["circle"],
+                                                          "ellipse": ["circle"], "arc": ["arc", "line"]}[curve_type]):
         raise GeometryFailure("invalid_projection_source: producer requires an independent four-LINE, one-CIRCLE or ARC-and-chord profile", fid)
     for consumer in project.get("features", []):
         parameters = consumer.get("parameters", {})
@@ -271,10 +272,15 @@ def _project_curve(shape, edge, keys, frame):
 def _projection_geometry_matches(first, second):
     if first["type"] != second["type"]:
         return False
-    keys = {"line": ("start", "end"), "arc": ("start", "through", "end"), "circle": ("center",)}[first["type"]]
+    keys = {"line": ("start", "end"), "arc": ("start", "through", "end"), "circle": ("center",),
+            "ellipse": ("center",)}[first["type"]]
     errors = [math.dist(first[key], second[key]) for key in keys]
     if first["type"] == "circle":
         errors.append(abs(first["radius"] - second["radius"]))
+    if first["type"] == "ellipse":
+        errors.extend((abs(first["major_radius"] - second["major_radius"]),
+                       abs(first["minor_radius"] - second["minor_radius"]),
+                       abs(math.remainder(first["rotation_degrees"] - second["rotation_degrees"], 360))))
     if first["type"] == "arc":
         a, b = first["support_circle"], second["support_circle"]
         errors.extend((math.dist(a["center_mm"], b["center_mm"]), abs(a["radius_mm"] - b["radius_mm"])))
@@ -290,7 +296,8 @@ def resolve_projected_sketch(project, sketch, root_shapes, datums, step_sources)
     for constraint in derived_constraints(resolved):
         source = projection_source_for(constraint)
         loop = constraint["kind"] == "model_section" and "components" in source
-        _root_contract(project, resolved, source, "line" if loop else "circle" if constraint["kind"] == "model_section" else None)
+        section_curve = ("line" if loop else "ellipse" if source.get("curve_type") == "ellipse" else "circle") if constraint["kind"] == "model_section" else None
+        _root_contract(project, resolved, source, section_curve)
         shape = root_shapes.get(source["source_feature_id"])
         if shape is None:
             raise GeometryFailure("unresolved_projection_source: upstream root shape is not ready", source["source_feature_id"])
@@ -309,10 +316,12 @@ def resolve_projected_sketch(project, sketch, root_shapes, datums, step_sources)
             updates = [(item["entity_id"], actual["geometry"]) for item, actual in zip(components, section["components"])]
             current_frame = section["plane_frame"]
         elif constraint["kind"] == "model_section":
-            from .sketch_section import resolve_circle_section
-            section = resolve_circle_section(project, resolved, source, shape, datums, step_sources,
-                                             operation_id=constraint["constraint_id"])
-            if section["source"]["component_source_key"] != source["component_source_key"]:
+            from .sketch_section import resolve_circle_section, resolve_ellipse_section
+            resolver = resolve_ellipse_section if section_curve == "ellipse" else resolve_circle_section
+            section = resolver(project, resolved, source, shape, datums, step_sources,
+                               operation_id=constraint["constraint_id"])
+            if (section["source"]["component_source_key"] != source["component_source_key"]
+                    or section["source"].get("curve_type") != source.get("curve_type")):
                 raise GeometryFailure("invalid_section_identity: component does not match its operation and target creation context")
             geometry, current_frame = section["geometry"], section["plane_frame"]
             updates = [(constraint["entity_ids"][0], geometry)]
@@ -339,7 +348,10 @@ def resolve_projected_sketch(project, sketch, root_shapes, datums, step_sources)
 def _live_context(project, root_id):
     from .cad import GeometryFailure, build_geometry
 
-    selected = deepcopy(project)
+    selected = deepcopy(drawing_history_project(project))
+    if project.get("rollback_before_feature_id") is not None and not any(
+            item["feature_id"] == root_id and not item.get("suppressed", False) for item in selected["features"]):
+        raise GeometryFailure("inactive_projection_source: source root is unavailable at the current history position", root_id)
     features = [item for item in selected["features"] if item["feature_id"] == root_id or root_id in item.get("depends_on", [])]
     feature_ids = {item["feature_id"] for item in features}
     if any(not set(item.get("depends_on", [])) <= feature_ids for item in features):
@@ -351,7 +363,8 @@ def _live_context(project, root_id):
         sketch_ids.update(parameters.get("section_sketch_ids", []))
     definitions = [item for item in selected.get("part_definitions", []) if item.get("source_part_id") == root_id]
     definition_ids = {item["definition_id"] for item in definitions}
-    selected.update(features=features, sketches=[item for item in selected["sketches"] if item["sketch_id"] in sketch_ids],
+    selected.update(features=features, rollback_before_feature_id=None,
+                    sketches=[item for item in selected["sketches"] if item["sketch_id"] in sketch_ids],
                     part_definitions=definitions, instances=[item for item in selected.get("instances", [])
                                                             if item["definition_id"] in definition_ids], step_imports=[],
                     joints=[], assembly_mates=[])
@@ -382,7 +395,7 @@ def _capture_source(project, sketch, request, context, *, section_operation_id=N
                        for field in ("entity_id", "reference_id", "fingerprint")) for item in references)
                 or len({item["entity_id"] for item in references}) != 4 or len({item["reference_id"] for item in references}) != 4):
             raise GeometryFailure("invalid_section_selection: four distinct entity/Face selection pairs are required", root_id)
-        captured = [_capture_source(project, sketch, {**request, **item, "face_references": None}, context,
+        captured = [_capture_source(project, sketch, {**request, **item, "face_references": None, "curve_type": None}, context,
                        section_operation_id=section_operation_id, _section_curve_type="line") for item in references]
         common = {field: captured[0][field] for field in ("definition_id", "part_id", "source_feature_id", "source_feature_created_at", "design_version", "topology_origin")}
         parents = {item["source_face_key"]: (reference, item) for reference, item in zip(references, captured)}
@@ -448,11 +461,14 @@ def _capture_source(project, sketch, request, context, *, section_operation_id=N
     if status != "unique" or sha256(signature(world_edge)[0].encode()).hexdigest() != request["fingerprint"]:
         raise GeometryFailure(f"stale_{label}_selection: selected {kind} does not match the live current shape", root_id)
     source.update({"source_face_key" if section else "source_key": key, "endpoint_source_keys": keys})
-    if section and _section_curve_type == "circle":
-        from .sketch_section import resolve_circle_section
-        actual = resolve_circle_section(project, sketch, source, root_shape, context["datums"], context["step_sources"],
-                                        operation_id=section_operation_id)
+    if section and _section_curve_type in ("circle", "ellipse"):
+        from .sketch_section import resolve_circle_section, resolve_ellipse_section
+        resolver = resolve_ellipse_section if _section_curve_type == "ellipse" else resolve_circle_section
+        actual = resolver(project, sketch, source, root_shape, context["datums"], context["step_sources"],
+                          operation_id=section_operation_id)
         source["component_source_key"] = actual["source"]["component_source_key"]
+        if _section_curve_type == "ellipse":
+            source["curve_type"] = "ellipse"
     return source
 
 
@@ -492,7 +508,8 @@ def preview_projected_sketch(payload):
                 source = projection_source_for(constraint)
                 if source["design_version"] == project["current_version"] and source.get("topology_origin") is None:
                     captured = _capture_source(project, raw, source, context,
-                        section_operation_id=constraint["constraint_id"] if constraint["kind"] == "model_section" else None)
+                        section_operation_id=constraint["constraint_id"] if constraint["kind"] == "model_section" else None,
+                        _section_curve_type=source.get("curve_type") or "circle")
                     if captured != source:
                         raise GeometryFailure("invalid_projection_selection: new relation does not match its captured source and endpoint roles")
         selected = section_request or request
@@ -503,19 +520,21 @@ def preview_projected_sketch(payload):
                     or any(item["constraint_id"] == selected["constraint_id"] for item in raw["constraints"])):
                 raise GeometryFailure("invalid_projection_identity: new entity and relation IDs must be unused")
             source = _capture_source(project, raw, selected, context,
-                                     section_operation_id=selected["constraint_id"] if section_request else None)
+                                     section_operation_id=selected["constraint_id"] if section_request else None,
+                                     _section_curve_type=selected.get("curve_type") or "circle" if section_request else "circle")
             frame = _target_frame(project, raw, context["shapes"][selected["source_feature_id"]],
                                   context["datums"], context["step_sources"])
             shape = context["shapes"][selected["source_feature_id"]]
             if section_request:
-                from .sketch_section import resolve_circle_section, resolve_line_section_loop
+                from .sketch_section import resolve_circle_section, resolve_ellipse_section, resolve_line_section_loop
                 if loop:
                     actual = resolve_line_section_loop(project, raw, section_loop_input(source), shape, context["datums"], context["step_sources"],
                                                        operation_id=selected["constraint_id"])
                     additions = [{"entity_id": item["entity_id"], **member["geometry"], "construction": True}
                                  for item, member in zip(source["components"], actual["components"])]
                 else:
-                    geometry = resolve_circle_section(project, raw, source, shape, context["datums"], context["step_sources"],
+                    resolver = resolve_ellipse_section if selected.get("curve_type") == "ellipse" else resolve_circle_section
+                    geometry = resolver(project, raw, source, shape, context["datums"], context["step_sources"],
                         operation_id=selected["constraint_id"])["geometry"]
                     additions = [{"entity_id": selected["entity_id"], **geometry, "construction": True}]
             else:
@@ -552,8 +571,41 @@ def preview_projected_sketch(payload):
         return {"source_version": payload.get("source_version"), "error": str(error)}
 
 
+def drawing_history_project(project):
+    """Prepare a drawing-only view without changing retained design inputs."""
+    anchor = project.get("rollback_before_feature_id")
+    if anchor is None or project.get("_drawing_history_prepared"):
+        return project
+    features = project.get("features", [])
+    position = next((index for index, item in enumerate(features) if item["feature_id"] == anchor), None)
+    if position is None:
+        raise ValueError("Drawing rollback position must reference a retained feature")
+    prefix = features[:position]
+
+    def sketch_ids(items):
+        return {value for feature in items for key in ("sketch_id", "profile_sketch_id", "path_sketch_id")
+                if isinstance(value := feature.get("parameters", {}).get(key), str)} | {
+            value for feature in items for value in feature.get("parameters", {}).get("section_sketch_ids", [])}
+
+    consumed = sketch_ids([item for item in prefix if not item.get("suppressed", False)])
+    suffix_only = sketch_ids(features[position:]) - consumed
+    sketches = [item for item in project.get("sketches", []) if item["sketch_id"] in consumed
+                or item["sketch_id"] not in suffix_only and not item.get("datum_id") and not derived_constraints(item)]
+    part_ids = {item["part_id"] for item in (project.get("geometry") or {}).get("parts", [])}
+    instances = [item for item in project.get("instances", []) if item["instance_id"] in part_ids]
+    definition_ids = {item["definition_id"] for item in instances} | part_ids
+    return {**project, "features": prefix, "sketches": sketches, "instances": instances,
+            "part_definitions": [item for item in project.get("part_definitions", [])
+                                 if item["definition_id"] in definition_ids],
+            "_drawing_history_prepared": True,
+            "_drawing_dormant_feature_ids": {item["feature_id"] for item in features[position:]},
+            "_drawing_dormant_sketch_ids": {item["sketch_id"] for item in project.get("sketches", [])}
+                                             - {item["sketch_id"] for item in sketches}}
+
+
 def resolve_drawing_projections(project):
     """Rebuild sources before any drawing helper may solve a linked snapshot."""
+    project = drawing_history_project(project)
     linked = [item for item in project.get("sketches", []) if derived_constraints(item)]
     if not linked:
         return project

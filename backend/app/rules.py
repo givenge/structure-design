@@ -483,6 +483,11 @@ def _part_process_scope_checks(project: Project, checks: list[dict]) -> list[dic
 
 
 def run_checks(project: Project) -> list[dict]:
+    inactive = project.inactive_definition_ids
+    project = project.model_copy(update={"features": project.active_features,
+        "rollback_before_feature_id": None,
+        "part_definitions": [item for item in project.part_definitions if item.definition_id not in inactive],
+        "instances": [item for item in project.instances if item.definition_id not in inactive]})
     checks = []
     if not project.features and not project.step_imports:
         return checks

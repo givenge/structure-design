@@ -33,7 +33,7 @@
 
 - [恒力/恒力矩](../scripts/solvers/chrono_baseline.py)、[机构基线](../scripts/solvers/chrono_mechanism_baseline.py)、[Gmsh/CalculiX 拉杆](../scripts/solvers/gmsh_calculix_baseline.py)。SI 拉杆、材料和边界定义见 [原样例说明](archive/solver-baseline-history.md#真实静力算例与验收结果)。
 - 仅脚本自检：`python3 -m unittest discover -s scripts/solvers -p 'test_*.py' -v`；不替代真实数值验收。应用后端测试统一使用 `sh scripts/test-backend.sh ...`。
-- 同版项目、几何、材料、单位/坐标、工况与结果均须校验；失败或未支持条件保持失败/未验证。数值门槛与已验收子集见开发计划 P5/P6 及第4节，首版统一门槛的完成情况由 P8.5 汇总。
+- 同版项目、几何、材料、单位/坐标、工况与结果均须校验；失败或未支持条件保持失败/未验证。数值门槛与已验收范围见 [开发计划 P5/P6](development-plan.md#p5-机构与动力学依赖-p23p05p06)。
 
 以下命令沿用原已验收环境；复跑前核对命名卷、镜像、脚本、证据目录、磁盘空间及当前运行状态。历史记录中的“VM 已关闭”不是实时状态查询。
 
@@ -74,3 +74,11 @@ micromamba create --no-rc --root-prefix /solver/mamba --prefix /solver/gmsh-nati
 ```
 
 Chrono 环境由 2026-10-18 按同一锁真实创建；2026-10-19 逐项核对安装记录并重跑。CalculiX/Gmsh/其原生库按上述锁在 2026-10-19 真实安装并运行；不是只有 dry-run 的环境。
+
+## 2026-11-18 P8.5圆杆数值补证
+
+按[冻结工况](p85-dynamics-acceptance.md)新增[保留输出判据](../scripts/solvers/chrono_pendulum_baseline.py)与定向自测；实际Service/Store→CAD/STEP→当前worker在上述ARM64隔离runtime完成1/.5ms两次物理摆运行，全部角度/角速度误差与峰值减半变化≤2%，1001/2001采样和生产输出schema/roster通过。源码、环境、两输入/输出、原失败与清理见[完整验收](../.artifacts/p85-pendulum-20261118/README.md)。不是P8.5真实模型闭环或完整部署通过。
+
+本机Podman VM现可启动，但原 `structure-design-solvers-20261018` 命名卷和锁定Debian镜像已不存在；上方复跑命令需先恢复相应锁定环境才能用，不声称旧卷仍当前可用。本轮只启动探测后关闭VM，没有重建solver包。ARM临时脚本/数据在原结果下载后已清理，服务/配置未修改。
+
+本子阶段日常自检仅选 `test_pendulum_baseline.py`；共享worker变更映射到现有baseline与新判据两个边界。CI与本地选择器用solver_tests明确目标，未知helper须补映射，空目标拒绝执行。真实求解仍须显式按本工况验收，自测不替代数值证据。

@@ -4,7 +4,7 @@ import cadquery as cq
 import pytest
 
 from app import topology
-from app.cad import EPS, _drafted_rounded_box, _make_feature
+from app.cad import EPS, GeometryFailure, _drafted_rounded_box, _make_feature
 
 
 def key_set(shape):
@@ -31,25 +31,48 @@ def test_box_template_roles_survive_dimensions_and_are_scoped_to_creation(kind, 
     assert key_set(first).isdisjoint(key_set(switched))
 
 
-@pytest.mark.parametrize("radius,angle", [(0, 0), (3, 0), (0, 2), (3, 2), (.1, 2)])
-def test_shell_matches_original_exact_geometry_and_keeps_distinct_cavity_sources(radius, angle):
+@pytest.mark.parametrize("radius,angle", [(0, 0), (3, 0), (0, 2), (3, 2), (2, 2)])
+def test_shell_preserves_maximum_envelope_and_distinct_cavity_sources(radius, angle):
     p = {"length": 40, "width": 30, "height": 12, "wall_thickness": 2,
          "floor_thickness": 2, "corner_radius": radius, "draft_angle": angle}
     feature = {"feature_id": "shell", "type": "shell", "created_at": "2026-11-03T00:00:00Z"}
     shape = _make_feature(feature, p, p, {}, [], [], [])
-    shrink = math.tan(math.radians(angle))
-    outer = _drafted_rounded_box(40, 30, 12, radius, angle, "shell")
-    inner = _drafted_rounded_box(36 - 4 * shrink, 26 - 4 * shrink, 10 + EPS,
-                                 max(radius - 2 - 2 * shrink, 0), angle, "shell")
-    original = outer.cut(inner.translate((2 + 2 * shrink, 2 + 2 * shrink, 2))).clean()
     assert shape.isValid() and len(shape.Solids()) == 1
-    assert shape.Volume() == pytest.approx(original.Volume(), rel=1e-8)
+    box = shape.BoundingBox()
+    assert [box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax] == pytest.approx([0, 0, 0, 40, 30, 12], abs=1e-6)
     origin = ["shell", "shell", feature["created_at"]]
     floor_key = topology.source_key("template", [origin, "cavity"], "face", "Bottom")
     bottom_key = topology.source_key("template", [origin, "outer"], "face", "Bottom")
     assert topology.resolve(shape, "face", floor_key)[0] == "unique"
     assert topology.resolve(shape, "face", floor_key)[1].Center().z == pytest.approx(2)
     assert topology.resolve(shape, "face", bottom_key)[1].Center().z == pytest.approx(0)
+
+
+@pytest.mark.parametrize("radius", [.1, 12 * math.tan(math.radians(2)),
+                                    2.1, 2 + 10 * math.tan(math.radians(2)),
+                                    12 * math.tan(math.radians(2)) + EPS / 2,
+                                    2 + 10 * math.tan(math.radians(2)) + EPS / 2])
+def test_shell_rejects_corner_radius_consumed_by_draft(radius):
+    p = {"length": 40, "width": 30, "height": 12, "wall_thickness": 2,
+         "floor_thickness": 2, "corner_radius": radius, "draft_angle": 2}
+    feature = {"feature_id": "shell", "type": "shell", "created_at": "2026-11-03T00:00:00Z"}
+    with pytest.raises(GeometryFailure, match="draft_angle_consumes_corner_radius"):
+        _make_feature(feature, p, p, {}, [], [], [])
+
+
+@pytest.mark.parametrize("angle", [EPS / 2, EPS])
+def test_subthreshold_shell_draft_matches_zero_draft(angle):
+    p = {"length": 40, "width": 30, "height": 12, "wall_thickness": 2,
+         "floor_thickness": 2, "corner_radius": 3, "draft_angle": angle}
+    feature = {"feature_id": "shell", "type": "shell", "created_at": "2026-11-03T00:00:00Z"}
+    actual = _make_feature(feature, p, p, {}, [], [], [])
+    zero = _make_feature(feature, {**p, "draft_angle": 0}, p, {}, [], [], [])
+    assert actual.isValid() and len(actual.Solids()) == 1
+    assert actual.Volume() == pytest.approx(zero.Volume(), abs=1e-9)
+    a, b = actual.BoundingBox(), zero.BoundingBox()
+    assert [a.xmin, a.ymin, a.zmin, a.xmax, a.ymax, a.zmax] == pytest.approx(
+        [b.xmin, b.ymin, b.zmin, b.xmax, b.ymax, b.zmax], abs=1e-12)
+    assert key_set(actual) == key_set(zero)
 
 
 def test_template_flat_faces_follow_draft_switch_and_corner_faces_disappear():

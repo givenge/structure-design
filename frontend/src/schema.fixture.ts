@@ -1,4 +1,11 @@
-import { parseProject, type Project } from "./schema";
+import { parseProject, type Project, type Sketch, type SketchSolveReport } from "./schema";
+export function sketchReportFixture(sketch: Sketch): SketchSolveReport {
+  return { sketch_id: sketch.sketch_id, plane: sketch.plane, origin: sketch.origin,
+    datum_definition_id: sketch.datum_definition_id, datum_id: sketch.datum_id, plane_frame: null,
+    status: "underconstrained", degrees_of_freedom: 4, redundant_constraints: 0,
+    entity_count: sketch.entities.length, constraint_count: sketch.constraints.length,
+    wire_count: 0, closed_wire_count: 0, reference_dimensions: [], diagnostics: [] };
+}
 export function projectFixture(): Project {
   return parseProject({
     schema_version: "1.0",

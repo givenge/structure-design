@@ -13,7 +13,7 @@
 - `ManufacturingSettings` 将工艺与同工艺材料快照绑定，保存在 `PartDefinition.manufacturing`；新参数化零件可从项目默认工艺/材料匹配目录快照。选择材料时，工艺由目录记录确定，历史修订不会随目录变化。
 - 钣金零件可在 `ManufacturingSettings.sheet_metal_bend_data` 冻结用户提供的材料牌号、板厚、内弯半径、K 因子、资料标题/修订/URL/获取日期。它必须与零件材料牌号匹配；生成展开图前还须与显式平板厚度、法兰半径匹配。系统不从 STEP B-rep 推断这些数据。
 - 当前目录含 18 条带来源材料记录。工艺目录逐项描述已实现范围：注塑外壳模板、CNC 三轴顶面铣钻、钣金 90° 折弯与 DXF、FDM 单件定向 STL 及阈值检查；描述不代表超出列明范围的工艺验证。
-- `GET /projects/{id}/bom?version=N` 必须指定版本。制造件单位质量为同版 `geometry.parts[].volume_mm3 × density_g_cm3 / 1000`，总质量按实例数相乘。参考包络和无实例定义不计入；采购件没有实测质量时，或材料/密度/同版 CAD 体积缺失时返回 `null`，只累计已知质量并将 `mass_complete` 置为 false。每行原料成本保留其币种，不换汇，也不是制造报价。
+- `GET /projects/{id}/bom?version=N` 必须指定版本。制造件单位质量为同版 `geometry.parts[].volume_mm3 × density_g_cm3 / 1000`，总质量按当前活跃实例数相乘。参考包络、无实例定义，以及因抑制或活跃 Boolean 消耗而不参与当前实体的定义不计入；采购件没有实测质量时，或材料/密度/同版 CAD 体积缺失时返回 `null`，只累计已知质量并将 `mass_complete` 置为 false。每行原料成本保留其币种，不换汇，也不是制造报价。
 - FDM 质量按完整 CAD 体积和基材密度估算，明确警告未扣除填充/工艺孔隙。缺少来源的数据保留为空；典型拉伸/屈服值不当作设计允许值，未提供允许值时不计算安全系数。
 
 当前实现只有 `/api/v1` 产品路由，提供项目、任务、材料目录与文件接口。不存在第二套 Project 路由或旧格式转换入口。所有项目接口都必须检查会话与项目成员权限。
@@ -33,6 +33,52 @@
 
 所有 JSON 使用 snake_case，`schema_version: "1.0"`。内部尺寸 mm，质量 g，体积 mm³。
 
+### 命名参数与尺寸绑定（P9.6）
+
+Project保存`named_parameters`（最多100项）与`parameter_bindings`（最多200项）。命名参数为`{name, expression, unit, value}`：名称为最多64字符的ASCII标识符，不与单位/Python关键字重名，也不使用`_unit_in`内部名称或`_dimension_`前缀；表达式最多512字符/128语法节点，只接受十进制数、参数名、显式尺寸引用、单位、括号、正负号和`+ - * /`。支持`20 mm`或`20 * mm`、`span / 2`；带单位数值是一个完整量，`area / 5 mm`解释为`area / (5 * mm)`。输出单位为mm/cm/m/in/deg/rad/scalar，内部量以mm/deg计算，scalar为无量纲。加减要求相同维度；乘除保留维度，最终须与声明或目标维度相同。不支持调用、属性、索引、幂或任意代码；未知参数、循环、除零、非有限数及超预算均拒绝。尺寸引用是受控标记，不是属性访问。
+
+`value`是服务端重算的声明单位结果；输入值不能作为驱动来源。绑定为`{target, target_id, field, expression}`，target取`feature`或`sketch_constraint`；分别指向现有特征顶层数值参数或草图的驱动尺寸约束ID，同一目标只允许一个绑定。特征单位见`get_capabilities.named_parameters.feature_units`；身份/版本/布尔/字符串不能绑定。草图长度/距离/半径/直径/偏移用mm，夹角/方向/弧角用deg，fixed_point用scalar；参考实测尺寸不能驱动。绑定求值后仍通过原字段范围、草图求解与真实CAD验证。
+
+`set_named_parameters`工具用`{parameters, bindings}`整体替换，在`apply_design_changes`中与关联创建/修改原子保存；移除绑定保留最后有效数值，再修改独立尺寸。已有绑定拒绝直接改写特征数值或被绑定的草图关系，先移除绑定再编辑。参数驱动变更标记全部直接消费者及DAG下游重算；AI间接改变锁定特征或其草图输入也拒绝。失败保留旧修订/工件，CAS/幂等/权限及人工接管沿用既有规则。快照加载要求实际尺寸与表达式结果一致，拒绝混用旧数值与新表达式；JSON/历史保留公式和绑定。
+
+尺寸引用语法为`${feature:<feature_id>.<field>}`和`${sketch:<sketch_id>.<constraint_id>}`，可用于命名参数或绑定表达式，按稳定ID读取当前实际特征数值和驱动草图尺寸（内部mm/deg/scalar）。不读取参考实测、B-rep结果、布尔、身份/版本字段或不存在的来源。绑定目标优先按其公式求值，不读取旧保存值；命名参数和绑定组成同一依赖图，顺序无关，联合循环诊断列出参数/尺寸路径。普通特征或草图源修改也进入同一原子重算；删除仍被公式读取的来源拒绝。跨零件数值引用不改变几何`depends_on`和零件归属；修改后的全部消费者及既有DAG下游重建。当前外壳候选搜索排除已绑定尺寸和公式读取的特征源尺寸，保留已配置关系；表达式驱动的候选变量范围留待P10.1。
+
+命名参数、尺寸引用、抑制/恢复与历史编辑共同组成P9.6；各项状态和完成证据见开发计划。
+
+### 特征抑制与恢复（P9.6）
+
+`Feature.suppressed`为默认false的严格布尔值，且必须与`status == "suppressed"`一致。`set_feature_suppression {feature_id, suppressed}`切换已有特征，单项工具沿用顶层`expected_version`、权限、参数锁和原子提交，也可加入`apply_design_changes`共享批次幂等与CAS。抑制保留特征ID、类型、名称、创建时间、参数、依赖、目标零件和拓扑来源；锁记录不删除。被抑制特征仍可修改通过原严格校验的参数。恢复须重新构建真实CAD；参数、依赖、来源或几何失败保留原修订、已有工件和草稿，不能把恢复状态先提交后再补几何。
+
+活跃特征的`depends_on`、`target_feature_id`或`tool_feature_id`引用被抑制特征时拒绝；命名参数/绑定表达式读取被抑制特征尺寸也拒绝，但被抑制特征的数值仍可作为绑定目标。模型投影/交线引用被抑制来源、有效拓扑基准使用被抑制零件，以及有效关节/配合或B-rep图纸标注使用该零件时拒绝。特征参数图纸标注直接引用被抑制特征也拒绝；不自动删除、替换或就近恢复这些关联。
+
+零件定义和实例是保留的编辑配置。抑制根体或split Boolean时，已有根体、split输出及其材料快照、基准、实例ID和位姿保留；活跃Boolean消耗的刀具体定义/实例也保留，split还消耗目标根体。内部`inactive_definition_ids`将被抑制定义与这些被活跃Boolean消耗的原生定义合并，仅活跃实体参与当前几何、BOM、检查、动力学刚体和零件级输出；`list_assembly`仍返回保留的定义/实例配置。全部原生特征被抑制且没有STEP导入时，当前`geometry`为null，`assembly`与`checks`为空，几何导出返回409；JSON仍保留设计输入和抑制状态。历史快照及文件不重写。
+
+工程图参数索引保留被抑制特征并显示“已抑制”；当前特征详图不生成其几何或制造尺寸。草图公差来源可保留为参数索引，只有未抑制的唯一切削消费者且同版STEP局部面匹配时才生成制造尺寸页；被抑制的重复消费者不造成歧义，多个有效消费者仍拒绝唯一映射。
+
+前端“抑制特征/恢复特征”先加入草稿，树和状态显示“待抑制/待恢复/已抑制”；保存版本时统一提交。草稿撤销/重做、同账户刷新恢复、权限、运行任务及版本冲突保护沿用现有编辑规则。“插入尺寸引用”排除当前草稿中被抑制的特征来源，尺寸绑定目标仍保留。抑制是设计配置，不等同视口隐藏。历史与回滚沿下述受控入口编辑，独立部署与工程验收状态见开发计划。
+
+### 特征插入与顺序（P9.6）
+
+`create_feature`外层可带`before_feature_id`：无回滚游标时null或省略追加末尾；有游标时null或省略插在游标前。已有ID表示在该特征前插入，目标不存在返回404；回滚中显式位置只能在有效前缀或游标锚点前。`set_feature_order {feature_ids}`提交最多100个已有ID的完整排列，包含被抑制特征，不得漏项、重复或加入未知ID。单项工具和`apply_design_changes`共用权限、参数锁、幂等批次、CAS与真实CAD提交。
+
+特征数组保存历史优先顺序。新插入/重排要求显式几何依赖、目标/刀具体、所用模型投影/交线来源及关联基准的原生根体先于消费者；非法次序返回422 `invalid_feature_order`并列出来源路径。原始JSON的无序DAG仍按每轮第一个ready特征构建，不默默改写输入数组。尺寸表达式在CAD之前按独立参数图求值，不要求数值来源在几何历史之前。圆角/倒角沿该真实构建顺序作用于当时的实体，不再前置到孔/切除之前。模板外壳既有内部组合与工艺构建规则仍按已支持范围工作，本接口不声称所有模板内部操作均变成独立历史节点。
+
+插入/重排保留特征ID、创建时间、参数、抑制状态、拓扑来源及零件/实例配置；从最早变化位置起将全部后续特征标记重算，包含没有直接DAG边的同体兄弟特征。AI修改会影响锁定后续特征或其直接几何上游时拒绝。已有P9.3来源按真实native key恢复，来源缺失/分裂/歧义仍按既有消费者规则明确失效或拒绝，不能沿用旧frame伪装成功。成功版本统一绑定几何/检查/导出；失败不提交排列、版本或工件。JSON、历史恢复与候选比较保留数组顺序。
+
+前端“特征顺序”使用上移/下移并暂存完整排列，特征树展示草稿顺序；顶部保存统一重建，取消不暂存，撤销/重做与同账户刷新恢复复用既有草稿历史。未保存的新增/删除须先保存，以取得服务端特征ID；创建弹窗的“插入位置”仍可直接指定已有特征。控件沿用编辑权限、任务占用与版本冲突状态。`get_capabilities.feature_history`明确`insert_before/reorder/suppression=true`与`rollback_position=true`，AI可使用上述工具，本地自然语言命令解析仍不支持历史编辑。验收证据见[当前验证](validation.md)。
+
+### 回滚位置（P9.6）
+
+`Project.rollback_before_feature_id`保存稳定特征ID，null表示历史末尾；ID表示在该特征之前停止。`set_rollback_position {before_feature_id}`沿既有CAS、原子批次、幂等回执、权限、AI参数锁和人工接管提交。未知锚点返回404，非法ID拒绝。完整重排仍保留锚点ID；删除锚点移到其原下一条保留特征，末尾则为null。
+
+回滚保留完整特征数组、创建身份、作者参数、表达式与抑制配置；未参与的非抑制特征为dirty，不能用suppressed模拟游标。`history_features`是锚点前的完整前缀，`active_features`再排除抑制项；有效消费者不得引用后缀几何。数值表达式仍解析整个Project同版输入，可读取未参与特征的输入尺寸。STEP导入独立于参数化游标。全部原生特征未参与且无STEP时geometry为null，几何导出返回409。
+
+正常历史报告全部草图；回滚仅报告有效特征所用草图与无局部Datum或模型派生来源的普通草图。其余草图保留作者输入，不复制旧求解结果。CAD、服务、Store与前端共同校验该报告集合，刷新只更新有效派生草图。休眠Datum保留来源与旧版本，JSON导入时BrepDatumSource.topology_origin记录原项目/来源修订；尚有外部origin或旧版的基准不能作为新增消费者、预览、动力/静力和配合求解的当前来源；推进游标时必须在真实当前实体唯一恢复，失败保游标、版本与文件。
+
+零件/实例配置、材料、位姿和已删除split实例的状态保留；当前STEP、BOM、检查、图纸详图与分析仅使用有效几何。图纸保留未参与来源索引并标not_checked，不绘制其当前制造尺寸。工作台复用“特征顺序”弹窗暂存回滚位置，沿既有撤销/重做、刷新恢复、版本差异和编辑权限提交；视口在保存成功后更新。
+
+本节实现正在定向验收，capability.rollback_position已为true；最终证据与整项状态见[开发计划](development-plan.md#当前接续点)。
+
 ## Project
 
 ```json
@@ -46,6 +92,7 @@
     "assumptions": []
   },
   "units": "mm", "created_at": "ISO8601", "current_version": 1,
+  "rollback_before_feature_id": null,
   "status": "needs_review", "locked_parameters": [], "ai_paused": false,
   "spec": {
     "product_category": "mechanical_assembly", "process": "unspecified",
@@ -71,13 +118,13 @@
 
 `spec.fdm_print` 记录打印轴向（`z_up/x_up/y_up`）、可选设备构建体积及用户给定的最小壁厚、最小细节和最大悬垂角阈值。整装 STL 及零件级 FDM STL 按所选轴向旋转并落在 Z=0；STEP 和项目几何仍保持设计坐标。`fdm_print` 保存整装同版打印包围盒；`part_fdm_exports` 为选定的 FDM 零件实例保存独立 STL 文件名、大小、SHA256、姿态、包围盒和悬垂统计，并有受保护的按实例下载接口。超限会报告需支撑，系统不生成支撑或 G-code。缺少设备/阈值时相应检查为 `not_checked`。壁厚/细节仅检查已知参数化特征，任意 B-rep 薄区和过悬判断均不属于完整切片器验证；层高、材料各向异性、翘曲与打印质量仍未检查。
 
-Feature: `feature_id`, `name`, `type`, `parameters`, `depends_on: string[]`, `target_definition_id?`（针对导入零件的局部草图、分配 CNC 的顶面腔槽/沉孔，或分配钣金的平板/法兰/孔槽）、`status`, `diagnostics: string[]`, `created_at`, `modified_at`。
+Feature: `feature_id`, `name`, `type`, `parameters`, `depends_on: string[]`, `target_definition_id?`（针对导入零件的局部草图、分配 CNC 的顶面腔槽/沉孔，或分配钣金的平板/法兰/孔槽）、`suppressed: boolean = false`、`status`（dirty/valid/failed/suppressed；suppressed状态必须与布尔值一致）、`diagnostics: string[]`, `created_at`, `modified_at`。
 
 坐标：外壳左前下角为 (0,0,0)，X=长、Y=宽、Z=高。
 
 支持的特征参数（未列出的键拒绝）：
 
-- shell: length=150, width=100, height=40（下壳高度）, wall_thickness=2, floor_thickness=2, corner_radius=4, draft_angle=1°（正Z，范围0–10°）。拔模角直接驱动侧壁精确几何；角度是否适合材料/纹理仍需工程确认。
+- shell: length=150, width=100, height=40（下壳高度）, wall_thickness=2, floor_thickness=2, corner_radius=4, draft_angle=1°（正Z，范围0–10°）。length/width是最大外包络，corner_radius是顶口外角；正角外壁和内腔沿+Z扩大，保持直壁水平wall_thickness，底厚从Z=0计。角度是否适合材料/纹理仍需工程确认。
 - lid: thickness=2, gap=0.2, hole_clearance=0.4 mm（盖孔直径相对螺钉杆径的增量）, seal_groove_width=0, seal_groove_depth=0, seal_groove_inset=10；依赖 shell，外轮廓匹配下壳顶部并位于 shell.height+gap。按 boss 位置自动生成有正Z拔模的螺钉通孔；密封槽宽/深同时为0表示关闭，否则须形成不穿透盖板且不碰螺孔/定位销的闭合槽。
 - component: x,y,z,length,width,height；矩形器件包络，依赖 shell。
 - boss: x,y,height,outer_diameter,hole_diameter,screw_shank_diameter,screw_head_diameter,screw_length,min_engagement_length；圆环柱/盲孔按 shell.draft_angle 拔模，从壳底板顶面生长，依赖 shell。
@@ -93,6 +140,8 @@ Feature: `feature_id`, `name`, `type`, `parameters`, `depends_on: string[]`, `ta
 - sheet_cutout: shape（hole/slot）, x,y,length,width,corner_radius,min_edge_distance；在平板上切穿圆孔或圆角槽，边界须保留指定板边距；依赖 sheet_blank。
 
 注塑模板的螺钉、定位销和卡扣参数是示例几何值，不映射特定标准或供应商零件。系统校验杆径是否小于柱孔、头部是否覆盖盖孔、孔在盖板上的边界/互相间距，以及螺钉进入柱孔的长度是否达到配置下限且不超过柱高；定位销孔须完全位于壳体直壁、与其他销孔分离，并与盖板销保持间隙。卡扣检查梁、挂钩与壳壁窗口已生成且装配无实体干涉。这些几何检查不等于夹紧力、螺纹强度、抗拔、配合等级或卡扣保持力校核。密封槽只检查几何闭合和不穿透/不碰螺孔或定位销，不验证垫圈压缩和密封性能。侧壁开孔和横向卡扣会报告侧向机构/倒扣风险；壁筋规则只比较筋厚是否超过壳壁厚，不预测缩水、翘曲或强度。模板假设会明确标记为未由用户确认。未列出的三维特征明确返回 unsupported_feature。每个三维特征有独立的严格参数模型；禁止负尺寸、NaN/Infinity、额外键和无效依赖。
+
+shell角度≤1e-6°时，本体及盖孔/定位销/卡扣/开口/壳体图纸共用零有效斜率，原始参数来源保留且不作实际角度STEP映射；柱/筋的其它构造不在此统一范围。壳体正角几何令 `u(z)=(height-z)tan(draft_angle)`：外轮廓长宽各减 `2u`，外角为 `corner_radius-u`；从底板顶开始的内腔轮廓再减两侧wall_thickness，内角为 `max(corner_radius-wall_thickness-u,0)`。直壁法向厚度为水平厚度乘角度余弦。外底或正圆角内腔底的剩余圆角≤1e-6 mm时，以 `geometry_failure` / `draft_angle_consumes_corner_radius` 拒绝提交并保留旧版本全部有效工件；不支持圆角消失后的分段过渡。外角0、全程锐角内腔及未耗尽圆角可用。截面长宽耗尽则为 `draft_angle_consumes_profile`。正角内腔顶端为真实height，盖板匹配该顶口；定位深孔仍须通过实际留料检查，不能只凭顶面位置判定。几何修正不重写历史快照/导出。
 
 当前 CNC 根特征仅支持空白项目中的单个矩形毛坯及其 `pocket`/`counterbore`，统一从 +Z 顶面进入。检查刀具刃长、腔槽内角与刀径、孔边距、周边材料和底厚；腔槽/孔可逐项加工以组成阶梯。尚未支持侧向装夹/加工、曲面毛坯、刀路碰撞、切削参数、表面粗糙度、毛刺和材料切削数据。检查失败或未检查项随当前设计修订返回，几何有效不代表可生产。
 
@@ -114,7 +163,7 @@ P7.4 工程图中的 `sheet_blank.length`、`width`、`thickness` 仅在同版�
 
 CAD使用显式 `gp_Circ` 与 `BRepBuilderAPI_MakeEdge`，周期接缝放在作者起点，参数区间为0→abs(sweep)，以圆轴方向保CW/CCW。输入和输出均检查真实OCP曲线端点/through参数点与拓扑端点，分别对原见证及原5DOF求解点的绝对距离≤1e-9mm；通过数学创建门仍可能因真实kernel精度不足而拒绝。through通过实际curve参数求值，不用带弧长容差的归一化求值把极小合法方向压成起点。边构建失败、非有限、扫角退化、实际点超差或无法维持合法见证，沿原invalid_geometry诊断和原子回滚处理。
 
-椭圆要求 `major_radius > minor_radius + 1e-9`、半轴为正且不超过10000 mm，旋转角为±360°内的有限度数。周期样条要求4–32个互异控制点，坐标为±10000 mm内的有限值；不支持开放样条。两类实体当前仅接受 `fixed` 约束；CAD分别生成精确椭圆边和周期B-spline闭合边，已验收拉伸和STEP回读。画布样条采用Catmull-Rom近似显示，精确几何以OCCT/STEP为准；两类曲线均不自动获得工程图圆/弧语义来源。
+椭圆要求 `major_radius > minor_radius + 1e-9`、半轴为正且不超过10000 mm，旋转角为±360°内的有限度数。周期样条要求4–32个互异控制点，坐标为±10000 mm内的有限值；不支持开放样条。普通作者椭圆与样条仅接受 `fixed` 约束，模型派生的椭圆使用专用 `model_section` 关系。CAD为普通作者曲线生成精确椭圆边和周期 B-spline 闭合边，已验收拉伸和 STEP 回读。画布样条采用 Catmull-Rom 近似显示，精确几何以 OCCT/STEP 为准。两类曲线均不自动获得工程图圆/弧语义来源。
 
 约束支持 `fixed`、`fixed_point`、`coincident`、`angle`、`length`、`distance`、`radius`、`orientation`、`arc_angle`，以及 P9.1 的 `horizontal` / `vertical`（单直线）、`parallel` / `perpendicular`（双直线）、`equal`（双直线等长，或两个圆/圆弧等半径）。新增五种约束的 value/positions 均为 null。约束引用必须指向当前草图唯一实体；角度输入为度，`fixed_point` 与 distance positions 为0到1的曲线参数，distance 默认取第一实体终点至第二实体起点；coincident 连接第一实体终点和第二实体起点。完整圆支持固定、周长（`length=2πr`）、半径、直径、同心、显式圆心对称、等半径及下述径向偏移与线性/圆周/矩形阵列，端点/圆周点约束待显式基准点模型。
 
@@ -197,15 +246,11 @@ P9.5 非驱动参考尺寸合同（后端/API/完整交互/图纸/下载STEP已�
 CAD内部`GeometryResult.projection_sketches`包含全部linked sketch各一次，仅投影输入line的start/end、circle的center/radius及arc的start/through/end/support_circle可更新，其它作者输入/关系/metadata不变；service校验后merge并移除该内部载荷，公开geometry不携带它。保存与工程图原始快照均要求每个linked sketch恰一个成功report，metadata/整数计数及finite实际frame与当前有效Datum一致；漏/重/篡改或失败报告拒绝保存。合法近单位Quaternion先归一化为派生物理frame，作者Pose原值保持。consumer复用既有DAG/cache延迟重算，成功版本统一绑定project/geometry/report/Datum/导出；几何或求解失败保当前/history及有效工件。该合同实际验收状态见[开发计划](development-plan.md)与[验证记录](validation.md)。
 
 
-### 单圆与四LINE真实模型交线
+### 真实模型交线
 
-`kind="model_section"`使用严格Circle|Loop `section_source`，与projection_source互斥，`driving=true`、`value/positions/pattern=null`。单圆字段/请求保持；Loop来源公共字段是definition/part/root ID、root创建时间、design_version/topology_origin，另有四components及四endpoints。每component显式绑定entity、父Face、新Edge、两新endpoint和初次Face reference/fingerprint；每endpoint绑定新Vertex与父axial Edge。components按父Face排序，endpoints和每条边两端按新endpoint key排序，关系entity_ids须匹配规范组；唯一/互异父新角色、连通度二闭环、精确共享UV与全部新key重算均校验。constraint ID是共同operation，无额外公共operation_id。
+`kind="model_section"` 使用严格的 Circle、Typed Ellipse 或 Loop `section_source`，与 `projection_source` 互斥。`preview_sketch.section` 使用同一 Definition 中独立且有效的 plane Datum，以真实拉伸根体生成交线。Circle 支持严格位于圆柱内部的平行截面；Typed Ellipse 以 `curve_type: "ellipse"` 请求未被端盖裁剪的完整原生椭圆；Loop 支持穿过实际四条有限轴边内部的完整横截。首次捕获核对当前来源及版本，后续按声明的根体重算。字段、原生来源和拒绝规则见[Section 契约](sketch-section-contract.md)。
 
-`preview_sketch.section`单圆请求保持；Loop是 `{definition_id,source_feature_id,part_id,design_version,constraint_id,face_references[4]}`，每项 `{entity_id,reference_id,fingerprint}`，显式配对且全部当前版本Face唯一。目标只取同Definition独立有效plane Datum；独立单circle或四非construction LINE ordinary extrude root提供真实Section。Circle仍要求严格内且法向平行/反平行；Loop允许完整横截斜切，先由四固定侧Face的实际共同boundary证明四唯一轴Edge，plane与每轴的实际有限区间严格内相交。单位轴方向与plane法向的点积绝对值须大于1e-12，只是数值稳定守卫，不是倾角产品规则。首次核current root/final面实际IsSame与放置世界fingerprint；持久关系declared-root恢复。新Vertex的Generated轴父及两条incident新边的父侧Face须与实际共同轴匹配；原生全Generated/Modified/ancestor、实际四共享Vertex及wire成员和1e-9mm精度门不可由坐标/mesh/ordinal替代。
-
-worker返回完整canonical Sketch：+1/+1 Circle或+4/+1 Loop，初始construction；新draft采用规范创建身份，保存保留。全部派生ID精确私有授权，Circle三物理参数或四LINE Fixed锁；Loop实际solved Edge核1e-9mm后返回native共享UV。坐标/来源/成员不可单改/复制；construction可分别切换，删除Loop成员须完整组删除。普通约束/消费者、同版报告、CAD snapshot、JSON/history/CAS及drawing重建门复用。61+4预算启动worker前拒绝。
-
-删除被引用Datum失败，同ID/samepose原子替换允许但无birth保障。Circle斜切ellipse/其它组件、crossDefinition/STEP及modified-stage首次绑定仍未支持；Loop继续拒绝与轴方向平行的平面、cap-clipped、端点touch、rim/common、歧义轴源或额外贡献。四LINE斜切不改变来源schema/API或前端生产代码；本子阶段最终汇合与独立审查已通过，512个不同后端节点及994项前端/build等完整证据见[斜切验收档案](archive/validation-p95-oblique-line-section-20261108.md)。字段与原生权威见[Section契约](sketch-section-contract.md)，后续见[开发计划](development-plan.md)。
+预览返回完整的 canonical Sketch，包含新增构造实体和一个关联约束。采用、保存和重放使用同一来源身份；派生坐标由模型计算，不能直接编辑或单独换源，删除 Loop 成员须删除完整组。返回报告、持久化、历史和 CAD 工件遵守同版校验。构造椭圆不作为拉伸轮廓，复杂融合样件和完整公共链仍待验。验收进度见[开发计划](development-plan.md)。
 
 linked preview的隔离native worker通过私有stdin接收每次新32字节密钥，解析/求解后对完整结果（含错误、版本、report、sketch和entities）计算HMAC；服务端先校验并移除私有MAC，再核来源、几何与报告。响应后的双坐标副本篡改、缺失/非法MAC和跨调用重放须失败，公开API不传key/MAC。此完整性门信任native签名进程，不提供恶意签名进程的几何证明；原生来源与实际求解验收仍必需。
 
@@ -318,7 +363,7 @@ Part: `part_id`, `feature_ids`, `name`, `kind`（manufactured / purchased / enve
 
 CAD、STEP回读和drawing的体积/面积/面质心统一由native准确性质计算；标量体积使用span-aware Gauss–Kronrod只计算Mass，`mass_properties`的体积、质心和惯量来自同一次启用span/CG/I的Gauss–Kronrod积分，两者参考点及Eps=1e-12相同；标量积分不读取或报告未计算的CG/I。面面积/质心来自adaptive SurfaceProperties。空形状或纯接触可为零，重复native TShape保原计数；计算失败或非有限计算结果使CAD失败，不得被作者授权、候选legacy或端口识别的宽catch吞掉。修正面积/质心可能改变导入面指纹，旧捕获无法唯一恢复时仍明确失效/重选，不能按近邻或同几何冒认来源。
 
-仅全部截面为实际单完整ELLIPSE的Loft候选采用native NurbsConvert及唯一实际Modified→ThruSections Generated组合链；输出body边界是BSPLINE，原Sketch仍Ellipse，周期seam不产生semantic endpoint。原作者/solver BREP受不可变输入与完整rational曲线支撑门保护。当前实现验收状态由开发计划维护，未开放Ellipse Section公共链。
+仅全部截面为实际单完整ELLIPSE的Loft候选采用native NurbsConvert及唯一实际Modified→ThruSections Generated组合链；输出body边界是BSPLINE，原Sketch仍Ellipse，周期seam不产生semantic endpoint。原作者/solver BREP受不可变输入与完整rational曲线支撑门保护。模型交线的公共请求与几何限制见[Section 契约](sketch-section-contract.md)。
 
 同修订B-rep图纸匹配保留实际raw几何fingerprint；STEP的严格单span/degree1/two-pole非闭合有限BSPLINE边可增加LINE表示，Bezier边则按实际完整First/LastParameter经正式GeomConvert转换，只有单段、成功MakeEdge且结果BEZIER才添加候选签名。各实际表示保留其自身旧`round(length, 6)`的诊断别名，历史JSON/STEP不改写。面候选保留原面描述，逐实际边从同版edge fingerprint目录唯一选表示，不枚举组合；候选去重，缺失、多解、多个STEP实体匹配或旧修订仍只列来源索引。多段、闭合LINE候选、失败转换及Bezier surface重编码没有扩大匹配；别名不授予作者身份或跨版本来源。
 
@@ -330,7 +375,7 @@ CAD、STEP回读和drawing的体积/面积/面质心统一由native准确性质�
 
 多段修面来源按真实ReShape后代及最终Face成员保留作者ID；多后代同key为ambiguous，不创建可伪装唯一的分段ID。只剩1个最终成员仍保分割标记；新分割点不作作者端点。原生参数一致性修复限完整解析LINE/CIRCLE pcurve，并严格保持支持、有限trim和公差。默认复制隔离原作者/solver、保留别名。公共单轮廓Prism原始面invalid时，仅真实多段、valid无孔修后面可使用整个有效的原solver STEP平面Compound作为材料参考；标量/双向有效面积差须在既有EPS内，参考不授来源或参与建实体，invalid原面/实体不作Boolean基线。已验冻结样件cap/盲孔/图纸/JSON/history、分裂拒绝及实际STEP，严格独立材料1e-8mm³、支持1e-9mm；其它输入与公共Sweep/Loft组合仍按各自门，不据低层接口推定通过。见[验收](archive/validation-p93-20261110-11.md#2026-11-10p93多段修面来源与公开消费者正式接入)。
 
-solver-only weld loft 来源候选仍要求每截面四非构造LINE、全部实际作者wire不能闭合且Copy/solver history完整。两截面沿既有材料门；三/四截面smooth/ruled先通过本次实际native_plan及独立legacy标量/双向非破坏材料≤1e-8mm³，才授来源并标记必须使用finite STEP writer。普通/weld混合、未知history及未证明组合仍保有效legacy/untracked。原作者/solver身份、参数、位置、方向、公差及wire flags保持，三/四截面不得用投影Q或规范trim改变原native材料。Vertex贡献沿FreeBounds→ReShape Modified→正式Copy→Generated，轨迹多作者保持ambiguous、cap Vertex保持untracked；两个cap/首末截面boundary按feature和自身section创建身份唯一恢复，中间ruled boundary保留、smooth消失。作者替换只失效其来源，有几何消费者则回滚；历史JSON/STEP不重写。实际各族完成状态与原失败见[当前验证](validation.md)。
+solver-only weld loft 来源候选仍要求每截面四非构造LINE、全部实际作者wire不能闭合且Copy/solver history完整。两截面沿既有材料门，变截面候选标量差约2.17e-6至2.63e-6mm³的已测输入超出EPS1e-6，保原有效legacy/untracked，正式cap历史或双向Boolean差为0都不能越过材料门；三/四截面smooth/ruled先通过本次实际native_plan及独立legacy标量/双向非破坏材料≤1e-8mm³，才授来源并标记必须使用finite STEP writer。普通/weld混合、未知history及未证明组合仍保有效legacy/untracked。原作者/solver身份、参数、位置、方向、公差及wire flags保持，三/四截面不得用投影Q或规范trim改变原native材料。Vertex贡献沿FreeBounds→ReShape Modified→正式Copy→Generated，轨迹多作者保持ambiguous、cap Vertex保持untracked；两个cap/首末截面boundary按feature和自身section创建身份唯一恢复，中间ruled boundary保留、smooth消失。作者替换只失效其来源，有几何消费者则回滚；历史JSON/STEP不重写。实际各族完成状态与原失败见[当前验证](validation.md)。
 
 finite writer复用正式Copy隔离OCCT Transfer对Face flags的修改，使用固定native step_entity_ids展开全部binder结果验证完整且双向唯一，不能按坐标或STEP实体号猜来源。直纹采用有限曲线及UV chart平移；平滑有限[1,2]曲面使用实际degree4/6/11 PCurve的严格单调φ、受全域误差约束的ψ和[1,8/12/22]STEP曲面表示。degree3轨迹及[1,3]微有理曲面的degree9/10双span PCurve采用分段Taylor Surface11/12与inverse9/10；单位权重替代、Taylor余项、实际齐次缓存、写出量化与实际求值误差全部计入原1e-9mm预算。这些STEP副本表示是有完整误差界的近似，不能声称全部3D点集数学精确相等；原native的Q、poles、weights和trim不改。全部活动PCurve按同一chart处理，typed EDGE_LOOP只循环旋转原引用/方向，校固定reader的hasPcurve及ComputePCurve状态。不是所有高阶PCurve都合格；原1e-9mm/1e-8mm³预算、实际输入basis/location/literal区间与唯一四外边资格必须通过，不支持者拒授新来源。有限loft孔/切消费者用正式非破坏Boolean/history保原支撑，避免统一面清理改变BSP协议。所有model/CNC/static出口传required parts；已授来源的严格写出失败必须geometry_failure并保护原工件，不可静默回退。默认非finite路径保持原行为。读回Vertex公差可能升至1e-5mm，原坐标保持不等于公差保持。
 
@@ -411,16 +456,21 @@ Project 另有 `rule_set: {rule_set_id, version, source, process, material, wall
 - Agent 对话按项目和发起用户保存。新任务从该用户最近的完成/失败/取消对话恢复，最多带入32条 user/assistant 消息；前端恢复时过滤 system/tool 内容并只显示自然语言结果。
 - 每个模型任务写入前必须读取当前能力、需求、规格、特征、几何和制造检查；草图/装配修改还需读取相应结构。写入门禁在 Agent 编排层执行，缺项时返回 `planning_required` 且不调用设计服务。
 - 模型系统提示词包含显式登记的本地产品设计、DFM/装配评审及工程复核技能，名单/固定来源见[运行时技能](../skills/README.md)。技能只提供指引，不属于 `get_capabilities` 工具清单，不改变 HTTP/schema、权限、锁或 CAS；经验表不替代项目阈值。任务检查点保存完整提示词及其技能版本/来源，中断重放保持原文；后端重启后新任务采用更新文本。本地解析不使用模型技能。
-- Agent 最多8轮/16次工具调用。设计写入结果带该修订的同版检查项；失败或未通过时最多再尝试修复3次。到限仍失败则停止写入，在任务结果中保留错误代码/规则编号和当前有效修订，不声称通过。
+- Agent 最多16轮/16次工具调用。设计写入结果带该修订的同版检查项；失败或未通过时最多再尝试修复3次。到限仍失败则停止写入，在任务结果中保留错误代码/规则编号和当前有效修订，不声称通过。
+- 模型可用 `run_dynamics`、`run_static_analysis` 启动现有分析，启动前须完成当前设计六项读取及 `list_assembly`。启动独立于设计写入，不修改修订，不清除尚未解决的 CAD 修复状态。分析提交与持久工具步骤回执/事件在同一事务保存，并复查项目、发起人、权限、版本、租约和暂停/取消；同调用重启重放返回原 `run_id`，即使原分析已失败也不自动重算。
+- `get_analysis_result` 返回 `{analysis: {...}}`；`error` 在分析对象内。模型编排内部最多等待30秒，短间隔保存 `waiting_for_analysis` 检查点；暂停/取消保留同一待执行读取，重启继续原分析。内部等待不占计算槽，不增加模型工具次数或重复写工具审计。到限仍运行则报告未完成，后续可继续读取；暂停模型任务不隐式取消独立分析。
+- 结果仅在 `completed`、非 `stale` 且来源修订等于当前版本时可用于当前设计；读取和任务收尾都会重新判定过期，旧完成读取回执重放也刷新真实状态。失败与过期可以同时存在，两者及诊断都保留。动力学完整轨迹不传入模型，摘要含实际采样数量/时间范围，三类轨迹对各保留前20项及原数量；静力快照连接保留前20项及原数量，结果诊断最多20项/每项1000字。整个摘要超过64KiB拒绝，完整轨迹/场文件继续通过原受保护分析接口读取。求解器完成不等于轨迹净空、制造或强度合格，缺来源允许应力仍不输出安全系数。
 - GET `/projects/{id}/tasks/{task_id}/events?after=N` → `sequence` 严格递增的事件；`after` 默认0。
 - 动力学分析也按项目成员权限隔离；分析结果与设计任务分表保存，不修改 Project 修订或工程文件。
-- POST `/projects/{id}/tasks/{task_id}/pause|cancel|resume` → 当前任务状态。暂停与取消在安全检查点生效；继续从当前项目修订重新规划。
+- POST `/projects/{id}/tasks/{task_id}/pause|cancel|resume` → 当前任务状态。处于 `waiting_for_model`、没有运行中的工具步骤且没有待处理取消时，暂停立即返回 `paused` 并撤销租约，人工可保存新版本；已有取消保持取消优先。CAD、分析或运行中的工具步骤仍在安全检查点暂停。若可信检查点的 `design_version` 仍等于当前版本，继续原对话/待执行调用及 attempt；人工改版或没有同版检查点时清除旧调用并递增 attempt，从当前项目修订重新规划。
 - GET /agent/config → 非敏感配置与是否配置凭据；PUT /agent/config 写入本机服务端配置；仅管理员
 - GET /projects/{id}/members / PUT /projects/{id}/members / DELETE /projects/{id}/members/{username} → owner/admin 成员管理
 
 Tools arguments:
 
 - get_capabilities / get_design_spec / get_design_brief / list_features / inspect_geometry / run_manufacturing_checks: `{}`
+- run_dynamics / run_static_analysis：分别复用 `DynamicsRequest` / `StaticAnalysisRequest` 的严格参数；其中 `expected_version` 必须等于工具顶层来源版本，返回 `{run_id, analysis_type, design_version, status: "running"}` 提交回执。项目、发起人和任务上下文来自可信服务入口，不由模型提供。
+- get_analysis_result：`{analysis_type: "dynamics" | "static", run_id}`；仅读取当前项目的该类型分析，要求发起人仍有项目读取权限。通用 HTTP `/tools` 保留 editor/owner/admin 入口，viewer 继续使用原分析 GET 接口。
 - get_capabilities → `{features: {feature_type: parameter_schema}, tools: string[]}`；列出当前服务实际可用的特征参数和 Agent 工具，不是未来能力清单。
 - list_assembly: `{}` → `{part_definitions, instances}`
 - list_sketches: `{}`
@@ -435,10 +485,11 @@ Tools arguments:
 - update_design_brief: `{request_text?, answers?: Record<current_question, string>, confirmed_assumptions?: string[]}`；答案最多1000字，只接受当前未解决问题；假设仅用户可确认
 - create_feature: `{feature: {feature_id?, name, type, parameters, depends_on, target_definition_id?}}`；STEP 来源只支持以零件局部草图切除或加料
 - update_feature_parameters: `{feature_id, parameters: partial_parameter_patch}`
+- set_feature_suppression: `{feature_id, suppressed: boolean}`；保留特征与零件配置，恢复重新验证真实CAD，详见[抑制与恢复](#特征抑制与恢复p96)。
 - delete_feature: `{feature_id, confirm: true}`（有依赖者拒绝；AI 只会在用户对话明确排除该组件时看到该组件 ID，服务端仍按组件类型和该 ID 校验。其它特征删除仍需用户确认）
 - recompute_model: `{}`
 - set_parameter_locks: `{feature_id, parameters: string[], locked: boolean}`；仅用户可调用，只接受该特征现有参数名。
-- apply_design_changes: `{idempotency_key, changes:[{tool, arguments}]}`；最多50项，支持需求/规格、草图创建、特征与实例增删改；返回 `{changed_feature_ids, version, replayed}`。
+- apply_design_changes: `{idempotency_key, changes:[{tool, arguments}]}`；最多50项，支持需求/规格、草图创建、特征与实例增删改及特征抑制/恢复；返回 `{changed_feature_ids, version, replayed}`。
 - generate_candidate: `{seed?: 42, count?: 6, dynamics_run_id?, static_run_id?, static_max_von_mises_mpa?}` → OptimizationRun（不改变项目版本）。只使用已完成、未过期且属于当前设计修订的分析 run 作为重算模板；没有显式选择时不启动 Chrono/CalculiX。选择静力模板时必须同时给出正的最大 von Mises MPa 限值；静力模板若含动力快照，还必须选择其同一动力 run。
 - compare_candidates: `{run_id}` → result OptimizationRun
 - apply_candidate: `{run_id, candidate_id}` → `{changed_feature_ids, changed_joint_ids, version, replayed, candidate_run_id, candidate_id}`。可行候选可应用其中已搜索的特征参数和关节驱动值；按候选完整设计快照摘要验证，再通过同一 `apply_design_changes`、项目权限、Agent 参数锁、CAD/规则重算、版本 CAS 和幂等提交入口。历史事件绑定候选 run/id/SHA，重复提交返回原回执；过期 run 与不可行候选拒绝。
@@ -448,7 +499,7 @@ Tools arguments:
 
 P1.4 的 `locked_parameters` 保存 `feature_id.parameter_name` 路径。AI 不能修改锁定值，用户仍可手动修改；删除特征会清除其参数锁。人工参数修改、锁调整、批量修改和恢复会将 `ai_paused` 置为 true。锁调整和恢复协作状态不重建实体，但会创建新修订并把已有几何/检查绑定到该修订；显式恢复 AI 也先创建新修订，随后所有操作均以新 `expected_version` 执行。人工接管期间到达的陈旧模型响应会被拒绝。
 
-P1.6 中，同一项目同时最多一个 queued/running 任务持有写权。每个模型工具调用及参数先落任务步骤；若是设计修改，项目版本、成功操作审计、步骤回执和事件同一 SQLite 事务提交。服务正常退出会将租约归还队列，异常退出后租约过期即可重领；已完成步骤返回原回执，不重复修改。暂停任务释放写权，继续时读取当前设计版本并重新规划。暂停/取消不会强制杀死正在等待的模型 HTTP 请求或 CAD 子进程；CAD 结果只有在保存事务通过任务状态检查后才会提交。
+P1.6 中，同一项目同时最多一个 queued/running 任务持有写权。每个模型工具调用及参数先落任务步骤；若是设计修改，项目版本、成功操作审计、步骤回执和事件同一 SQLite 事务提交。每次领取任务使用独立租约身份，续租、步骤完成、任务收尾和归还均使用该身份；已撤销的旧身份不能覆盖恢复后的任务。服务正常退出会将当前租约归还队列，异常退出后租约过期即可重领；已完成步骤返回原回执，不重复修改。暂停任务释放写权，继续按上述同版检查点规则恢复。暂停/取消不会强制杀死正在等待的模型 HTTP 请求或 CAD 子进程；当前单服务调度器仍等待旧请求返回后处理恢复队列。CAD 结果只有在保存事务通过任务状态检查后才会提交。
 
 OptimizationRun: `run_id`, `project_id`, `design_version`, `source_project_sha256`, `input_sha256`, `seed`, `count`, `algorithm: "random_sampling"`, `variables`, `constraints`, `objective_definitions`, `objective_weights`, `analysis_constraints`, `candidates`, `created_at`。输入摘要覆盖来源设计、变量范围、约束、指标权重、种子/数量及显式选定的分析 run/限值。变量路径为 `feature_id.parameter` 或 `joint.<joint_id>.drive.value`；只有选择当前动力学 run 时才搜索带驱动的关节，位置/速度单位为转动关节度/度每秒、移动关节 mm/mm每秒，力为 N，力矩为 N·m。驱动值在当前值附近有界采样，位置值另受关节限位夹定。
 
@@ -459,12 +510,14 @@ OptimizationRun: `run_id`, `project_id`, `design_version`, `source_project_sha25
 错误返回 `{detail: {code, message, ...}}`。AI 默认提供明确标注的本地命令解析模式（非大模型）；可配置 OpenAI-compatible 工具调用端点。凭据不得返回客户端、存入项目或日志。模型不能绕过 tools 校验/权限/版本检查。
 
 
-## P9.3 来源恢复补充（进行中）
+## P9.3 来源恢复契约
+
+P9.3 已完成声明范围的验收，具体支持范围和下游依赖见 [开发计划](development-plan.md#p93-验收节点与下游解锁)。
 
 - `topology_refs[].kind` 公开 `face/edge/vertex`。Vertex 必须为 `geometry_type="VERTEX"`、含 `point_mm`，normal/area_mm2/length_mm 为空；位置重复的实际点合并成不可选择的歧义引用，网格面/边索引仍指向同一混合目录的相应 kind。来源 key 只来自真实模板/作者历史或经 size/SHA/import/node/unit 校验的 STEP。圆缝可显示为当前顶点，但无唯一来源时不能创建或重绑关联 point Datum，不能省略 key 绕过，也不按指纹继承点附件。
 - 视口从同版 `point_mm` 显示并选择顶点，使用固定像素命中及可见深度检查，并服从隐藏、爆炸和剖切。唯一来源顶点可创建关联 point Datum；单点不决定方向，用户旋转和现有 point 配合规则保持。明确顶点的图纸位置标注只支持 linear，同版 STEP 唯一点匹配后才生成位置引线；重复、消失或失配时保留来源索引。派生端点/圆心按下述父边与语义点角色选择；LINE及平行圆/有限弧关联正投影的受限范围见上述合同及当前验收；其它投影、精确测量与多点构造仍未完成；真实单Vertex多后代已取得固定原生、Mac及Linux amd64用户态应用/STEP证据，范围见开发计划。
 
-- `BrepDatumSource.kind` 为 `face`（缺省，绑定 plane Datum）、`vertex` 或 `edge`（均绑定 point Datum）；保留 part/reference/fingerprint/design_version 和可空 `source_key`。面来源使用 `source_plane: {normal: [x,y,z], offset_mm}`，表示定义局部坐标中的单位法向平面 `n·p=d`；点来源使用 `source_point_mm: [x,y,z]`，表示定义局部位置，两种参考几何不能混用。服务从当前真实来源及对应版本的原生枢轴/导入实例层级捕获，客户端值不能覆盖。用户 Datum.pose 的偏移与旋转仍由用户定义。
+- `BrepDatumSource.kind` 为 `face`（缺省，绑定 plane Datum）、`vertex` 或 `edge`（均绑定 point Datum）；保留 part/reference/fingerprint/design_version 和可空 `source_key`、`topology_origin`。origin为`{project_id, design_version}`，修订等于保存的来源修订，项目不同于当前项目；JSON导入保留首次来源上下文，新增/重新选择基准不允许客户端声明origin。首次推进时实际source_key必须唯一恢复，上传平面/点方程不能移动作者pose；建立真实附件后重签当前来源并清除origin，后续修改沿真实附件偏移/旋转恢复。面来源使用 `source_plane: {normal: [x,y,z], offset_mm}`，表示定义局部坐标中的单位法向平面 `n·p=d`；点来源使用 `source_point_mm: [x,y,z]`，表示定义局部位置，两种参考几何不能混用。服务从当前真实来源及对应版本的原生枢轴/导入实例层级捕获，客户端值不能覆盖。用户 Datum.pose 的偏移与旋转仍由用户定义。
 - `BrepReference.derived_points` 缺省 `[]`，最多两个端点和一个解析圆心，共最多3项；每项为 `{point_role: "endpoint"|"center", point_mm: [x,y,z], endpoint_source_key: topo_<64hex>|null, source_status: "unique"|"ambiguous"|"untracked"}`。父引用仍为真实 edge，不增加伪Vertex或采样点引用。center只用于CIRCLE，key必须空；响应可省略空endpoint_source_key，客户端按缺省null解析，unique端点省略key仍非法。unique端点必须有唯一实际Vertex来源key。未知/歧义的两个端点可均无key，显示描述不代表可关联。闭合边的参数缝不作为端点；圆弧中心取解析Circle.Location，不能以弧的质心代替。
 - edge point Datum来源必须带 `point_role`，endpoint另带 `endpoint_source_key`，center的端点key为空；`source_key`为父边来源。服务核对父边和点均unique后捕获可信局部source_point_mm。失效且缺父key的既有派生点不能靠翻status或省略key恢复，恢复须明确提供当前父来源；普通新建仍可由服务捕获key。局部偏移/旋转沿用点基准恢复政策。
 - 派生点图纸只支持linear完整B-rep目标，另存 `brep_point_role` 和 `brep_endpoint_source_key`，与 `brep_source_key`（父边）共同区分同边的两个端点和圆心。PDF先匹配同版STEP唯一父边，再核实际端点或解析中心与当前描述，并在完整实体投影内标点；中心可在材料之外。角色/key失配、圆缝、非圆中心或来源歧义只留索引，不能降级成普通边中点。源端点消失时即使父边仍唯一也保留旧修订索引。

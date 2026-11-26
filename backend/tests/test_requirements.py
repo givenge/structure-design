@@ -1,5 +1,6 @@
 import asyncio
 from collections import Counter
+import hashlib
 import math
 import struct
 import time
@@ -12,12 +13,13 @@ from pydantic import ValidationError
 
 from app.cad import _fdm_print_shape, _fdm_unsupported_triangles, build_geometry
 from app.artifact_files import snapshot_files
-from app.domain import analyze_design_brief
+from app.domain import Project, analyze_design_brief
 from app.main import create_app
 from app.service import DesignService
 from app.store import DesignError, Store
 from auth_helpers import login
 from scripts import project_backup
+from test_cad import _boolean_project
 from test_domain_service import fake_geometry
 
 
@@ -361,11 +363,19 @@ def test_blank_cnc_stock_pocket_and_counterbore_produce_real_step(tmp_path):
     service = DesignService(Store(tmp_path), build=build_geometry)
     project = run(service.create(template_id="blank"))
     project, _ = run(service.tool(project.id, "update_design_spec", project.current_version,
-                                  {"patch": {"process": "cnc"}}))
+                                  {"patch": {"process": "cnc", "material": {"name": "6061-T6"}}}))
     project, _ = run(service.tool(project.id, "create_feature", project.current_version, {"feature": {
         "feature_id": "stock", "name": "100×60×20 毛坯", "type": "stock",
         "parameters": {"length": 100, "width": 60, "height": 20}, "depends_on": [],
     }}))
+    assert len(project.geometry["part_cnc_exports"]) == 1
+    stock_export = project.geometry["part_cnc_exports"][0]
+    assert stock_export["design_version"] == project.current_version
+    assert stock_export["definition_id"] == stock_export["instance_id"] == "stock"
+    stock_step = service.store.artifact_dir(project.id, project.current_version) / stock_export["file_name"]
+    stock_shape = cq.importers.importStep(str(stock_step)).val()
+    assert stock_shape.isValid() and len(stock_shape.Solids()) == 1
+    assert stock_shape.Volume() == pytest.approx(100 * 60 * 20, rel=1e-8)
     project, _ = run(service.tool(project.id, "create_feature", project.current_version, {"feature": {
         "feature_id": "pocket", "name": "圆角腔槽", "type": "pocket",
         "parameters": {"x": 20, "y": 15, "length": 40, "width": 30, "depth": 5,
@@ -619,6 +629,258 @@ def test_sheet_metal_dxf_requires_matching_bend_source_and_binds_file_to_version
         assert client.get(url + "/export/dxf", params={"version": invalid_version}).status_code == 409
         assert client.get(url + "/export/dxf", params={"version": valid_version}).content == previous_bytes
         assert client.get(url + "/export/dxf", params={"version": version}).content == exported.content
+
+
+@pytest.mark.integration
+def test_first_atomic_fdm_shell_has_version_bound_part_export_checks_and_bom(tmp_path):
+    with TestClient(create_app(tmp_path / "store", build=build_geometry)) as client:
+        login(client)
+        blank = client.post("/api/v1/projects", json={"template_id": "blank"}).json()
+        assert blank["geometry"] is None and blank["part_definitions"] == [] and blank["instances"] == []
+        url = f"/api/v1/projects/{blank['id']}"
+        body = {
+            "tool": "apply_design_changes", "expected_version": 1,
+            "arguments": {"idempotency_key": "first-fdm-shell", "changes": [
+                {"tool": "update_design_spec", "arguments": {"patch": {
+                    "process": "fdm", "material": {"name": "Bambu PLA Basic"},
+                    "fdm_print": {"orientation": "z_up", "build_volume_mm": {
+                        "length": 60, "width": 40, "height": 20},
+                        "max_overhang_from_vertical_degrees": 45},
+                }}},
+                {"tool": "create_feature", "arguments": {"feature": {
+                    "feature_id": "shell", "name": "打印壳体", "type": "shell", "depends_on": [],
+                    "parameters": {"length": 60, "width": 40, "height": 20, "wall_thickness": 2,
+                                   "floor_thickness": 2, "corner_radius": 0, "draft_angle": 0},
+                }}},
+            ]},
+        }
+        response = client.post(url + "/tools", json=body)
+        assert response.status_code == 200, response.text
+        project = response.json()["project"]
+        assert project["current_version"] == project["geometry"]["design_version"] == 2
+        assert project["geometry"]["exact"]["valid"] and project["geometry"]["exact"]["solid_count"] == 1
+        assert len(project["part_definitions"]) == len(project["instances"]) == 1
+        definition, instance = project["part_definitions"][0], project["instances"][0]
+        assert definition["definition_id"] == instance["definition_id"] == instance["instance_id"] == "shell"
+        manufacturing = definition["manufacturing"]
+        assert manufacturing["process"] == "fdm"
+        assert manufacturing["material"]["material_id"] == "fdm-pla"
+        assert manufacturing["material"]["grade"] == "Bambu PLA Basic"
+        assert manufacturing["material"]["density_g_cm3"] == 1.24
+        assert len(project["geometry"]["part_fdm_exports"]) == 1
+        exported = project["geometry"]["part_fdm_exports"][0]
+        assert exported["design_version"] == 2
+        assert exported["definition_id"] == exported["instance_id"] == "shell"
+        assert exported["orientation"] == "z_up"
+        store = client.app.state.service.store
+        directory = store.artifact_dir(project["id"], 2)
+        stl_response = client.get(url + "/parts/shell/export/fdm-stl", params={"version": 2})
+        assert stl_response.status_code == 200, stl_response.text
+        stl = directory / exported["file_name"]
+        assert stl_response.content == stl.read_bytes()
+        assert len(stl_response.content) == exported["size"]
+        assert hashlib.sha256(stl_response.content).hexdigest() == exported["sha256"]
+        bounds = _closed_binary_stl_bounds(stl)
+        assert bounds[0] == pytest.approx(exported["build_bbox"]["min"], abs=1e-5)
+        assert bounds[1] == pytest.approx(exported["build_bbox"]["max"], abs=1e-5)
+        assert [high - low for low, high in zip(*bounds)] == pytest.approx([60, 40, 20], abs=1e-5)
+        assert snapshot_files(project)[exported["file_name"]] == {
+            "size": exported["size"], "sha256": exported["sha256"]}
+        step_response = client.get(url + "/export/step", params={"version": 2})
+        assert step_response.status_code == 200 and step_response.content == (directory / "model.step").read_bytes()
+        shape = cq.importers.importStep(str(directory / "model.step")).val()
+        expected_volume = 60 * 40 * 20 - 56 * 36 * 18
+        assert shape.isValid() and len(shape.Solids()) == 1
+        assert shape.Volume() == pytest.approx(expected_volume, rel=1e-8)
+        assert project["geometry"]["exact"]["volume_mm3"] == pytest.approx(expected_volume, rel=1e-8)
+        checks = {check["rule_id"]: check for check in project["checks"]}
+        for rule_id, status in (("fdm.part_build_envelope", "pass"),
+                                ("fdm.part_support_requirement", "pass"),
+                                ("fdm.part_process_limits", "not_checked")):
+            assert checks[rule_id]["status"] == status
+            assert checks[rule_id]["design_version"] == 2 and checks[rule_id]["feature_ids"] == ["shell"]
+        bom_response = client.get(url + "/bom", params={"version": 2})
+        assert bom_response.status_code == 200, bom_response.text
+        bom = bom_response.json()
+        assert bom["design_version"] == 2 and bom["mass_complete"] and len(bom["rows"]) == 1
+        row = bom["rows"][0]
+        assert row["definition_id"] == "shell" and row["instance_ids"] == ["shell"] and row["quantity"] == 1
+        assert row["process"] == "fdm" and row["material"] == manufacturing["material"]
+        assert row["unit_volume_mm3"] == pytest.approx(shape.Volume(), rel=1e-8)
+        assert row["unit_mass_g"] == pytest.approx(expected_volume * 1.24 / 1000)
+        assert bom["total_mass_g"] == pytest.approx(row["unit_mass_g"])
+        assert "未扣除填充和工艺孔隙" in " ".join(row["warnings"])
+        versions = client.get(url + "/versions").json()
+        artifacts = {path.relative_to(store.artifacts): path.read_bytes()
+                     for path in store.artifacts.rglob("*") if path.is_file()}
+        replay = client.post(url + "/tools", json=body)
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["project"] == project and replay.json()["result"]["replayed"] is True
+        assert client.get(url + "/versions").json() == versions
+        assert {path.relative_to(store.artifacts): path.read_bytes()
+                for path in store.artifacts.rglob("*") if path.is_file()} == artifacts
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("existing_shell", [False, True])
+def test_first_fdm_shell_cad_failure_keeps_snapshot_and_all_artifacts(tmp_path, existing_shell):
+    with TestClient(create_app(tmp_path / "store", build=build_geometry)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={"template_id": "blank"}).json()
+        url = f"/api/v1/projects/{project['id']}"
+        if existing_shell:
+            built = client.post(url + "/tools", json={
+                "tool": "apply_design_changes", "expected_version": 1,
+                "arguments": {"idempotency_key": "valid-shell", "changes": [
+                    {"tool": "update_design_spec", "arguments": {"patch": {
+                        "process": "fdm", "material": {"name": "Bambu PLA Basic"}}}},
+                    {"tool": "create_feature", "arguments": {"feature": {
+                        "feature_id": "shell", "name": "有效壳体", "type": "shell", "depends_on": [],
+                        "parameters": {"length": 60, "width": 40, "height": 20, "wall_thickness": 2,
+                                       "floor_thickness": 2, "corner_radius": 0, "draft_angle": 0},
+                    }}},
+                ]},
+            })
+            assert built.status_code == 200, built.text
+            project = built.json()["project"]
+            assert len(project["geometry"]["part_fdm_exports"]) == 1
+        store = client.app.state.service.store
+        versions = client.get(url + "/versions").json()
+        artifacts = {path.relative_to(store.artifacts): path.read_bytes()
+                     for path in store.artifacts.rglob("*") if path.is_file()}
+        directories = {path.relative_to(store.artifacts) for path in store.artifacts.rglob("*") if path.is_dir()}
+        rejected = client.post(url + "/tools", json={
+            "tool": "apply_design_changes", "expected_version": project["current_version"],
+            "arguments": {"idempotency_key": "invalid-first-shell", "changes": [
+                {"tool": "update_design_spec", "arguments": {"patch": {
+                    "process": "fdm", "material": {"name": "Bambu PLA Basic"},
+                    "fdm_print": {"orientation": "x_up"},
+                }}},
+                {"tool": "update_feature_parameters", "arguments": {
+                    "feature_id": "shell", "parameters": {"corner_radius": 0.1, "draft_angle": 2},
+                }} if existing_shell else {"tool": "create_feature", "arguments": {"feature": {
+                    "feature_id": "broken-shell", "name": "耗尽圆角的壳体", "type": "shell", "depends_on": [],
+                    "parameters": {"length": 60, "width": 40, "height": 20, "wall_thickness": 2,
+                                   "floor_thickness": 2, "corner_radius": 0.1, "draft_angle": 2},
+                }}},
+            ]},
+        })
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"]["code"] == "geometry_failure"
+        assert client.get(url).json() == project
+        assert client.get(url + "/versions").json() == versions
+        assert {path.relative_to(store.artifacts): path.read_bytes()
+                for path in store.artifacts.rglob("*") if path.is_file()} == artifacts
+        assert {path.relative_to(store.artifacts) for path in store.artifacts.rglob("*") if path.is_dir()} == directories
+
+
+@pytest.mark.integration
+def test_fdm_split_batch_recompute_preserves_material_pose_copies_and_datums(tmp_path):
+    with TestClient(create_app(tmp_path / "store", build=build_geometry)) as client:
+        login(client)
+        project = client.post("/api/v1/projects", json={"template_id": "blank"}).json()
+        url = f"/api/v1/projects/{project['id']}"
+
+        def apply(key, changes):
+            nonlocal project
+            response = client.post(url + "/tools", json={
+                "tool": "apply_design_changes", "expected_version": project["current_version"],
+                "arguments": {"idempotency_key": key, "changes": changes},
+            })
+            assert response.status_code == 200, response.text
+            project = response.json()["project"]
+
+        raw = _boolean_project("split")
+        apply("fdm-split-seed", [
+            {"tool": "update_design_spec", "arguments": {"patch": {
+                "process": "fdm", "material": {"name": "Bambu PLA Basic"}}}},
+            *[{"tool": "create_sketch", "arguments": {"sketch": sketch}} for sketch in raw["sketches"]],
+            *[{"tool": "create_feature", "arguments": {"feature": feature}} for feature in raw["features"]],
+        ])
+        seed_version = project["current_version"]
+        seed_parts = {part["part_id"] for part in project["geometry"]["parts"]}
+        seed_exports = {record["instance_id"]: record for record in project["geometry"]["part_fdm_exports"]}
+        assert len(seed_parts) == 2
+        assert set(seed_exports) == seed_parts
+        store = client.app.state.service.store
+        for instance_id, record in seed_exports.items():
+            assert record["design_version"] == seed_version
+            assert record["definition_id"] == next(item["definition_id"] for item in project["instances"]
+                                                      if item["instance_id"] == instance_id)
+            artifact = store.artifact_dir(project["id"], seed_version) / record["file_name"]
+            assert artifact.is_file() and artifact.stat().st_size == record["size"]
+            assert hashlib.sha256(artifact.read_bytes()).hexdigest() == record["sha256"]
+            _closed_binary_stl_bounds(artifact)
+            downloaded = client.get(f"{url}/parts/{instance_id}/export/fdm-stl", params={"version": seed_version})
+            assert downloaded.status_code == 200, downloaded.text
+            assert downloaded.content == artifact.read_bytes()
+        split_id = project["geometry"]["parts"][0]["part_id"]
+        definition_id = next(item["definition_id"] for item in project["instances"] if item["instance_id"] == split_id)
+        apply("fdm-split-configure", [
+            {"tool": "update_part_manufacturing", "arguments": {"definition_id": definition_id, "material_id": "fdm-petg"}},
+            {"tool": "update_part_instance_pose", "arguments": {"instance_id": split_id,
+                "pose": {"translation_mm": [30, 0, 0], "rotation_xyzw": [0, 0, 1, 0]}}},
+            {"tool": "create_part_instance", "arguments": {"instance_id": "split-copy", "definition_id": definition_id,
+                "name": "分割件副本", "pose": {"translation_mm": [60, 0, 0], "rotation_xyzw": [0, 0, 0, 1]}}},
+            {"tool": "create_datum", "arguments": {"definition_id": definition_id,
+                "datum": {"datum_id": "origin", "name": "局部原点", "kind": "point",
+                          "pose": {"translation_mm": [1, 2, 3], "rotation_xyzw": [0, 0, 0, 1]}}}},
+        ])
+        definitions, instances = project["part_definitions"], project["instances"]
+        expected_parts = {part["part_id"] for part in project["geometry"]["parts"]}
+        expected_volume = project["geometry"]["exact"]["volume_mm3"]
+        apply("fdm-split-recompute", [{"tool": "update_design_spec", "arguments": {"patch": {
+            "material": {"name": "Bambu PLA Basic"}, "fdm_print": {"orientation": "x_up"}}}}])
+        assert project["part_definitions"] == definitions and project["instances"] == instances
+        assert {part["part_id"] for part in project["geometry"]["parts"]} == expected_parts
+        assert len(expected_parts) == 3 and "split-copy" in expected_parts
+        assert {record["instance_id"] for record in project["geometry"]["part_fdm_exports"]} == expected_parts
+        assert all(record["design_version"] == project["current_version"] and record["orientation"] == "x_up"
+                   for record in project["geometry"]["part_fdm_exports"])
+        shape = cq.importers.importStep(str(client.app.state.service.store.artifact_dir(
+            project["id"], project["current_version"]) / "model.step")).val()
+        assert shape.isValid() and len(shape.Solids()) == 3
+        assert shape.Volume() == pytest.approx(expected_volume, rel=1e-8)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("history_change", ["suppress", "rollback"])
+def test_fdm_split_history_reactivation_exports_missing_native_roots(tmp_path, history_change):
+    service = DesignService(Store(tmp_path), build=build_geometry)
+    raw = _boolean_project("split")
+    project = Project.model_validate({"template_id": "blank", "features": raw["features"],
+        "sketches": raw["sketches"], "spec": {"process": "fdm", "material": {"name": "Bambu PLA Basic"}}})
+    try:
+        project, _ = run(service.compute(project, [feature.feature_id for feature in project.features]))
+        split_ids = {part["part_id"] for part in project.geometry["parts"]}
+        project.part_definitions = [item for item in project.part_definitions if item.source_part_id in split_ids]
+        definitions = {item.definition_id for item in project.part_definitions}
+        project.instances = [item for item in project.instances if item.definition_id in definitions]
+        project = Project.model_validate(project.model_dump())
+        if history_change == "suppress":
+            operation = next(feature for feature in project.features if feature.feature_id == "operation")
+            operation.suppressed, operation.status = True, "suppressed"
+        else:
+            project.rollback_before_feature_id = "operation"
+        project.current_version = 2
+        project.geometry, project.checks, project.assembly = None, [], []
+        project = Project.model_validate(project.model_dump())
+        restored, directory = run(service.compute(project, ["target", "tool", "operation"]))
+        assert {part["part_id"] for part in restored.geometry["parts"]} == {"target", "tool"}
+        assert {record["instance_id"] for record in restored.geometry["part_fdm_exports"]} == {"target", "tool"}
+        for record in restored.geometry["part_fdm_exports"]:
+            assert record["design_version"] == 2 and record["definition_id"] == record["instance_id"]
+            assert record["size"] == (directory / record["file_name"]).stat().st_size
+            assert record["sha256"] == hashlib.sha256((directory / record["file_name"]).read_bytes()).hexdigest()
+            _closed_binary_stl_bounds(directory / record["file_name"])
+        current_definitions = {item.definition_id: item for item in restored.part_definitions}
+        assert all(current_definitions[root].manufacturing.material.material_id == "fdm-pla" for root in ("target", "tool"))
+        assert split_ids <= set(current_definitions)
+        shape = cq.importers.importStep(str(directory / "model.step")).val()
+        assert shape.isValid() and len(shape.Solids()) == 2
+        assert shape.Volume() == pytest.approx(math.pi * 5**2 * 10 + 2 * 20 * 10, rel=1e-8)
+    finally:
+        run(service.close())
 
 
 @pytest.mark.integration
